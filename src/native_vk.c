@@ -61,6 +61,8 @@ static int shaders_prepare(void) {
     return 1;
 }
 
+static uint32_t max_memory_allocations;
+
 /* The features the converted shaders and the bindless tables use; the presenter's device
  * enables each one its GPU has (gpu/platform/vulkan.cpp). 0, naming the first one missing, otherwise. */
 static int features_present(VkPhysicalDevice gpu) {
@@ -71,6 +73,7 @@ static int features_present(VkPhysicalDevice gpu) {
     VkPhysicalDeviceSubgroupProperties subgroup = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
     VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &subgroup};
     vkGetPhysicalDeviceProperties2(gpu, &p);
+    max_memory_allocations = p.properties.limits.maxMemoryAllocationCount;
     const VkShaderStageFlags stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     const struct { int present; const char *name; } needed[] = {
         {p.properties.apiVersion >= VK_API_VERSION_1_3, "Vulkan 1.3"},
@@ -79,6 +82,7 @@ static int features_present(VkPhysicalDevice gpu) {
         {f12.runtimeDescriptorArray, "runtimeDescriptorArray"},
         {f12.descriptorBindingPartiallyBound, "descriptorBindingPartiallyBound"},
         {f12.descriptorBindingSampledImageUpdateAfterBind, "descriptorBindingSampledImageUpdateAfterBind"},
+        {f12.descriptorBindingUpdateUnusedWhilePending, "descriptorBindingUpdateUnusedWhilePending"},
         {f13.dynamicRendering, "dynamicRendering"},
         {f13.shaderDemoteToHelperInvocation, "shaderDemoteToHelperInvocation"},
         {(subgroup.supportedStages & stages) == stages &&
@@ -243,7 +247,7 @@ typedef struct {
     Ring upload;
     VkDeviceSize upload_wanted;
     uint32_t staging_count, record_count;
-    struct { VkBuffer buffer; VkDeviceMemory memory; } staging[MAX_STAGING];
+    struct { VkBuffer buffer; VkDeviceMemory memory; VkDeviceSize bytes; } staging[MAX_STAGING];
 } Frame;
 static Frame frames[FRAMES];
 static Frame *frame;
@@ -258,11 +262,9 @@ static struct { uint32_t key[2]; VkSampler sampler; } samplers[MAX_SAMPLERS];
 static uint32_t target_slots, texture_slots, target_count, texture_count, pipeline_count, sampler_count;
 static uint64_t targets_created, textures_created;
 static VkDeviceSize texture_bytes, target_bytes;
-#define staging_count (frame->staging_count)
-#define staging (frame->staging)
 static Image dummy_texture;
 static VkSampler dummy_sampler;     /* sampler index 0 */
-static uint64_t frame_number, skipped_draws, drawn_draws, replay_ns, wait_ns, texture_reloads, texture_evictions;
+static uint64_t frame_number, completed_frame, skipped_draws, drawn_draws, replay_ns, wait_ns, texture_reloads, texture_evictions;
 /* Set when this frame logged something new: the frame is then dumped as text (up to 32 times). */
 static int report, reports;
 static uint64_t clock_ns(void) {
@@ -549,9 +551,24 @@ static VkDeviceSize targets_collect(Frame *completed) {
     return bytes;
 }
 
+static VkDeviceSize staging_collect(Frame *completed) {
+    VkDeviceSize bytes = 0;
+    for (uint32_t i = 0; i < completed->staging_count; ++i) {
+        vkDestroyBuffer(device, completed->staging[i].buffer, NULL);
+        vkFreeMemory(device, completed->staging[i].memory, NULL);
+        bytes += completed->staging[i].bytes;
+    }
+    completed->staging_count = 0;
+    return bytes;
+}
+
 static Target *target_get(const GnmTarget *t) {
     Target *target = target_of(t->address);
-    if (target && target->width == t->width && target->height == t->height) return target;
+    if (target && target->width == t->width && target->height == t->height) {
+        target->swap = t->swap;
+        target->tiling = t->tiling;
+        return target;
+    }
     if (!t->width || !t->height) return NULL;
     end_rendering();
     if (target) {
@@ -566,15 +583,16 @@ static Target *target_get(const GnmTarget *t) {
         if (target_slots == MAX_TARGETS) { fprintf(stderr, "Native: more than %d render targets\n", MAX_TARGETS); abort(); }
         target = &targets[target_slots++];
     }
-    map_set(&target_map, t->address, (uint32_t)(target - targets) + 1);
     target->address = t->address; target->width = t->width; target->height = t->height;
     target->swap = t->swap; target->tiling = t->tiling;
+    target->image = (Image){0};
     if (getenv("VW_NATIVE_LOG_TARGETS"))
         printf("Native: target %ux%u tiling %u at %" PRIx64 " (frame %" PRIu64 ")\n", t->width, t->height, t->tiling,
                t->address, frame_number);
     target->image = image_create(t->width, t->height, VK_FORMAT_R8G8B8A8_UNORM,
                                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, NULL);
+    map_set(&target_map, t->address, (uint32_t)(target - targets) + 1);
     target_bytes += target->image.bytes;
     ++targets_created;
     ++target_count;
@@ -713,8 +731,10 @@ static void texture_fill(Texture *x) {
         up->used = at + size;
     } else {
         if (at + size > frame->upload_wanted) frame->upload_wanted = at + size;
-        buffer_create(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &staging[staging_count].buffer, &staging[staging_count].memory, &mapped);
-        from = staging[staging_count++].buffer;
+        buffer_create(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &frame->staging[frame->staging_count].buffer,
+                      &frame->staging[frame->staging_count].memory, &mapped);
+        frame->staging[frame->staging_count].bytes = size;
+        from = frame->staging[frame->staging_count++].buffer;
     }
     const uint64_t t1 = clock_ns();
     if (t->tiling == 13) {
@@ -738,10 +758,13 @@ static void textures_check(void) {
     static uint32_t cursor;
     size_t hashed = 0;
     int barrier_done = 0;
-    for (uint32_t n = 0; n < texture_slots && hashed < BUDGET && staging_count < MAX_STAGING; ++n) {
+    for (uint32_t n = 0; n < texture_slots && hashed < BUDGET && frame->staging_count < MAX_STAGING; ++n) {
         if (cursor >= texture_slots) cursor = 0;
         Texture *x = &textures[cursor++];
         if (!x->image.image) continue;
+        /* A texture superseded by another layout at the same address stays alive only for
+         * in-flight draws; never re-hash, re-upload, or extend its lifetime (#122). */
+        if (map_get(&texture_map, x->address) != (uint32_t)(x - textures) + 1) continue;
         hashed += x->span;
         if (memory_sample_hash((const uint8_t *)(uintptr_t)x->address, x->span) == x->hash) continue;
         if (!barrier_done) {
@@ -755,24 +778,32 @@ static void textures_check(void) {
         ++texture_reloads;
     }
 }
-/* Uploads and draws keep their descriptor indices until the last referencing fence signals. */
+/* Uploads and draws keep their descriptor indices until the last referencing fence signals.
+ * Prefer superseded textures first so dead layouts are freed before active ones. */
 static VkDeviceSize texture_evict(uint64_t completed) {
-    Texture *oldest = NULL;
+    Texture *victim = NULL;
+    int victim_superseded = 0;
     for (uint32_t i = 0; i < texture_slots; ++i) {
         Texture *x = &textures[i];
-        if (x->image.image && x->used <= completed && (!oldest || x->used < oldest->used)) oldest = x;
+        if (!x->image.image || x->used > completed) continue;
+        const int superseded = map_get(&texture_map, x->address) != i + 1;
+        if (!victim || (superseded && !victim_superseded) ||
+            (superseded == victim_superseded && x->used < victim->used)) {
+            victim = x;
+            victim_superseded = superseded;
+        }
     }
-    if (!oldest) return 0;
-    if (map_get(&texture_map, oldest->address) == (uint32_t)(oldest - textures) + 1) map_remove(&texture_map, oldest->address);
-    const VkDeviceSize bytes = oldest->image.bytes;
-    image_destroy(&oldest->image);
+    if (!victim) return 0;
+    if (!victim_superseded) map_remove(&texture_map, victim->address);
+    const VkDeviceSize bytes = victim->image.bytes;
+    image_destroy(&victim->image);
     texture_bytes -= bytes;
     --texture_count;
     ++texture_evictions;
     return bytes;
 }
 static Texture *texture_slot(void) {
-    if (texture_count == MAX_TEXTURES && (frame_number < FRAMES || !texture_evict(frame_number - FRAMES))) return NULL;
+    if (texture_count == MAX_TEXTURES && (!completed_frame || !texture_evict(completed_frame))) return NULL;
     if (texture_count < texture_slots) {
         for (uint32_t i = 0; i < texture_slots; ++i)
             if (!textures[i].image.image) return &textures[i];
@@ -781,33 +812,42 @@ static Texture *texture_slot(void) {
 }
 
 /* A count limit cannot bound VRAM: two textures can differ in size by orders of magnitude.
- * Reclaim unused images on allocation failure, even when the cache still has free slots. */
+ * Reclaim unused images (and completed frame retirements/staging) on allocation failure, even
+ * when the cache still has free slots. */
 static void allocate_image_memory(const VkMemoryAllocateInfo *allocate, VkDeviceMemory *memory) {
     VkResult result = vkAllocateMemory(device, allocate, NULL, memory);
-    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && frame_number > 0) {
-        uint64_t completed = frame_number >= FRAMES ? frame_number - FRAMES : 0;
+    if ((result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_TOO_MANY_OBJECTS) && frame_number > 0) {
+        const int heap = allocate->memoryTypeIndex < memory_properties.memoryTypeCount
+            ? (int)memory_properties.memoryTypes[allocate->memoryTypeIndex].heapIndex : -1;
         VkDeviceSize reclaimed = 0;
-        fprintf(stderr, "Native: image allocation of %" PRIu64 " bytes failed (%" PRIu64
-                        " cached texture bytes, %" PRIu64 " target bytes)\n",
-                (uint64_t)allocate->allocationSize, (uint64_t)texture_bytes, (uint64_t)target_bytes);
+        fprintf(stderr, "Native: image allocation of %" PRIu64 " bytes failed (%d, type %u heap %d; "
+                        "%u textures / %" PRIu64 " bytes, %u targets / %" PRIu64 " bytes, max allocs %u)\n",
+                (uint64_t)allocate->allocationSize, (int)result, allocate->memoryTypeIndex, heap,
+                texture_count, (uint64_t)texture_bytes, target_count, (uint64_t)target_bytes,
+                max_memory_allocations);
         do {
             VkDeviceSize batch = 0;
             while (batch < allocate->allocationSize) {
-                const VkDeviceSize bytes = texture_evict(completed);
+                const VkDeviceSize bytes = texture_evict(completed_frame);
                 if (!bytes) break;
                 batch += bytes;
             }
-            if (!batch && completed + 1 < frame_number) {
-                completed = frame_number - 1;
-                Frame *previous = &frames[completed % FRAMES];
+            if (!batch && completed_frame + 1 < frame_number) {
+                const uint64_t previous_frame = frame_number - 1;
+                Frame *previous = &frames[previous_frame % FRAMES];
                 CHECK(vkWaitForFences(device, 1, &previous->fence, VK_TRUE, UINT64_MAX));
-                batch = targets_collect(previous);
+                completed_frame = previous_frame;
+                for (int i = 0; i < FRAMES; ++i) {
+                    if (&frames[i] == frame) continue;
+                    batch += targets_collect(&frames[i]);
+                    batch += staging_collect(&frames[i]);
+                }
                 if (!batch) continue;
             }
             if (!batch) break;
             reclaimed += batch;
             result = vkAllocateMemory(device, allocate, NULL, memory);
-        } while (result == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        } while (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_TOO_MANY_OBJECTS);
         if (result == VK_SUCCESS)
             fprintf(stderr, "Native: image allocation recovered after freeing %" PRIu64 " bytes\n", (uint64_t)reclaimed);
     }
@@ -822,7 +862,8 @@ static uint32_t texture_index(const uint8_t raw[32]) {
     const uint32_t found = map_get(&texture_map, t.address);
     if (found) {
         Texture *x = &textures[found - 1];
-        if (x->width == t.width && x->height == t.height && x->format == t.format && x->number == t.number &&
+        if (x->width == t.width && x->height == t.height && x->source.pitch == t.pitch &&
+            x->format == t.format && x->number == t.number &&
             x->tiling == t.tiling && !memcmp(x->swizzle, t.swizzle, 4)) {
             x->used = frame_number;
             return x->image.index;
@@ -833,7 +874,7 @@ static uint32_t texture_index(const uint8_t raw[32]) {
     const uint32_t bytes = texture_format(t.format, t.number, &format, &block);
     static int warned;
     Texture *x = NULL;
-    if (!bytes || (t.tiling != 13 && t.tiling != 8) || staging_count == MAX_STAGING || !(x = texture_slot())) {
+    if (!bytes || (t.tiling != 13 && t.tiling != 8) || frame->staging_count == MAX_STAGING || !(x = texture_slot())) {
         if (warned++ < 8)
             printf("Native: texture %" PRIx64 " %ux%u format %u/%u tiling %u not handled yet%s\n", t.address, t.width,
                    t.height, t.format, t.number, t.tiling, bytes && !x ? " (all textures in use)" : "");
@@ -1571,15 +1612,13 @@ static void render_frame(NativeList *lists) {
     frame = &frames[frame_number % FRAMES];
     const uint64_t wait_start = clock_ns();
     CHECK(vkWaitForFences(device, 1, &frame->fence, VK_TRUE, UINT64_MAX));
+    if (frame_number > FRAMES && frame_number - FRAMES > completed_frame)
+        completed_frame = frame_number - FRAMES;
     const uint64_t replay_start = clock_ns();
     wait_ns += replay_start - wait_start;
     CHECK(vkResetFences(device, 1, &frame->fence));
     targets_collect(frame);
-    for (uint32_t i = 0; i < staging_count; ++i) {
-        vkDestroyBuffer(device, staging[i].buffer, NULL);
-        vkFreeMemory(device, staging[i].memory, NULL);
-    }
-    staging_count = 0;
+    staging_collect(frame);
     upload_ring_reset(frame);
     /* Offset 0 of the constants (zeros) is what a shader reads when the game bound nothing. */
     vertex_ring.used = index_ring.used = 0;
@@ -1693,8 +1732,10 @@ static int render_init(uint32_t family) {
     const VkDescriptorSetLayoutBinding bindless[2] = {{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, MAX_IMAGES, both, NULL},
                                                       {1, VK_DESCRIPTOR_TYPE_SAMPLER, MAX_SAMPLERS, both, NULL}};
     const VkDescriptorBindingFlags bindless_flags[2] = {
-        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
-        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT};
+        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+            VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT,
+        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+            VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT};
     const VkDescriptorSetLayoutBindingFlagsCreateInfo flags_info = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO, .bindingCount = 2,
         .pBindingFlags = bindless_flags};
