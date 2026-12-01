@@ -388,3 +388,75 @@ class ModTests(unittest.TestCase):
         self.assertEqual(mounted['content'], 'mod')
         self.assertFalse(Path(mounted['path']).exists())
         self.assertEqual((self.assets/'a.wad').read_bytes(), b'original')
+
+    def test_windows_non_ntfs_junction_and_hardlink_fallback(self):
+        # Simulates Windows without Developer Mode on a non-NTFS drive (exFAT/FAT32, #121):
+        # symlink_to fails, _winapi.CreateJunction creates the destination directory and then
+        # raises WinError 1 ("Incorrect function"), and os.link also fails.
+        merge = {'archives': ('Unicorn_US.CPK',), 'into': ('Unicorn_TW.CPK',), 'skip': ()}
+        self.archive(self.game / 'Unicorn_TW.CPK', {'MsgSheet/UcSysMsg.fms': b'base'})
+        mod_root = self.moddir / 'Mixed'
+        (mod_root / 'GAME_DATA/Data').mkdir(parents=True)
+        (mod_root / 'GAME_DATA/Data/A.WAD').write_bytes(b'mixed-case mod')
+        self.archive(mod_root / 'Unicorn_US.CPK', {'MsgSheet/UcSysMsg.fms': b'merged'})
+
+        fake_winapi = mock.MagicMock()
+
+        def failing_junction(target, link):
+            # Matches CPython Modules/_winapi.c: CreateDirectoryW succeeds before
+            # FSCTL_SET_REPARSE_POINT fails, leaving an empty directory behind.
+            os.mkdir(link)
+            raise OSError(1, 'Incorrect function')
+
+        fake_winapi.CreateJunction.side_effect = failing_junction
+
+        with mock.patch.object(mods, 'archive_merge', return_value=merge), \
+             mock.patch.object(mods, 'WINDOWS', True), \
+             mock.patch.object(Path, 'symlink_to', side_effect=OSError(1314, 'privilege not held')), \
+             mock.patch.object(mods.os, 'link', side_effect=OSError(1, 'Incorrect function')), \
+             mock.patch.dict(sys.modules, {'_winapi': fake_winapi}):
+            result = mods.build_overlay(self.game, self.root / 'out', [('Mixed', mod_root)])
+
+        self.assertEqual(result.parent, (self.root / 'out').resolve())
+        self.assertEqual((result / 'game_data/data/a.wad').read_bytes(), b'mixed-case mod')
+        self.assertEqual((result / 'game_data/data/b.wad').read_bytes(), b'untouched')
+        self.assertEqual(mods.cpk.Archive(result / 'Unicorn_TW.CPK').read('MsgSheet/UcSysMsg.fms'), b'merged')
+        self.assertEqual((self.assets / 'a.wad').read_bytes(), b'original')
+        self.assertEqual(mods.cpk.Archive(self.game / 'Unicorn_TW.CPK').read('MsgSheet/UcSysMsg.fms'), b'base')
+
+        # A mod file colliding with a game directory must still fail with a conflict error.
+        conflict = self.moddir / 'Conflict'
+        (conflict / 'game_data').mkdir(parents=True)
+        (conflict / 'game_data/data').write_bytes(b'file over dir')
+        with mock.patch.object(mods, 'WINDOWS', True), \
+             mock.patch.object(Path, 'symlink_to', side_effect=OSError(1314, 'privilege not held')), \
+             mock.patch.object(mods.os, 'link', side_effect=OSError(1, 'Incorrect function')), \
+             mock.patch.dict(sys.modules, {'_winapi': fake_winapi}), \
+             self.assertRaises(ValueError):
+            mods.build_overlay(self.game, self.root / 'out2', [('Conflict', conflict)])
+
+    def test_build_overlay_cleanup_error_preserves_original_error(self):
+        a = self.mod('A')
+        with mock.patch.object(mods, 'make_link', side_effect=OSError(28, 'No space left on device')), \
+             mock.patch.object(mods.shutil, 'rmtree', side_effect=PermissionError('locked')):
+            with self.assertRaises(OSError) as ctx:
+                mods.build_overlay(self.game, self.root / 'out', [('A', a)])
+        self.assertEqual(ctx.exception.errno, 28)
+
+    def test_windows_overlay_uses_sibling_only_when_hardlinks_work_there(self):
+        a = self.mod('A')
+        out = self.root / 'out'
+        # Sibling works, out does not -> overlay goes beside game, cache stays under out.
+        with mock.patch.object(mods, 'WINDOWS', True), \
+             mock.patch.object(mods, 'symlinks_work', return_value=False), \
+             mock.patch.object(mods, '_hardlinks_work', side_effect=[False, True]):
+            result = mods.build_overlay(self.game, out, [('A', a)])
+        self.assertEqual(result.parent, self.game.parent.resolve())
+        mods.shutil.rmtree(result)
+
+        # Neither out nor sibling supports hardlinks -> overlay stays in out.
+        with mock.patch.object(mods, 'WINDOWS', True), \
+             mock.patch.object(mods, 'symlinks_work', return_value=False), \
+             mock.patch.object(mods, '_hardlinks_work', side_effect=[False, False]):
+            result = mods.build_overlay(self.game, out, [('A', a)])
+        self.assertEqual(result.parent, out.resolve())
