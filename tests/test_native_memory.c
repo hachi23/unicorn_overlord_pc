@@ -18,6 +18,8 @@
 #define vkUpdateDescriptorSets test_update_descriptors
 #define vkCmdPipelineBarrier test_pipeline_barrier
 #define vkCmdCopyBufferToImage test_copy_buffer_to_image
+#define vkCmdCopyImage test_copy_image
+#define vkCreateShaderModule test_create_shader_module
 #define vkGetBufferDeviceAddress test_buffer_address
 #define vkDestroyBuffer test_destroy_buffer
 #define vkDestroyImageView test_destroy_image_view
@@ -29,6 +31,7 @@
 static VkDeviceSize available, freed;
 static uint32_t waits, destroyed_images, destroyed_buffers, buffers_created, images_created, forced_oom_retries;
 static VkResult forced_fail_code = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+static VkResult shader_module_result = VK_SUCCESS;
 static uint8_t *mapped_buffer;
 static const VkDeviceAddress chunk_address = 0x100000000ull;
 
@@ -38,17 +41,28 @@ static void reset_state(void) {
     memset(textures, 0, sizeof(textures));
     memset(&target_map, 0, sizeof(target_map));
     memset(&texture_map, 0, sizeof(texture_map));
+    memset(&known_pipeline_map, 0, sizeof(known_pipeline_map));
+    memset(presents, 0, sizeof(presents));
+    memset(shown, 0, sizeof(shown));
+    memset(&state, 0, sizeof(state));
+    memset(&emitted, 0, sizeof(emitted));
+    memset(skips, 0, sizeof(skips));
     free_targets = NULL;
     free_index_count = 0;
     image_count = 1;
     target_slots = texture_slots = target_count = texture_count = 0;
+    known_pipeline_count = 0;
+    present_next = shown_count = 0;
+    shown_seq = 0;
+    present_pending = -1;
     targets_created = textures_created = 0;
     texture_bytes = target_bytes = 0;
-    frame_number = completed_frame = texture_reloads = texture_evictions = 0;
+    frame_number = completed_frame = texture_reloads = texture_evictions = skipped_draws = drawn_draws = 0;
     available = freed = 0;
     waits = destroyed_images = destroyed_buffers = buffers_created = images_created = 0;
     forced_oom_retries = 0;
     forced_fail_code = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    shader_module_result = VK_SUCCESS;
     frame = &frames[0];
 }
 
@@ -120,6 +134,19 @@ VKAPI_ATTR void VKAPI_CALL test_pipeline_barrier(VkCommandBuffer cb, VkPipelineS
 VKAPI_ATTR void VKAPI_CALL test_copy_buffer_to_image(VkCommandBuffer cb, VkBuffer src, VkImage dst, VkImageLayout l,
         uint32_t count, const VkBufferImageCopy *regions) {
     (void)cb; (void)src; (void)dst; (void)l; (void)count; (void)regions;
+}
+
+VKAPI_ATTR void VKAPI_CALL test_copy_image(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst,
+        VkImageLayout dl, uint32_t count, const VkImageCopy *regions) {
+    (void)cb; (void)src; (void)sl; (void)dst; (void)dl; (void)count; (void)regions;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL test_create_shader_module(VkDevice dev, const VkShaderModuleCreateInfo *info,
+        const VkAllocationCallbacks *callbacks, VkShaderModule *module) {
+    (void)dev; (void)info; (void)callbacks;
+    if (shader_module_result != VK_SUCCESS) return shader_module_result;
+    *module = (VkShaderModule)(uintptr_t)0x51a0;
+    return VK_SUCCESS;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL test_wait_for_fences(VkDevice dev, uint32_t count, const VkFence *fences,
@@ -361,11 +388,155 @@ static void test_vertex_overflow(void) {
     free(frame->vertex.next);
 }
 
+static void test_constants_and_index_overflow(void) {
+    reset_state();
+    static uint8_t base_c[CONSTANT_RANGE + 256];
+    static uint8_t base_i[16];
+    frame = &frames[0];
+    frame->constants = (Ring){.mapped = base_c, .size = sizeof(base_c), .used = sizeof(base_c) - CONSTANT_RANGE,
+                              .address = 0x300000000ull};
+    frame->constants_chunk = &frame->constants;
+    frame->index = (Ring){.buffer = (VkBuffer)(uintptr_t)0x77, .mapped = base_i, .size = sizeof(base_i), .used = 12};
+    frame->index_chunk = &frame->index;
+    available = 128 << 20;
+    memory_properties.memoryTypeCount = 1;
+    memory_properties.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+    /* Spill constants into a new chunk and confirm bytes and address. */
+    const uint8_t cdata[16] = {9, 8, 7, 6, 5, 4, 3, 2};
+    const VkDeviceAddress caddr = constants_put(cdata, sizeof(cdata));
+    uint8_t *cmapped = mapped_buffer;
+    assert(caddr != frame->constants.address && !memcmp(cmapped, cdata, sizeof(cdata)));
+
+    /* Spill index buffer into a new chunk (16 bytes > 4 bytes remaining). */
+    VkBuffer ibuf = VK_NULL_HANDLE;
+    uint8_t *imapped = NULL;
+    const VkDeviceSize ioff = index_reserve(16, &ibuf, &imapped);
+    assert(ioff == 0 && ibuf != frame->index.buffer && imapped == mapped_buffer);
+    free(cmapped);
+    free(imapped);
+    free(frame->constants.next);
+    free(frame->index.next);
+}
+
+static void test_map_full_does_not_hang(void) {
+    reset_state();
+    static Map m;
+    memset(&m, 0, sizeof(m));
+    for (uint32_t i = 0; i < MAP_SIZE; ++i)
+        assert(map_set(&m, i + 1, i + 10));
+    /* Table is 100% full: lookups and inserts must terminate cleanly without hanging. */
+    assert(map_get(&m, 999999) == 0);
+    assert(map_set(&m, 999999, 1) == 0);
+    assert(map_get(&m, 42) == 51);
+    map_remove(&m, 42);
+    assert(map_get(&m, 42) == 0);
+    assert(map_set(&m, 999999, 7) == 1);
+    assert(map_get(&m, 999999) == 7);
+
+    /* known_pipeline_map caps gracefully at MAP_SIZE / 2 without ever saturating. */
+    for (uint32_t i = 0; i < MAP_SIZE; ++i)
+        (void)pipeline_key_add((PipelineKey){i, 3, 4, 15, 3});
+    assert(known_pipeline_count == MAP_SIZE / 2);
+}
+
+static void test_present_snapshot_and_shown_eviction(void) {
+    reset_state();
+    memory_properties.memoryTypeCount = 1;
+    memory_properties.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    available = 1024 * 1024;
+
+    /* Publish initial 10x20 image for display address 0x100 on slot 0. */
+    Target d1 = {.address = 0x100, .width = 10, .height = 20, .image = test_image(1, 64)};
+    present_copy(&d1);
+    present_publish();
+    void *img = NULL;
+    uint32_t w = 0, h = 0;
+    assert(native_present_image(0x100, &img, &w, &h) && img && w == 10 && h == 20);
+    void *first_img = img;
+
+    /* Cycle presents to wrap back to slot 0, then resize slot 0 WITHOUT publishing yet. */
+    for (int i = 0; i < PRESENTS - 1; ++i) {
+        Target other = {.address = 0x200 + (uint64_t)i * 0x100, .width = 10, .height = 20, .image = test_image(2, 64)};
+        present_copy(&other);
+        present_publish();
+    }
+    Target resized = {.address = 0x100, .width = 14, .height = 24, .image = test_image(1, 64)};
+    present_copy(&resized);
+    /* Before present_publish(), flip thread must STILL see the old committed snapshot! */
+    assert(native_present_image(0x100, &img, &w, &h) && img == first_img && w == 10 && h == 20);
+    present_publish();
+    assert(native_present_image(0x100, &img, &w, &h) && img != first_img && w == 14 && h == 24);
+
+    /* Publishing more than SHOWN_MAX unique addresses evicts oldest instead of dropping new ones. */
+    for (uint32_t i = 0; i < SHOWN_MAX + 4; ++i) {
+        Target t = {.address = 0x10000 + (uint64_t)i * 0x100, .width = 10, .height = 20, .image = test_image(3, 64)};
+        present_copy(&t);
+        present_publish();
+    }
+    assert(native_present_image(0x10000 + (uint64_t)(SHOWN_MAX + 3) * 0x100, &img, &w, &h));
+}
+
+static void test_draw_early_scissor_and_viewport_culling(void) {
+    reset_state();
+    Target tgt = {.address = 0x5000, .width = 1280, .height = 720, .image = test_image(1, 64)};
+    state.target = &tgt;
+    state.mask = 0xf;
+    state.vs_program = 0;
+    state.ps_program = 0;
+    state.prim = GNM_PRIM_LIST;
+    state.viewport[0] = 0; state.viewport[1] = 0; state.viewport[2] = 1280; state.viewport[3] = 720;
+    state.scissor[0] = 500; state.scissor[1] = 500; state.scissor[2] = 500; state.scissor[3] = 600; /* empty scissor */
+
+    NativeDraw d = {.index_count = 3, .index_bytes = 2, .vertex_count = 3, .stream_count = 0, .range_count = 0};
+    draw((const uint8_t *)&d);
+    assert(frame->record_count == 0 && skips[SKIP_SCISSOR] == 1);
+
+    /* Zero-sized viewport must also skip cleanly before touching records. */
+    state.scissor[0] = 0; state.scissor[1] = 0; state.scissor[2] = 1280; state.scissor[3] = 720;
+    state.viewport[2] = 0;
+    draw((const uint8_t *)&d);
+    assert(frame->record_count == 0 && skips[SKIP_SCISSOR] == 2);
+
+    /* Out-of-bounds range_count must skip instead of overflowing stack array. */
+    state.viewport[2] = 1280;
+    d.range_count = 33;
+    draw((const uint8_t *)&d);
+    assert(frame->record_count == 0 && skips[SKIP_FORMAT] == 1);
+}
+
+static void test_corrupt_shader_module_fails_gracefully(void) {
+    reset_state();
+    snprintf(shader_dir, sizeof(shader_dir), "/tmp");
+    /* 3-byte truncated .spv: must return VK_NULL_HANDLE without aborting. */
+    FILE *f = fopen("/tmp/deadbeef.spv", "wb");
+    assert(f);
+    fwrite("abc", 1, 3, f);
+    fclose(f);
+    assert(module_load(0xdeadbeefu) == VK_NULL_HANDLE);
+    remove("/tmp/deadbeef.spv");
+
+    /* Valid size but vkCreateShaderModule fails: must return VK_NULL_HANDLE without aborting. */
+    f = fopen("/tmp/deadc0de.spv", "wb");
+    assert(f);
+    const uint32_t bad[4] = {1, 2, 3, 4};
+    fwrite(bad, 4, 4, f);
+    fclose(f);
+    shader_module_result = VK_ERROR_INVALID_SHADER_NV;
+    assert(module_load(0xdeadc0deu) == VK_NULL_HANDLE);
+    remove("/tmp/deadc0de.spv");
+}
+
 int main(void) {
     test_pressure();
     test_superseded_texture_and_pitch_identity();
     test_early_frame_and_fragmentation_and_too_many_objects();
     test_vertex_overflow();
+    test_constants_and_index_overflow();
+    test_map_full_does_not_hang();
+    test_present_snapshot_and_shown_eviction();
+    test_draw_early_scissor_and_viewport_culling();
+    test_corrupt_shader_module_fails_gracefully();
     puts("Native renderer memory tests passed");
     return 0;
 }

@@ -138,6 +138,72 @@ static void a_compare_disassembles_without_a_leading_comma(void) {
     assert(strcmp(operands, "s0, s1") == 0);
 }
 
+/* Truncated Shdr header right before code must fail cleanly without reading past the buffer. */
+static void a_truncated_header_fails_safely(void) {
+    uint8_t buf[64] __attribute__((aligned(4)));
+    memset(buf, 0, sizeof(buf));
+    memcpy(buf + 4, "Shdr", 4);
+    const uint32_t code[2] = {0xbeeb03ffu, 0};
+    memcpy(buf + 8, code, sizeof(code));
+    memcpy(buf + 16, "OrbShdr", 7);
+    const uint32_t bits = 0u << 2 | 8u << 8;
+    const uint64_t hash = 0x7777;
+    memcpy(buf + 24, &bits, 4);
+    memcpy(buf + 32, &hash, 8);
+    int failed = -1;
+    const Seen seen = scan(buf, 16 + 32, &failed);
+    assert(seen.calls == 0 && failed == 1);
+}
+
+/* Export semantic 30 maps to location 15 == INDEX_LOCATION: must fail instead of invalid SPIR-V. */
+static void conflicting_index_location_and_duplicate_inputs_are_rejected(void) {
+    static const uint32_t vs_code[] = {0x7e0002f2u, 0xf80000cfu, 0, 0xf8001a0fu, 0, 0xbf810000u};
+    NsShader vs;
+    memset(&vs, 0, sizeof(vs));
+    vs.vertex = 1;
+    vs.code = vs_code;
+    vs.code_words = sizeof(vs_code) / 4;
+    vs.exports[0] = 30;
+    vs.export_count = 1;
+    uint32_t words = 0;
+    char error[256];
+    assert(ns_translate(&vs, &words, error, sizeof(error)) == NULL);
+
+    /* PS with two attributes sharing semantic 16 (location 1) both read via v_interp_p2_f32. */
+    static const uint32_t ps_code[] = {
+        0xc8000000u, /* v_interp_p1_f32 v0, v0, attr0.x */
+        0xc8010000u, /* v_interp_p2_f32 v0, v0, attr0.x */
+        0xc8000400u, /* v_interp_p1_f32 v0, v0, attr1.x */
+        0xc8010400u, /* v_interp_p2_f32 v0, v0, attr1.x */
+        0xf800180fu, 0, 0xbf810000u
+    };
+    NsShader ps;
+    memset(&ps, 0, sizeof(ps));
+    ps.code = ps_code;
+    ps.code_words = sizeof(ps_code) / 4;
+    ps.inputs[0] = 16;
+    ps.inputs[1] = 16;
+    ps.input_count = 2;
+    assert(ns_translate(&ps, &words, error, sizeof(error)) == NULL);
+}
+
+/* VS fetch targeting v255 with 2 components must fail cleanly without out-of-bounds write. */
+static void vgpr_out_of_range_is_rejected(void) {
+    static const uint32_t code[] = {0xbe802100u, 0xbf810000u};
+    NsShader vs;
+    memset(&vs, 0, sizeof(vs));
+    vs.vertex = 1;
+    vs.code = code;
+    vs.code_words = sizeof(code) / 4;
+    vs.slots[0] = (NsSlot){NS_SUB_PTR_FETCH_SHADER, 0, 0, 0};
+    vs.slot_count = 1;
+    vs.inputs[0] = (255u << 8) | (2u << 16);
+    vs.input_count = 1;
+    uint32_t words = 0;
+    char error[256];
+    assert(ns_translate(&vs, &words, error, sizeof(error)) == NULL);
+}
+
 int main(void) {
     a_good_container_is_found();
     a_length_past_the_footer_is_a_failure();
@@ -145,6 +211,9 @@ int main(void) {
     a_pixel_shader_translates_to_valid_spirv();
     an_unknown_instruction_is_reported_where_it_is();
     a_compare_disassembles_without_a_leading_comma();
+    a_truncated_header_fails_safely();
+    conflicting_index_location_and_duplicate_inputs_are_rejected();
+    vgpr_out_of_range_is_rejected();
     puts("native shader containers: ok");
     return 0;
 }
