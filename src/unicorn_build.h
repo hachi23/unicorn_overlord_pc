@@ -27,6 +27,7 @@ static const struct { uint32_t start, end; int32_t shift; } unicorn_hk0105_range
     {0x280a50, 0x280db4, 992},   /* text: restart, set id (Exit Game) */
     {0x2e0d9a, 0x2e186b, 2544},  /* battle map camera clamp */
     {0x3860e1, 0x38692b, 3008},  /* fade, haze */
+    {0x5ade78, 0x5adee0, 5248},  /* New Game difficulty list (True Zenoiran, #110) */
     {0x5c9d00, 0x5c9d08, 5248},  /* sound (Exit Game) */
     {0x735370, 0x73a01e, -9936}, /* Options screen */
     {0x77ec06, 0x7806fc, -10112}, /* world map menu: System (Exit Game) */
