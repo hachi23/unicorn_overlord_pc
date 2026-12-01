@@ -549,6 +549,10 @@ void OverlayTab() {
                   "in the game's English mode (Traditional Chinese shows it the old way). The Switch text "
                   "languages need that language's Unicorn_XX.CPK from your Switch dump in data/languages "
                   "(docs/LANGUAGE_MODS.md).");
+        CheckRow("Unlock True Zenoiran difficulty", s.unlock_true_zenoiran,
+                 "Offer True Zenoiran in the New Game difficulty prompt (after Palevia Harbor) "
+                 "without needing a cleared save (#110). Takes effect next time the prompt opens.");
+        VwSettings::SyncTrueZenoiran();
         CheckRow("Check for updates at start", s.check_updates,
                  "The start program looks for a newer version of the port and asks before downloading.");
         ImGui::EndTable();

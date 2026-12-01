@@ -43,6 +43,8 @@ struct Values {
     /// Controls: the sticks' dead zone in percent of their travel (src/runtime_pad.c). Worn or
     /// non-PlayStation sticks rest off centre, and the game reads that as a held direction.
     std::atomic<int> stick_dead_zone{15};
+    /// Offer True Zenoiran difficulty at the New Game prompt without a cleared save (#110).
+    std::atomic<bool> unlock_true_zenoiran{false};
     // Startup: run.py turns them into patches and environment variables; "Apply and restart".
     std::atomic<int> render_resolution{0};
     std::atomic<int> aspect_ratio{0};
@@ -72,5 +74,7 @@ void Load();
 bool GraphicsNeedRestart();
 /// Writes the file (menu changes).
 void Save();
+/// Updates the live in-memory True Zenoiran difficulty mask (4 or 5) if registered by the loader.
+void SyncTrueZenoiran();
 
 } // namespace VwSettings
