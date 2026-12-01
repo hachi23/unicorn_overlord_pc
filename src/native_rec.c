@@ -5,6 +5,7 @@
  * context, handed over in the order the game submits them. See native_gfx.h. */
 #define _GNU_SOURCE
 #include <inttypes.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,7 +22,7 @@
 /* ---- Lists ---- */
 enum { CONTEXTS = 64, LCUE_OFFSET = 0x1c8 };
 static struct { uint64_t context; NativeList *list; } contexts[CONTEXTS];
-static volatile int contexts_lock;
+static pthread_mutex_t contexts_mutex = PTHREAD_MUTEX_INITIALIZER;
 static NativeList *frame_head, *frame_tail;       /* submitted lists of the frame being built */
 static uint64_t frames, stat_draws, stat_bytes, stat_lists, stat_commands;
 static volatile uint64_t stat_ns;
@@ -39,37 +40,49 @@ void native_list_free(NativeList *list) {
 }
 
 static NativeList *list_of(uint64_t context) {
-    for (int i = 0; i < CONTEXTS; ++i)
-        if (contexts[i].context == context) {
-            if (!contexts[i].list) {
-                NativeList *list = calloc(1, sizeof(*list));
-                if (!list) abort();
-                list->context = context;
-                list->index_bytes = 2;
-                contexts[i].list = list;
-            }
-            return contexts[i].list;
+    for (int i = 0; i < CONTEXTS; ++i) {
+        if (__atomic_load_n(&contexts[i].context, __ATOMIC_ACQUIRE) == context) {
+            NativeList *list = __atomic_load_n(&contexts[i].list, __ATOMIC_ACQUIRE);
+            if (list) return list;
+            break;
         }
-    while (__atomic_exchange_n(&contexts_lock, 1, __ATOMIC_ACQUIRE)) { }
+    }
+    pthread_mutex_lock(&contexts_mutex);
     int slot = -1;
-    for (int i = 0; i < CONTEXTS && slot < 0; ++i)
-        if (!contexts[i].context) slot = i;
-    if (slot < 0) { fprintf(stderr, "Native: more than %d graphics contexts\n", CONTEXTS); abort(); }
-    contexts[slot].list = NULL;
-    __atomic_store_n(&contexts[slot].context, context, __ATOMIC_RELEASE);
-    __atomic_store_n(&contexts_lock, 0, __ATOMIC_RELEASE);
-    return list_of(context);
+    for (int i = 0; i < CONTEXTS; ++i) {
+        if (contexts[i].context == context) { slot = i; break; }
+        if (slot < 0 && !contexts[i].context) slot = i;
+    }
+    if (slot < 0) {
+        pthread_mutex_unlock(&contexts_mutex);
+        fprintf(stderr, "Native: more than %d graphics contexts\n", CONTEXTS);
+        abort();
+    }
+    if (!contexts[slot].list) {
+        NativeList *list = calloc(1, sizeof(*list));
+        if (!list) { pthread_mutex_unlock(&contexts_mutex); abort(); }
+        list->context = context;
+        list->index_bytes = 2;
+        __atomic_store_n(&contexts[slot].list, list, __ATOMIC_RELEASE);
+    }
+    if (!contexts[slot].context)
+        __atomic_store_n(&contexts[slot].context, context, __ATOMIC_RELEASE);
+    NativeList *result = contexts[slot].list;
+    pthread_mutex_unlock(&contexts_mutex);
+    return result;
 }
 
 /* Room for a command with `bytes` of payload; returns the payload. */
 static void *emit(NativeList *list, uint32_t op, size_t bytes) {
     bytes = (bytes + 7) & ~(size_t)7;
+    if (bytes > UINT32_MAX) { fprintf(stderr, "Native: command payload too large (%zu bytes)\n", bytes); abort(); }
     const size_t need = list->used + sizeof(NativeCommand) + bytes;
     if (need > list->capacity) {
         size_t capacity = list->capacity ? list->capacity * 2 : (size_t)1 << 16;
         while (capacity < need) capacity *= 2;
-        list->data = realloc(list->data, capacity);
-        if (!list->data) abort();
+        uint8_t *grown = realloc(list->data, capacity);
+        if (!grown) abort();
+        list->data = grown;
         list->capacity = capacity;
     }
     NativeCommand *command = (NativeCommand *)(list->data + list->used);
@@ -200,7 +213,7 @@ static ABI void hook_constants(void *l, uint32_t stage, uint32_t slot, const voi
     NativeList *list = of_lcue(l);
     GnmBuffer buffer = {0};
     if (b) gnm_buffer(b, &buffer);
-    uint64_t bytes = b ? gnm_buffer_bytes(&buffer) : 0;
+    uint64_t bytes = b && buffer.address ? gnm_buffer_bytes(&buffer) : 0;
     if (bytes > (1u << 20)) bytes = 0;
     uint32_t *p = emit(list, NC_CONSTANTS, 24 + bytes);
     p[0] = stage; p[1] = slot; p[2] = (uint32_t)bytes; p[3] = 0;
@@ -248,11 +261,17 @@ static ABI void hook_vs(void *l, const void *shader, uint64_t modifier, uint64_t
     /* Each fetch shader is described once in the log. */
     static uint64_t seen[256];
     static uint32_t seen_count;
+    static pthread_mutex_t seen_mutex = PTHREAD_MUTEX_INITIALIZER;
+    int first_seen = 0;
+    pthread_mutex_lock(&seen_mutex);
     uint32_t k = 0;
-    while (k < __atomic_load_n(&seen_count, __ATOMIC_ACQUIRE) && seen[k] != fetch) ++k;
+    while (k < seen_count && seen[k] != fetch) ++k;
     if (k == seen_count && k < 256) {
-        seen[seen_count] = fetch;
-        __atomic_store_n(&seen_count, k + 1, __ATOMIC_RELEASE);
+        seen[seen_count++] = fetch;
+        first_seen = 1;
+    }
+    pthread_mutex_unlock(&seen_mutex);
+    if (first_seen) {
         GnmShader s = {0};
         if (shader) gnm_shader(shader, &s);
         char text[256];
@@ -277,6 +296,7 @@ static ABI void hook_cs(void *l, const void *shader, void *table) {
  * the game reuses that memory before the renderer gets to the list. */
 static ABI void hook_draw_index(void *c, uint32_t count, const void *indices, int flags) {
     (void)flags;
+    if (count && !indices) return;
     const uint64_t start = now_ns();
     NativeList *list = of_context(c);
     const uint32_t index_bytes = list->index_bytes;
@@ -294,10 +314,10 @@ static ABI void hook_draw_index(void *c, uint32_t count, const void *indices, in
     uint32_t stream_count = 0, range_count = 0;
     /* Only the streams the vertex shader reads, in its input order, when its fetch shader is
      * known; otherwise every bound stream. */
-    const uint32_t wanted = list->fetch_known ? list->fetch_count : 32;
-    for (uint32_t i = 0; i < wanted; ++i) {
+    const uint32_t wanted = list->fetch_known && list->fetch_count < 32 ? list->fetch_count : 32;
+    for (uint32_t i = 0; i < wanted && stream_count < 32; ++i) {
         const uint32_t slot = list->fetch_known ? list->fetch_slot[i] : i;
-        if (!(list->stream_mask & (1u << slot))) continue;
+        if (slot >= 32 || !(list->stream_mask & (1u << slot))) continue;
         GnmBuffer buffer;
         gnm_buffer(list->stream_raw[slot], &buffer);
         if (!buffer.address) continue;
@@ -312,16 +332,29 @@ static ABI void hook_draw_index(void *c, uint32_t count, const void *indices, in
         s->slot = slot; s->stride = stride; s->format = buffer.format; s->number = buffer.number;
         s->location = list->fetch_known ? i : NATIVE_NO_LOCATION;
         memcpy(s->swizzle, buffer.swizzle, 4);
-        /* Interleaved inputs share one range. */
-        uint32_t r = 0;
-        for (; r < range_count; ++r)
-            if (begin <= ranges[r].end && end >= ranges[r].start) break;
-        if (r == range_count) { ranges[range_count].start = begin; ranges[range_count].end = end; ++range_count; }
-        else {
-            if (begin < ranges[r].start) ranges[r].start = begin;
-            if (end > ranges[r].end) ranges[r].end = end;
+        /* Interleaved inputs share one range; merge transitively if this stream bridges two. */
+        uint32_t target = range_count;
+        for (uint32_t r = 0; r < range_count; ++r) {
+            if (begin <= ranges[r].end && end >= ranges[r].start) {
+                if (target == range_count) {
+                    target = r;
+                    if (begin < ranges[r].start) ranges[r].start = begin;
+                    if (end > ranges[r].end) ranges[r].end = end;
+                } else {
+                    if (ranges[r].start < ranges[target].start) ranges[target].start = ranges[r].start;
+                    if (ranges[r].end > ranges[target].end) ranges[target].end = ranges[r].end;
+                    for (uint32_t prev = 0; prev + 1 < stream_count; ++prev) {
+                        if (streams[prev].range == r) streams[prev].range = target;
+                        else if (streams[prev].range > r) --streams[prev].range;
+                    }
+                    memmove(&ranges[r], &ranges[r + 1], (range_count - r - 1) * sizeof(ranges[0]));
+                    --range_count;
+                    --r;
+                }
+            }
         }
-        s->range = r;
+        if (target == range_count) { ranges[range_count].start = begin; ranges[range_count].end = end; ++range_count; }
+        s->range = target;
         s->offset = 0;
     }
     size_t bytes = sizeof(NativeDraw) + stream_count * sizeof(NativeStream) + range_count * sizeof(NativeRange);
@@ -350,9 +383,10 @@ static ABI void hook_draw_index(void *c, uint32_t count, const void *indices, in
         out_ranges[r].address = ranges[r].start;
         out_ranges[r].bytes = (uint32_t)(ranges[r].end - ranges[r].start);
         out_ranges[r].data = (uint32_t)range_at[r];
-        memcpy(payload + range_at[r], (const void *)(uintptr_t)ranges[r].start, out_ranges[r].bytes);
+        if (out_ranges[r].bytes)
+            memcpy(payload + range_at[r], (const void *)(uintptr_t)ranges[r].start, out_ranges[r].bytes);
     }
-    memcpy(payload + index_at, indices, (size_t)count * index_bytes);
+    if (count) memcpy(payload + index_at, indices, (size_t)count * index_bytes);
     ++list->draws;
     __atomic_add_fetch(&stat_bytes, bytes, __ATOMIC_RELAXED);
     __atomic_add_fetch(&stat_ns, now_ns() - start, __ATOMIC_RELAXED);
@@ -467,12 +501,19 @@ void native_dump_frame(NativeList *lists, const char *path) {
  * (or is counted and dropped). */
 static void submit_list(void *c, int flip) {
     const uint64_t context = (uint64_t)(uintptr_t)c;
-    NativeList *list = NULL;
+    NativeList *list = NULL, *lists = NULL;
+    uint64_t frame_num = 0;
+    uint64_t log_lists = 0, log_draws = 0, log_commands = 0;
+    pthread_mutex_lock(&contexts_mutex);
     for (int i = 0; i < CONTEXTS; ++i)
-        if (contexts[i].context == context) { list = contexts[i].list; contexts[i].list = NULL; break; }
+        if (contexts[i].context == context) {
+            list = contexts[i].list;
+            __atomic_store_n(&contexts[i].list, NULL, __ATOMIC_RELEASE);
+            break;
+        }
     if (!list) {
         list = calloc(1, sizeof(*list));
-        if (!list) abort();
+        if (!list) { pthread_mutex_unlock(&contexts_mutex); abort(); }
         list->context = context;
     }
     list->flip = (uint32_t)flip;
@@ -483,8 +524,17 @@ static void submit_list(void *c, int flip) {
     ++stat_lists;
     for (size_t at = 0; at < list->used; at += sizeof(NativeCommand) + ((NativeCommand *)(list->data + at))->bytes)
         ++stat_commands;
+    if (flip) {
+        frame_num = ++frames;
+        if (frame_num % 600 == 0) {
+            log_lists = stat_lists; log_draws = stat_draws; log_commands = stat_commands;
+            stat_lists = stat_draws = stat_commands = 0;
+        }
+        lists = frame_head;
+        frame_head = frame_tail = NULL;
+    }
+    pthread_mutex_unlock(&contexts_mutex);
     if (!flip) return;
-    ++frames;
     const char *trigger = getenv("VW_NATIVE_DUMP_TRIGGER");
     if (trigger && *trigger) {
         FILE *f = fopen(trigger, "r");
@@ -493,22 +543,19 @@ static void submit_list(void *c, int flip) {
             fclose(f);
             remove(trigger);
             const char *dir = getenv("VW_NATIVE_DUMP_DIR");
-            snprintf(path, sizeof(path), "%s/native_frame_%06" PRIu64 ".txt", dir && *dir ? dir : ".", frames);
-            native_dump_frame(frame_head, path);
-            printf("Native: frame %" PRIu64 " written to %s\n", frames, path);
+            snprintf(path, sizeof(path), "%s/native_frame_%06" PRIu64 ".txt", dir && *dir ? dir : ".", frame_num);
+            native_dump_frame(lists, path);
+            printf("Native: frame %" PRIu64 " written to %s\n", frame_num, path);
             fflush(stdout);
         }
     }
-    if (frames % 600 == 0) {
+    if (frame_num % 600 == 0) {
         printf("Native: %" PRIu64 " frames; per frame %.1f lists, %.0f draws, %.0f commands, %.0f KiB copied, %.2f ms recording draws\n",
-               frames, stat_lists / 600.0, stat_draws / 600.0, stat_commands / 600.0,
+               frame_num, log_lists / 600.0, log_draws / 600.0, log_commands / 600.0,
                (double)__atomic_exchange_n(&stat_bytes, 0, __ATOMIC_RELAXED) / 600.0 / 1024.0,
                (double)__atomic_exchange_n(&stat_ns, 0, __ATOMIC_RELAXED) / 600.0 / 1e6);
         fflush(stdout);
-        stat_lists = stat_draws = stat_commands = 0;
     }
-    NativeList *lists = frame_head;
-    frame_head = frame_tail = NULL;
     native_render_frame(lists);
 }
 static ABI int hook_submit(void *c, uint64_t workload) {
