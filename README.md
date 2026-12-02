@@ -126,7 +126,9 @@ Overworld Menu (with the game's Yes/No question). The menu has four tabs:
 - **Performance:** **FPS limit** (Off, 50, 45, 40 or 30: less GPU work, heat and battery use;
   the game keeps its normal speed; on a 60 Hz screen 30 is the smoothest), render resolution and,
   on the shadPS4 renderer, frames queued and shader compilation.
-- **Overlay:** the performance overlay.
+- **Overlay:** the performance overlay, language choice, **Unlock True Zenoiran difficulty**
+  (offers True Zenoiran at the New Game difficulty prompt after Palevia Harbor without needing a
+  cleared save; `unlock_true_zenoiran=1` in `vw.ini` or `VW_UNLOCK_TRUE_ZENOIRAN=1`), and update checks.
 - **Controls:** keyboard and controller button bindings, saved in `vw.ini`, and the
   **button icons** the game shows: Auto (follows the controller in use), PlayStation, Xbox or
   Nintendo. The Xbox and Nintendo icons are the game's own, from its Xbox and Switch releases.

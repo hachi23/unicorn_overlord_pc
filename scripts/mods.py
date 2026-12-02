@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Merge loose-file mods through links, preserving the original game and mod files."""
 import argparse
+import errno
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import sys
 import tempfile
 
@@ -113,34 +115,105 @@ def mod_files(folder, names):
             yield relative, source
 
 
-# Windows without the symlink privilege (Developer Mode off): directories become junctions,
-# files hard links (copies across volumes). Those are not symlinks, so the overlay remembers
-# what it linked and where to.
+# Windows without the symlink privilege (Developer Mode off): directories become junctions
+# (or real directories when the filesystem rejects junctions, e.g. exFAT/FAT32), and files
+# hard links (exclusive copies when hard links are unavailable). Those are not symlinks, so
+# the overlay remembers what it linked and where to.
+WINDOWS = os.name == 'nt'
 LINKED = {}
 
 
-def make_link(link, target):
+def _entry_exists(path):
+    """Whether `path` exists as any entry (including broken symlinks or junctions)."""
+    try:
+        os.lstat(path)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def _is_ordinary_empty_dir(path):
+    """Whether `path` is an ordinary (non-symlink, non-reparse-point) empty directory."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    if path.is_symlink() or (hasattr(path, 'is_junction') and path.is_junction()):
+        return False
+    if getattr(st, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400):
+        return False
+    return next(path.iterdir(), None) is None
+
+
+def _copy_file(target, link):
+    """Exclusive byte copy: avoids CopyFile2 quirks (WinError 1), never overwrites an existing
+    hard link, and does not copy read-only attributes that break Windows cleanup."""
+    with open(target, 'rb') as src, open(link, 'xb') as dst:
+        shutil.copyfileobj(src, dst, 1024 * 1024)
+
+
+def make_link(link, target, seen=None):
+    if _entry_exists(link):
+        raise FileExistsError(errno.EEXIST, 'Overlay target already exists', str(link))
     try:
         link.symlink_to(target, target_is_directory=target.is_dir())
         return
     except OSError:
-        if os.name != 'nt':
+        if not WINDOWS:
             raise
     if target.is_dir():
         import _winapi
-        _winapi.CreateJunction(str(target), str(link))
+        try:
+            _winapi.CreateJunction(str(target), str(link))
+        except OSError:
+            # CPython's CreateJunction calls CreateDirectoryW before FSCTL_SET_REPARSE_POINT
+            # and leaves the empty directory behind when the volume rejects reparse points
+            # (e.g. exFAT/FAT32 returning WinError 1 "Incorrect function", #121).
+            if _entry_exists(link):
+                if not _is_ordinary_empty_dir(link):
+                    raise
+            else:
+                link.mkdir()
+            resolved = target.resolve(strict=True)
+            seen = set() if seen is None else seen
+            if resolved in seen:
+                raise ValueError(f'Directory cycle while building overlay: {target}')
+            next_seen = seen | {resolved}
+            for entry in target.iterdir():
+                make_link(link / entry.name, entry, next_seen)
+            return
     else:
         try:
             os.link(target, link)
         except OSError:
-            shutil.copy2(target, link)
+            _copy_file(target, link)
     LINKED[str(link)] = target
 
 
 def symlinks_work(directory):
-    probe = Path(tempfile.mkdtemp(prefix='link-test-', dir=directory))
+    try:
+        probe = Path(tempfile.mkdtemp(prefix='link-test-', dir=directory))
+    except OSError:
+        return False
     try:
         (probe / 'link').symlink_to(probe, target_is_directory=True)
+        return True
+    except OSError:
+        return False
+    finally:
+        shutil.rmtree(probe, ignore_errors=True)
+
+
+def _hardlinks_work(directory, sample_file):
+    """Whether `directory` can host a hard link to `sample_file`."""
+    try:
+        probe = Path(tempfile.mkdtemp(prefix='link-test-', dir=directory))
+    except OSError:
+        return False
+    try:
+        os.link(sample_file, probe / 'link')
         return True
     except OSError:
         return False
@@ -550,10 +623,17 @@ def build_overlay(game, out, mods, languages=None, text_language=None):
         return game
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    if os.name == 'nt' and not symlinks_work(out) and out.drive.casefold() != game.drive.casefold():
-        # Hard links only reach files on the same volume: the overlay goes beside the game.
-        out = game.parent
-    overlay = Path(tempfile.mkdtemp(prefix='mod-game-', dir=out))
+    overlay_root = out
+    if WINDOWS and not symlinks_work(out):
+        sample = next((e for e in game.iterdir() if e.is_file() and not e.is_symlink()), None)
+        if (sample is not None and game.parent != game
+                and not _hardlinks_work(out, sample)
+                and _hardlinks_work(game.parent, sample)):
+            # Hard links only reach files on the same volume: put the overlay beside the game
+            # when that directory is writable and supports hard links to it.
+            overlay_root = game.parent
+    overlay = Path(tempfile.mkdtemp(prefix='mod-game-', dir=overlay_root))
+    LINKED.clear()
     try:
         for entry in game.iterdir():
             make_link(overlay / entry.name, entry)
@@ -566,7 +646,10 @@ def build_overlay(game, out, mods, languages=None, text_language=None):
                 expand(parent)
             destination = child(parent, relative.parts[-1])
             if is_link(destination):
-                replaced += link_target(destination).is_relative_to(game)
+                target = link_target(destination)
+                if target.is_dir():
+                    raise ValueError(f'File/directory conflict: {relative}')
+                replaced += target.is_relative_to(game)
                 remove_link(destination)
             elif destination.exists():
                 raise ValueError(f'File/directory conflict: {relative}')
@@ -582,8 +665,13 @@ def build_overlay(game, out, mods, languages=None, text_language=None):
         pictures.prune()
         return overlay
     except BaseException:
-        shutil.rmtree(overlay)
+        try:
+            shutil.rmtree(overlay)
+        except OSError as cleanup_error:
+            print(f'Mods: cleanup failed for {overlay}: {cleanup_error}', file=sys.stderr)
         raise
+    finally:
+        LINKED.clear()
 
 
 def main():

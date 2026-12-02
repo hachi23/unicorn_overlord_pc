@@ -69,12 +69,21 @@ int ns_find_shaders(const uint32_t *words, size_t size, void (*found)(const NsSh
             ++*failed;
             continue;
         }
+        const uint32_t regs = s.vertex ? 7 : 12;
+        const size_t fixed_end = header + 0x18 + (size_t)regs * 4 + 4;
+        if (fixed_end > start) {
+            fprintf(stderr, "%08x: header truncated before counts\n", hash);
+            ++*failed;
+            continue;
+        }
         uint32_t common;
         memcpy(&common, d + header + 0x10, 4);
-        const uint32_t slots = common >> 24, regs = s.vertex ? 7 : 12;
+        const uint32_t slots = common >> 24;
         memcpy(s.regs, d + header + 0x18, regs * 4);
         const uint8_t *counts = d + header + 0x18 + regs * 4, *at = counts + 4;
-        int bad = slots > NS_MAX_SLOTS || counts[0] > NS_MAX_SEMANTICS || (s.vertex && counts[1] > NS_MAX_SEMANTICS);
+        const size_t extra = (size_t)slots * 4 + (s.vertex ? (size_t)counts[0] * 4 + (size_t)counts[1] * 2 : (size_t)counts[0] * 2);
+        int bad = slots > NS_MAX_SLOTS || counts[0] > NS_MAX_SEMANTICS || (s.vertex && counts[1] > NS_MAX_SEMANTICS) ||
+                  fixed_end + extra > start;
         for (uint32_t i = 0; !bad && i < slots; ++i, at += 4) s.slots[s.slot_count++] = (NsSlot){at[0], at[1], at[2], at[3]};
         if (!bad && s.vertex) {
             for (uint32_t i = 0; i < counts[0]; ++i, at += 4) s.inputs[s.input_count++] = at[0] | at[1] << 8 | at[2] << 16;
@@ -82,7 +91,7 @@ int ns_find_shaders(const uint32_t *words, size_t size, void (*found)(const NsSh
         } else if (!bad) {
             for (uint32_t i = 0; i < counts[0]; ++i, at += 2) s.inputs[s.input_count++] = at[0] | at[1] << 8;
         }
-        if (bad || at > d + start) {
+        if (bad) {
             fprintf(stderr, "%08x: header not understood\n", hash);
             ++*failed;
             continue;

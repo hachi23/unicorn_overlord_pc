@@ -256,6 +256,7 @@ static uint32_t function_var(Ctx *c, uint32_t pointer_type, uint32_t initial) {
     return r;
 }
 static uint32_t vgpr_var(Ctx *c, unsigned v) {
+    if (v >= 256) { fail(c, "vector register %u", v); v = 0; }
     if (!c->vgpr[v]) c->vgpr[v] = function_var(c, c->p_fn_u32, const_u32(c, 0));
     return c->vgpr[v];
 }
@@ -265,6 +266,7 @@ static uint32_t sgpr_var(Ctx *c, unsigned s) {
     return c->sgpr[s];
 }
 static uint32_t mask_var(Ctx *c, unsigned s) {
+    if (s / 2 >= 64) { fail(c, "mask register %u", s); s = 0; }
     if (!c->mask[s / 2]) c->mask[s / 2] = function_var(c, c->p_fn_bool, c->c_true);
     return c->mask[s / 2];
 }
@@ -518,7 +520,7 @@ static void image_sample(Ctx *c, const NsInst *n) {
 /* ---- Exports ---- */
 
 static uint32_t output_var(Ctx *c, unsigned location) {
-    if (location >= 32) { fail(c, "output location %u", location); location = 0; }
+    if (location >= 32 || location == INDEX_LOCATION) { fail(c, "output location %u", location); location = 0; }
     if (!c->outputs[location]) {
         c->outputs[location] = global(c, type_pointer(c, StorageOutput, c->t_v4f32), StorageOutput);
         decorate1(c, c->outputs[location], DecorationLocation, location);
@@ -573,12 +575,19 @@ static void export(Ctx *c, const NsInst *n) {
 }
 
 static uint32_t input_var(Ctx *c, unsigned attr) {
-    if (attr >= c->s->input_count) { fail(c, "interpolated attribute %u of %u", attr, c->s->input_count); attr = 0; }
+    if (attr >= c->s->input_count || attr >= 32) { fail(c, "interpolated attribute %u of %u", attr, c->s->input_count); attr = 0; }
     if (!c->inputs[attr]) {
         const unsigned semantic = c->s->inputs[attr] & 0xff;
-        if (semantic < 15) fail(c, "input semantic %u", semantic);
+        const unsigned location = semantic >= 15 ? semantic - 15 : 32;
+        if (location >= 32 || location == INDEX_LOCATION) {
+            fail(c, "input semantic %u", semantic);
+        } else {
+            for (unsigned prev = 0; prev < 32; ++prev)
+                if (c->inputs[prev] && ((c->s->inputs[prev] & 0xff) == semantic))
+                    fail(c, "duplicate input location %u", location);
+        }
         c->inputs[attr] = global(c, type_pointer(c, StorageInput, c->t_v4f32), StorageInput);
-        decorate1(c, c->inputs[attr], DecorationLocation, semantic - 15);
+        decorate1(c, c->inputs[attr], DecorationLocation, location < 32 && location != INDEX_LOCATION ? location : 0);
         if (c->s->inputs[attr] >> 10 & 1) decorate(c, c->inputs[attr], DecorationFlat);
     }
     return c->inputs[attr];
