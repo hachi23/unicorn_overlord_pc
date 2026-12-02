@@ -293,7 +293,7 @@ static uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags flags) {
     fprintf(stderr, "Native: no memory type for %x\n", (unsigned)flags);
     abort();
 }
-static void allocate_image_memory(const VkMemoryAllocateInfo *allocate, VkDeviceMemory *memory);
+static void allocate_device_memory(const VkMemoryAllocateInfo *allocate, VkDeviceMemory *memory, const char *what);
 
 static Image image_create(uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage, const uint8_t *swizzle) {
     Image image;
@@ -305,7 +305,7 @@ static Image image_create(uint32_t width, uint32_t height, VkFormat format, VkIm
     vkGetImageMemoryRequirements(device, image.image, &need);
     const VkMemoryAllocateInfo allocate = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = need.size,
         .memoryTypeIndex = memory_type(need.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
-    allocate_image_memory(&allocate, &image.memory);
+    allocate_device_memory(&allocate, &image.memory, "image");
     image.bytes = need.size;
     CHECK(vkBindImageMemory(device, image.image, image.memory, 0));
     VkImageViewCreateInfo view = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = image.image,
@@ -359,7 +359,7 @@ static void buffer_create(VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer 
         .pNext = (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) ? &flags : NULL, .allocationSize = need.size,
         .memoryTypeIndex = memory_type(need.memoryTypeBits,
                                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
-    allocate_image_memory(&allocate, memory);
+    allocate_device_memory(&allocate, memory, "buffer");
     CHECK(vkBindBufferMemory(device, *buffer, *memory, 0));
     void *p;
     CHECK(vkMapMemory(device, *memory, 0, size, 0, &p));
@@ -460,6 +460,8 @@ static void to_general(VkImage image, VkImageLayout from) {
 
 /* ---- Address maps: game address -> index + 1 (0: empty), open addressing ---- */
 enum { MAP_SIZE = 8192 };
+_Static_assert((uint32_t)MAX_TARGETS < (uint32_t)MAP_SIZE && (uint32_t)MAX_TEXTURES < (uint32_t)MAP_SIZE,
+               "address maps must outsize live entries");
 typedef struct { uint64_t key[MAP_SIZE]; uint32_t value[MAP_SIZE]; } Map;
 static uint32_t map_home(uint64_t key) { return (uint32_t)((key * 0x9e3779b97f4a7c15ull) >> 51) & (MAP_SIZE - 1); }
 static uint32_t map_slot(const Map *m, uint64_t key) {
@@ -625,7 +627,11 @@ static Target *target_get(const GnmTarget *t) {
     target->image = image_create(t->width, t->height, VK_FORMAT_R8G8B8A8_UNORM,
                                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, NULL);
-    map_set(&target_map, t->address, (uint32_t)(target - targets) + 1);
+    if (!map_set(&target_map, t->address, (uint32_t)(target - targets) + 1)) {
+        image_destroy(&target->image);
+        fprintf(stderr, "Native: render target address map full\n");
+        abort();
+    }
     target_bytes += target->image.bytes;
     ++targets_created;
     ++target_count;
@@ -847,15 +853,17 @@ static Texture *texture_slot(void) {
 /* A count limit cannot bound VRAM: two textures can differ in size by orders of magnitude.
  * Reclaim unused images (and completed frame retirements/staging) on allocation failure, even
  * when the cache still has free slots. */
-static void allocate_image_memory(const VkMemoryAllocateInfo *allocate, VkDeviceMemory *memory) {
+_Static_assert(FRAMES == 2, "OOM recovery waits on the single previous frame slot");
+static void allocate_device_memory(const VkMemoryAllocateInfo *allocate, VkDeviceMemory *memory, const char *what) {
+    const char *label = what ? what : "device";
     VkResult result = vkAllocateMemory(device, allocate, NULL, memory);
     if ((result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_TOO_MANY_OBJECTS) && frame_number > 0) {
         const int heap = allocate->memoryTypeIndex < memory_properties.memoryTypeCount
             ? (int)memory_properties.memoryTypes[allocate->memoryTypeIndex].heapIndex : -1;
         VkDeviceSize reclaimed = 0;
-        fprintf(stderr, "Native: image allocation of %" PRIu64 " bytes failed (%d, type %u heap %d; "
+        fprintf(stderr, "Native: %s allocation of %" PRIu64 " bytes failed (%d, type %u heap %d; "
                         "%u textures / %" PRIu64 " bytes, %u targets / %" PRIu64 " bytes, max allocs %u)\n",
-                (uint64_t)allocate->allocationSize, (int)result, allocate->memoryTypeIndex, heap,
+                label, (uint64_t)allocate->allocationSize, (int)result, allocate->memoryTypeIndex, heap,
                 texture_count, (uint64_t)texture_bytes, target_count, (uint64_t)target_bytes,
                 max_memory_allocations);
         do {
@@ -882,9 +890,9 @@ static void allocate_image_memory(const VkMemoryAllocateInfo *allocate, VkDevice
             result = vkAllocateMemory(device, allocate, NULL, memory);
         } while (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_TOO_MANY_OBJECTS);
         if (result == VK_SUCCESS)
-            fprintf(stderr, "Native: image allocation recovered after freeing %" PRIu64 " bytes\n", (uint64_t)reclaimed);
+            fprintf(stderr, "Native: %s allocation recovered after freeing %" PRIu64 " bytes\n", label, (uint64_t)reclaimed);
     }
-    if (result != VK_SUCCESS) vk_failed(result, "vkAllocateMemory (native image)", __FILE__, __LINE__);
+    if (result != VK_SUCCESS) vk_failed(result, "vkAllocateMemory (native)", __FILE__, __LINE__);
 }
 
 static uint32_t texture_index(const uint8_t raw[32]) {
@@ -920,7 +928,10 @@ static uint32_t texture_index(const uint8_t raw[32]) {
     const uint32_t height = block ? (t.height + 3) / 4 : t.height, pitch = block ? (t.pitch + 3) / 4 : t.pitch;
     x->span = (size_t)pitch * (t.tiling == 13 ? (height + 7) & ~7u : height) * bytes;
     x->image = image_create(t.width, t.height, format, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, t.swizzle);
-    map_set(&texture_map, t.address, (uint32_t)(x - textures) + 1);
+    if (!map_set(&texture_map, t.address, (uint32_t)(x - textures) + 1)) {
+        image_destroy(&x->image);
+        return dummy_texture.index;
+    }
     texture_bytes += x->image.bytes;
     ++textures_created;
     ++texture_count;
@@ -1507,7 +1518,7 @@ static void present_copy(const Target *display) {
         vkGetImageMemoryRequirements(device, next_image, &need);
         const VkMemoryAllocateInfo allocate = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = need.size,
             .memoryTypeIndex = memory_type(need.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
-        allocate_image_memory(&allocate, &next_memory);
+        allocate_device_memory(&allocate, &next_memory, "present image");
         CHECK(vkBindImageMemory(device, next_image, next_memory, 0));
         presents[k].image = next_image;
         presents[k].memory = next_memory;

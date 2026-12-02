@@ -460,3 +460,59 @@ class ModTests(unittest.TestCase):
              mock.patch.object(mods, '_hardlinks_work', side_effect=[False, False]):
             result = mods.build_overlay(self.game, out, [('A', a)])
         self.assertEqual(result.parent, out.resolve())
+
+    def test_windows_non_ntfs_multi_mod_overwrite_and_nested_new_dir(self):
+        # Two mods touching the same file plus a nested new directory on exFAT/FAT32 (#121).
+        mod_a = self.moddir / 'A'
+        (mod_a / 'game_data/data/extra').mkdir(parents=True)
+        (mod_a / 'game_data/data/a.wad').write_bytes(b'from-a')
+        (mod_a / 'game_data/data/extra/new.wad').write_bytes(b'added-a')
+        mod_b = self.moddir / 'B'
+        (mod_b / 'game_data/data/extra').mkdir(parents=True)
+        (mod_b / 'game_data/data/a.wad').write_bytes(b'from-b')
+        (mod_b / 'game_data/data/extra/new.wad').write_bytes(b'added-b')
+        fake_winapi = mock.MagicMock()
+
+        def failing_junction(target, link):
+            os.mkdir(link)
+            raise OSError(1, 'Incorrect function')
+
+        fake_winapi.CreateJunction.side_effect = failing_junction
+
+        with mock.patch.object(mods, 'WINDOWS', True), \
+             mock.patch.object(Path, 'symlink_to', side_effect=OSError(1314, 'privilege not held')), \
+             mock.patch.object(mods.os, 'link', side_effect=OSError(1, 'Incorrect function')), \
+             mock.patch.dict(sys.modules, {'_winapi': fake_winapi}):
+            result = mods.build_overlay(self.game, self.root / 'out-multi', [('A', mod_a), ('B', mod_b)])
+
+        self.assertEqual((result / 'game_data/data/a.wad').read_bytes(), b'from-b')
+        self.assertEqual((result / 'game_data/data/b.wad').read_bytes(), b'untouched')
+        self.assertEqual((result / 'game_data/data/extra/new.wad').read_bytes(), b'added-b')
+        self.assertEqual((self.assets / 'a.wad').read_bytes(), b'original')
+
+    def test_windows_non_ntfs_rejects_non_empty_leftover_and_cycles(self):
+        fake_winapi = mock.MagicMock()
+
+        def dirty_failing_junction(target, link):
+            os.mkdir(link)
+            (Path(link) / 'unexpected').write_bytes(b'x')
+            raise OSError(1, 'Incorrect function')
+
+        fake_winapi.CreateJunction.side_effect = dirty_failing_junction
+        dst = self.root / 'dirty-dst'
+        with mock.patch.object(mods, 'WINDOWS', True), \
+             mock.patch.object(Path, 'symlink_to', side_effect=OSError(1314, 'privilege not held')), \
+             mock.patch.dict(sys.modules, {'_winapi': fake_winapi}), \
+             self.assertRaises(OSError):
+            mods.make_link(dst, self.assets)
+
+        # Directory cycle during recursive fallback must raise ValueError instead of infinite recursion.
+        loop_dir = self.root / 'loop'
+        loop_dir.mkdir()
+        (loop_dir / 'self').symlink_to(loop_dir, target_is_directory=True)
+        fake_winapi.CreateJunction.side_effect = OSError(1, 'Incorrect function')
+        with mock.patch.object(mods, 'WINDOWS', True), \
+             mock.patch.object(Path, 'symlink_to', side_effect=OSError(1314, 'privilege not held')), \
+             mock.patch.dict(sys.modules, {'_winapi': fake_winapi}), \
+             self.assertRaises(ValueError):
+            mods.make_link(self.root / 'loop-out', loop_dir)

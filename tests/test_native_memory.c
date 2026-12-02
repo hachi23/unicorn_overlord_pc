@@ -235,7 +235,7 @@ static void test_pressure(void) {
 
     VkMemoryAllocateInfo info = {.allocationSize = 10};
     VkDeviceMemory memory;
-    allocate_image_memory(&info, &memory);
+    allocate_device_memory(&info, &memory, "image");
     assert(freed == 10 && destroyed_images == 1 && waits == 0);
     assert(texture_count == 2 && texture_slot() == &textures[0]);
     assert(map_get(&texture_map, textures[0].address) == 0);
@@ -243,7 +243,7 @@ static void test_pressure(void) {
 
     /* Needs 35 bytes: waits on frame 9, reclaims retired target (20) + staging (5) + texture[1] (10). */
     info.allocationSize = 35;
-    allocate_image_memory(&info, &memory);
+    allocate_device_memory(&info, &memory, "image");
     assert(freed == 45 && destroyed_images == 3 && destroyed_buffers == 1 && waits == 1);
     assert(completed_frame == 9);
     assert(target_count == 0 && !target_bytes && free_targets == old);
@@ -314,7 +314,7 @@ static void test_superseded_texture_and_pitch_identity(void) {
     available = 0;
     VkMemoryAllocateInfo info = {.allocationSize = 64};
     VkDeviceMemory mem;
-    allocate_image_memory(&info, &mem);
+    allocate_device_memory(&info, &mem, "buffer");
     assert(!textures[0].image.image && textures[2].image.image);
     assert(map_get(&texture_map, addr) == 2);
 #ifdef _WIN32
@@ -343,7 +343,7 @@ static void test_early_frame_and_fragmentation_and_too_many_objects(void) {
     available = 0;
     VkMemoryAllocateInfo info = {.allocationSize = 10};
     VkDeviceMemory mem;
-    allocate_image_memory(&info, &mem);
+    allocate_device_memory(&info, &mem, "buffer");
     assert(waits == 1 && completed_frame == 1);
     assert(texture_count == 0 && destroyed_images == 2);
 }
@@ -527,6 +527,50 @@ static void test_corrupt_shader_module_fails_gracefully(void) {
     remove("/tmp/deadc0de.spv");
 }
 
+static void test_sustained_vram_pressure_churn(void) {
+    reset_state();
+    available = 512;
+    for (uint64_t f = 2; f <= 200; ++f) {
+        frame_number = f;
+        completed_frame = f - 2;
+        frame = &frames[f % FRAMES];
+        /* Retire a target on the previous frame to mimic battle/map transitions. */
+        Frame *prev = &frames[(f - 1) % FRAMES];
+        if (!prev->retired_targets) {
+            Target *rt = free_targets ? free_targets : &targets[target_slots++];
+            if (rt == free_targets) free_targets = rt->next;
+            VkDeviceMemory tmem = VK_NULL_HANDLE;
+            const VkMemoryAllocateInfo tinfo = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = 64};
+            allocate_device_memory(&tinfo, &tmem, "image");
+            *rt = (Target){.address = 0x9000 + f, .width = 64, .height = 64,
+                           .image = {.image = (VkImage)(uintptr_t)1, .memory = tmem, .view = (VkImageView)(uintptr_t)1,
+                                     .index = 1, .bytes = 64}};
+            target_count++;
+            target_bytes += 64;
+            rt->next = prev->retired_targets;
+            prev->retired_targets = rt;
+        }
+        /* Allocate and supersede textures across frames under a tight VRAM budget. */
+        Texture *slot = texture_slot();
+        if (slot) {
+            const uint64_t addr = 0x100000 + (f % 16) * 0x1000;
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            const VkMemoryAllocateInfo info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = 128};
+            allocate_device_memory(&info, &mem, "image");
+            assert(mem != VK_NULL_HANDLE);
+            slot->address = addr;
+            slot->used = f;
+            slot->image = (Image){.image = (VkImage)(uintptr_t)1, .memory = mem, .view = (VkImageView)(uintptr_t)1,
+                                  .index = (uint32_t)(slot - textures) + 1, .bytes = 128};
+            assert(map_set(&texture_map, addr, (uint32_t)(slot - textures) + 1));
+            texture_count++;
+            texture_bytes += 128;
+        }
+        assert(available <= 512);
+    }
+    assert(texture_evictions > 0);
+}
+
 int main(void) {
     test_pressure();
     test_superseded_texture_and_pitch_identity();
@@ -537,6 +581,7 @@ int main(void) {
     test_present_snapshot_and_shown_eviction();
     test_draw_early_scissor_and_viewport_culling();
     test_corrupt_shader_module_fails_gracefully();
+    test_sustained_vram_pressure_churn();
     puts("Native renderer memory tests passed");
     return 0;
 }
