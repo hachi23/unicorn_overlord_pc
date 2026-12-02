@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Exercise the renderer's resource lifetime code with a deterministic Vulkan memory budget. */
+#define _GNU_SOURCE
 #include <assert.h>
 #ifdef _WIN32
 #include <windows.h>
@@ -507,24 +508,34 @@ static void test_draw_early_scissor_and_viewport_culling(void) {
 
 static void test_corrupt_shader_module_fails_gracefully(void) {
     reset_state();
-    snprintf(shader_dir, sizeof(shader_dir), "/tmp");
+#ifdef _WIN32
+    const char *tmp = getenv("TEMP");
+    if (!tmp || !*tmp) tmp = getenv("TMP");
+    if (!tmp || !*tmp) tmp = ".";
+#else
+    const char *tmp = "/tmp";
+#endif
+    snprintf(shader_dir, sizeof(shader_dir), "%s", tmp);
+    char path[512];
     /* 3-byte truncated .spv: must return VK_NULL_HANDLE without aborting. */
-    FILE *f = fopen("/tmp/deadbeef.spv", "wb");
+    snprintf(path, sizeof(path), "%s/deadbeef.spv", shader_dir);
+    FILE *f = fopen(path, "wb");
     assert(f);
     fwrite("abc", 1, 3, f);
     fclose(f);
     assert(module_load(0xdeadbeefu) == VK_NULL_HANDLE);
-    remove("/tmp/deadbeef.spv");
+    remove(path);
 
     /* Valid size but vkCreateShaderModule fails: must return VK_NULL_HANDLE without aborting. */
-    f = fopen("/tmp/deadc0de.spv", "wb");
+    snprintf(path, sizeof(path), "%s/deadc0de.spv", shader_dir);
+    f = fopen(path, "wb");
     assert(f);
     const uint32_t bad[4] = {1, 2, 3, 4};
     fwrite(bad, 4, 4, f);
     fclose(f);
     shader_module_result = VK_ERROR_INVALID_SHADER_NV;
     assert(module_load(0xdeadc0deu) == VK_NULL_HANDLE);
-    remove("/tmp/deadc0de.spv");
+    remove(path);
 }
 
 static void test_sustained_vram_pressure_churn(void) {

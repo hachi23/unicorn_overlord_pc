@@ -437,8 +437,15 @@ class ModTests(unittest.TestCase):
 
     def test_build_overlay_cleanup_error_preserves_original_error(self):
         a = self.mod('A')
+        real_rmtree = mods.shutil.rmtree
+
+        def fail_overlay_cleanup(path, *args, **kwargs):
+            if 'mod-game-' in str(path):
+                raise PermissionError('locked')
+            return real_rmtree(path, *args, **kwargs)
+
         with mock.patch.object(mods, 'make_link', side_effect=OSError(28, 'No space left on device')), \
-             mock.patch.object(mods.shutil, 'rmtree', side_effect=PermissionError('locked')):
+             mock.patch.object(mods.shutil, 'rmtree', side_effect=fail_overlay_cleanup):
             with self.assertRaises(OSError) as ctx:
                 mods.build_overlay(self.game, self.root / 'out', [('A', a)])
         self.assertEqual(ctx.exception.errno, 28)
