@@ -67,8 +67,13 @@ int main() {
     }
     _putenv_s("VW_CONFIG", path);
     _putenv_s("VW_ASYNC_SHADERS", "");
+    _putenv_s("VW_UNLOCK_TRUE_ZENOIRAN", "");
     auto& v = VwSettings::Get();
     VwSettings::Load();
+    assert(!v.unlock_true_zenoiran && vwgpu_unlock_true_zenoiran() == 0);
+    uint32_t live_slot = 0;
+    vwgpu_register_true_zenoiran_slot(&live_slot);
+    assert(live_slot == 4u);
     assert(v.display_mode == G::Borderless && !v.vsync && !v.async_shaders);
     assert(v.render_resolution == 3 && v.aspect_ratio == 1 && !v.deferred_readback && v.stale_readback);
     assert(v.fsr1 && !v.rcas && v.rcas_strength == 40 && v.frames_queued == 2);
@@ -115,12 +120,22 @@ int main() {
                "rcas_strength=250\nframes_queued=9\nanime4k=7\n";
     }
     _putenv_s("VW_ASYNC_SHADERS", "1");  // the environment still wins at start
+    _putenv_s("VW_UNLOCK_TRUE_ZENOIRAN", "1");
     v.async_shaders = false;
     VwSettings::Load();
     assert(v.display_mode == G::Windowed && v.render_resolution == 0 && v.aspect_ratio == 0);
     assert(v.rcas_strength == 75 && v.frames_queued == 1 && v.anime4k == G::Anime4kOff);
     assert(v.fps_limit == 0);  // 7 is not one of the choices
     assert(v.async_shaders);
+    assert(v.unlock_true_zenoiran && vwgpu_unlock_true_zenoiran() == 1 && live_slot == 5u);
+    v.unlock_true_zenoiran = false;
+    VwSettings::SyncTrueZenoiran();
+    assert(live_slot == 4u);
+    _putenv_s("VW_UNLOCK_TRUE_ZENOIRAN", "");
+    v.unlock_true_zenoiran = true;
+    VwSettings::Save();
+    assert(Read(path).find("unlock_true_zenoiran=1\n") != std::string::npos && live_slot == 5u);
+    vwgpu_register_true_zenoiran_slot(nullptr);
 
     // The rows of the game's Options screen (vwgpu.h).
     const VwgpuSettingRow* rows = nullptr;

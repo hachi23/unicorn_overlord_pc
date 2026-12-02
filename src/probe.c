@@ -8,6 +8,7 @@
 #include <time.h>
 #include "runtime.h"
 #include "unicorn_build.h"
+#include "unicorn_true_zenoiran.h"
 #include "unicorn_render_scale.h"
 #include "unicorn_ultrawide.h"
 #include "unicorn_button_icons.h"
@@ -777,6 +778,21 @@ static void install_unicorn_text_language(const char *app0) {
     if (language >= 1 && language <= 5) text_fit_disable();
 }
 
+/* Unlock True Zenoiran difficulty at the New Game prompt without a cleared save (#110). */
+static void install_unicorn_true_zenoiran(const char *app0, uint64_t image_size) {
+    if (!unicorn_known_build(app0)) return;
+    const uint32_t at = unicorn_address(UNICORN_TRUE_ZENOIRAN_OFFSET);
+    uint32_t *slot = (uint32_t *)allocate(page_size);
+    const int enabled = vwgpu_unlock_true_zenoiran();
+    const int mode = unicorn_true_zenoiran_patch(image, image_size, at, slot, enabled);
+    if (mode == 2) {
+        vwgpu_register_true_zenoiran_slot(slot);
+        if (enabled) printf("True Zenoiran: unlocked at New Game prompt\n");
+    } else if (mode == 1) {
+        printf("True Zenoiran: unlocked at New Game prompt (startup patch)\n");
+    }
+}
+
 /* G3PATCH2 (patches.py): the patches' image base, then byte writes at image offsets, applied
  * after relocation. A write may replace a whole base-relative pointer slot (60/90 FPS++ swap
  * function pointers): the patch holds the address at the patches' base, rebased here. */
@@ -1104,6 +1120,7 @@ int main(int argc, char **argv) {
     install_unicorn_bubble_text(app0, segments, ns);
     if (gpu_enabled) install_unicorn_native_settings(app0);
     install_unicorn_text_language(app0);
+    if (gpu_enabled) install_unicorn_true_zenoiran(app0, size);
     re_watch_start(image);
     if (unicorn_known_build(app0)) install_unicorn_mouse(image, size);
 #ifdef _WIN32

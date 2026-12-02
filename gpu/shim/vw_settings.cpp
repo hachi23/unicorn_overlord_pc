@@ -106,6 +106,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.renderer = value == "shadps4" ? 1 : 0;
     } else if (key == "fps_limit") {
         v.fps_limit = VwGraphics::ParseFpsLimit(i);
+    } else if (key == "unlock_true_zenoiran") {
+        v.unlock_true_zenoiran = i != 0;
     } else {
         std::scoped_lock lock{text_mutex};
         extras[key] = value;
@@ -156,12 +158,14 @@ void Load() {
         {"VW_STALE_READBACK", "stale_readback"}, {"VW_FSR1", "fsr1"}, {"VW_ANIME4K", "anime4k"},
         {"VW_RCAS", "rcas"},                   {"VW_FRAMES_AHEAD", "frames_queued"},
         {"VW_STICK_DEAD_ZONE", "stick_dead_zone"},
+        {"VW_UNLOCK_TRUE_ZENOIRAN", "unlock_true_zenoiran"},
     };
     for (const auto& [env, key] : env_keys) {
         if (const char* value = std::getenv(env); value && value[0]) {
             Set(v, key, value);
         }
     }
+    SyncTrueZenoiran();
     v.startup_render_resolution = v.render_resolution;
     v.startup_aspect_ratio = v.aspect_ratio;
     v.startup_deferred_readback = v.deferred_readback;
@@ -221,7 +225,10 @@ void Save() {
                                                         int(VwGraphics::TextLanguages.size()) - 1)]
                      .data(),
                  int(v.restart_unconfirmed.load()), v.stick_dead_zone.load());
-    std::fprintf(file, "renderer=%s\n", v.renderer.load() == 1 ? "shadps4" : "native");
+    std::fprintf(file, "renderer=%s\nunlock_true_zenoiran=%d\n",
+                 v.renderer.load() == 1 ? "shadps4" : "native",
+                 int(v.unlock_true_zenoiran.load()));
+    SyncTrueZenoiran();
     {
         std::scoped_lock lock{text_mutex};
         for (const char* key : TextKeys) {
@@ -309,8 +316,28 @@ int IconIndex() {
 
 } // namespace
 
+static std::atomic<uint32_t*> true_zenoiran_slot{nullptr};
+
+namespace VwSettings {
+void SyncTrueZenoiran() {
+    if (uint32_t* slot = true_zenoiran_slot.load(std::memory_order_acquire)) {
+        const uint32_t val = Get().unlock_true_zenoiran.load(std::memory_order_relaxed) ? 5u : 4u;
+        __atomic_store_n(slot, val, __ATOMIC_RELEASE);
+    }
+}
+} // namespace VwSettings
+
 extern "C" int vwgpu_stick_dead_zone(void) {
     return VwSettings::Get().stick_dead_zone.load();
+}
+
+extern "C" int vwgpu_unlock_true_zenoiran(void) {
+    return VwSettings::Get().unlock_true_zenoiran.load() ? 1 : 0;
+}
+
+extern "C" void vwgpu_register_true_zenoiran_slot(uint32_t* slot) {
+    true_zenoiran_slot.store(slot, std::memory_order_release);
+    VwSettings::SyncTrueZenoiran();
 }
 
 extern "C" int vwgpu_setting_rows(const VwgpuSettingRow** rows) {

@@ -2,11 +2,15 @@
  * tools/re/map_addresses.py found the same bytes; outside the known ranges there is none. */
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
 #include "unicorn_build.h"
+#include "unicorn_true_zenoiran.h"
 
 int main(void) {
     assert(unicorn_address(0x233e34) == 0x233e34);
+    assert(unicorn_address(UNICORN_TRUE_ZENOIRAN_OFFSET) == 0x5adecf);
     unicorn_build = UNICORN_HK0105;
+    assert(unicorn_address(UNICORN_TRUE_ZENOIRAN_OFFSET) == 0x5af34f); /* True Zenoiran (#110) */
     assert(unicorn_address(0x233e34) == 0x2341f4); /* text language */
     assert(unicorn_address(0x1fdfc0) == 0x1fe370); /* CRILAYLA decompressor */
     assert(unicorn_address(0x735490) == 0x732dc0); /* Options: open */
@@ -16,6 +20,30 @@ int main(void) {
     assert(unicorn_address(0xaf26f0) == 0xaf0510); /* RENDERBUFFER heap size */
     assert(unicorn_address(0x1602ad8) == 0x1602ad8);
     assert(unicorn_address(0x500000) == 0);
+
+    /* True Zenoiran patch (#110): live RIP-relative patch, startup fallback, and signature check. */
+    static const unsigned char sig[12] = {0x44, 0x08, 0xf8, 0x0f, 0xb6, 0xc0, 0x83, 0xe0, 0x01, 0x83, 0xc8, 0x04};
+    unsigned char buf[64];
+    memset(buf, 0x90, sizeof(buf));
+    memcpy(buf + 16, sig, sizeof(sig));
+    uint32_t *slot = (uint32_t *)(buf + 48);
+    assert(unicorn_true_zenoiran_patch(buf, sizeof(buf), 16, slot, 0) == 2);
+    assert(*slot == 4u);
+    assert(buf[19] == 0x83 && buf[20] == 0xe0 && buf[21] == 0x01);
+    assert(buf[22] == 0x0b && buf[23] == 0x05);
+    int32_t disp = 0;
+    memcpy(&disp, buf + 24, 4);
+    assert(disp == (int32_t)(48 - (16 + 12)));
+
+    /* Fallback 1-byte startup patch when no live slot is provided. */
+    memcpy(buf + 16, sig, sizeof(sig));
+    assert(unicorn_true_zenoiran_patch(buf, sizeof(buf), 16, NULL, 0) == 0 && buf[27] == 0x04);
+    assert(unicorn_true_zenoiran_patch(buf, sizeof(buf), 16, NULL, 1) == 1 && buf[27] == 0x05);
+
+    /* Wrong signature must be rejected untouched. */
+    buf[16] = 0x00;
+    assert(unicorn_true_zenoiran_patch(buf, sizeof(buf), 16, slot, 1) == 0);
+
     puts("build: ok");
     return 0;
 }
