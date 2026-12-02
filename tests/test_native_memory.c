@@ -516,7 +516,7 @@ static void test_corrupt_shader_module_fails_gracefully(void) {
     const char *tmp = "/tmp";
 #endif
     snprintf(shader_dir, sizeof(shader_dir), "%s", tmp);
-    char path[512];
+    char path[sizeof(shader_dir) + 32];
     /* 3-byte truncated .spv: must return VK_NULL_HANDLE without aborting. */
     snprintf(path, sizeof(path), "%s/deadbeef.spv", shader_dir);
     FILE *f = fopen(path, "wb");
