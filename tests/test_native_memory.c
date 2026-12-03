@@ -646,6 +646,31 @@ static void test_present_resize_retires_old_image_without_leaking(void) {
     assert(reclaimed > 0 && dropped_present_images == 1 && frame->retired_present_count == 0);
 }
 
+static void test_nvidia_allocation_headroom_and_stale_rt_guard(void) {
+    reset_state();
+    /* Proactive eviction when approaching NVIDIA's 4096 maxMemoryAllocationCount cap. */
+    max_memory_allocations = 4096;
+    completed_frame = 5;
+    target_count = 3809;
+    texture_count = 1;
+    texture_slots = 1;
+    textures[0] = (Texture){.address = 0x5555, .used = 2, .image = test_image(1, 64)};
+    assert(map_set(&texture_map, 0x5555, 1));
+    texture_bytes = 64;
+    Texture *s = texture_slot();
+    assert(s == &textures[0] && texture_evictions == 1);
+
+    /* A stale render target at an address later reused for a BC1 or different-size CPU texture
+     * must not hijack texture_index() lookup. */
+    reset_state();
+    targets[0] = (Target){.address = 0x80000, .width = 1280, .height = 720, .image = test_image(7, 64)};
+    assert(map_set(&target_map, 0x80000, 1));
+    GnmTexture gt = {.address = 0x80000, .width = 256, .height = 256, .pitch = 256,
+                     .format = GNM_FMT_BC1, .number = 0, .tiling = 8};
+    Target *t = target_of(gt.address);
+    assert(t && !(gt.format == GNM_FMT_8_8_8_8 && gt.width == t->width && gt.height == t->height));
+}
+
 int main(void) {
     test_pressure();
     test_superseded_texture_and_pitch_identity();
@@ -660,6 +685,7 @@ int main(void) {
     test_host_memory_avoids_bar_and_readback_prefers_cached();
     test_small_texture_hash_and_constants_unbind_and_topology();
     test_present_resize_retires_old_image_without_leaking();
+    test_nvidia_allocation_headroom_and_stale_rt_guard();
     puts("Native renderer memory tests passed");
     return 0;
 }

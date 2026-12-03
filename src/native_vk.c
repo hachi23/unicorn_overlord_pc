@@ -896,6 +896,14 @@ static VkDeviceSize texture_evict(uint64_t completed) {
     return bytes;
 }
 static Texture *texture_slot(void) {
+    /* On GPUs with a tight maxMemoryAllocationCount (e.g. NVIDIA's 4096 cap), proactively evict
+     * idle textures well before the cap so presenter.cpp (resize, Anime4K, FSR, overlay) retains
+     * allocation headroom instead of aborting on VK_ERROR_TOO_MANY_OBJECTS. */
+    if (max_memory_allocations > 512 && completed_frame) {
+        const uint32_t staging_allocs = frames[0].staging_count + frames[1].staging_count;
+        const uint32_t approx_allocs = texture_count + target_count + staging_allocs + 32;
+        if (approx_allocs + 256 >= max_memory_allocations) texture_evict(completed_frame);
+    }
     if (texture_count == MAX_TEXTURES && (!completed_frame || !texture_evict(completed_frame))) return NULL;
     if (texture_count < texture_slots) {
         for (uint32_t i = 0; i < texture_slots; ++i)
@@ -953,7 +961,8 @@ static uint32_t texture_index(const uint8_t raw[32]) {
     GnmTexture t;
     gnm_texture(raw, &t);
     Target *target = target_of(t.address);
-    if (target) return target->image.index;
+    if (target && t.format == GNM_FMT_8_8_8_8 && t.width == target->width && t.height == target->height)
+        return target->image.index;
     const uint32_t found = map_get(&texture_map, t.address);
     if (found) {
         Texture *x = &textures[found - 1];
@@ -1132,8 +1141,12 @@ static VkPipeline pipeline_build(VkShaderModule vs, VkShaderModule ps, uint32_t 
          .module = ps, .pName = "main"}};
     /* The shaders fetch their own vertices from the record's streams. */
     const VkPipelineVertexInputStateCreateInfo input = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    const VkBool32 restart = (topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
+                              topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
+                              topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) ? VK_TRUE : VK_FALSE;
     const VkPipelineInputAssemblyStateCreateInfo assembly = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = topology};
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = topology,
+        .primitiveRestartEnable = restart};
     const VkPipelineViewportStateCreateInfo viewport = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
         .viewportCount = 1, .scissorCount = 1};
     const VkPipelineRasterizationStateCreateInfo raster = {
@@ -1306,6 +1319,7 @@ static void draw(const uint8_t *payload) {
             else if (!skipped_prims[i]) { skipped_prims[i] = state.prim; report = 1, printf("Native: primitive type %#x not drawn yet\n", state.prim); break; }
         SKIP(SKIP_PRIM);
     }
+    if ((fan || quads) && n > 0x10000000u) SKIP(SKIP_FORMAT);
     const uint32_t index_count = fan ? (n >= 3 ? (n - 2) * 3 : 0) : quads ? n / 4 * 6 : n;
     if (!index_count) SKIP(SKIP_EMPTY);
     /* Inputs: each stream feeds the vertex shader input the recorder found for it in the fetch
@@ -1592,11 +1606,18 @@ static void present_copy(const Target *display) {
             .memoryTypeIndex = memory_type(need.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
         allocate_device_memory(&allocate, &next_memory, "present image");
         CHECK(vkBindImageMemory(device, next_image, next_memory, 0));
-        if (presents[k].image && frame && frame->retired_present_count < 16) {
-            const uint32_t r = frame->retired_present_count++;
-            frame->retired_presents[r].image = presents[k].image;
-            frame->retired_presents[r].memory = presents[k].memory;
-            frame->retired_presents[r].bytes = presents[k].bytes;
+        if (presents[k].image) {
+            if (frame && frame->retired_present_count < 16) {
+                const uint32_t r = frame->retired_present_count++;
+                frame->retired_presents[r].image = presents[k].image;
+                frame->retired_presents[r].memory = presents[k].memory;
+                frame->retired_presents[r].bytes = presents[k].bytes;
+            } else {
+                present_scrub(presents[k].image);
+                vwgpu_presenter_drop_image((uint64_t)(uintptr_t)presents[k].image);
+                vkDestroyImage(device, presents[k].image, NULL);
+                vkFreeMemory(device, presents[k].memory, NULL);
+            }
         }
         presents[k].image = next_image;
         presents[k].memory = next_memory;

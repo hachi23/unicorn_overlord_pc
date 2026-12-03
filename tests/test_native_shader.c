@@ -257,6 +257,23 @@ static void indirect_batch_index_is_not_broadcast_and_bindless_is_nonuniform(voi
     free(module);
 }
 
+/* Backward s_cbranch_execz must be rejected instead of silently dropped as BR_SKIP. */
+static void backward_execz_branch_is_rejected(void) {
+    static const uint32_t code[] = {
+        0xbeeb03ffu, 2,
+        0x7e0002f2u,        /* v_mov_b32 v0, 1.0 */
+        0xbf88fffeu,        /* s_cbranch_execz -2 (backward) */
+        0xbf810000u         /* s_endpgm */
+    };
+    NsShader ps;
+    memset(&ps, 0, sizeof(ps));
+    ps.code = code;
+    ps.code_words = sizeof(code) / 4;
+    uint32_t words = 0;
+    char error[256];
+    assert(ns_translate(&ps, &words, error, sizeof(error)) == NULL);
+}
+
 int main(void) {
     a_good_container_is_found();
     a_length_past_the_footer_is_a_failure();
@@ -268,6 +285,7 @@ int main(void) {
     conflicting_index_location_and_duplicate_inputs_are_rejected();
     vgpr_out_of_range_is_rejected();
     indirect_batch_index_is_not_broadcast_and_bindless_is_nonuniform();
+    backward_execz_branch_is_rejected();
     puts("native shader containers: ok");
     return 0;
 }

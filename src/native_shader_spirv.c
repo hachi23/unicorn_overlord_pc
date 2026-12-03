@@ -203,6 +203,7 @@ static uint32_t global(Ctx *c, uint32_t pointer_type, uint32_t storage) {
     const uint32_t r = id(c);
     OP(&c->types, OpVariable, pointer_type, r, storage);
     if (c->interface_count < 64) c->interface[c->interface_count++] = r;
+    else fail(c, "too many shader interface variables");
     return r;
 }
 
@@ -790,11 +791,12 @@ static int plan_branches(Ctx *c, const Line *lines, uint32_t count, Branch *plan
         if (plan[i].kind != BR_NONE) continue;   /* the back edge of a while loop, already planned */
         const uint32_t target_at = lines[i].at + 1 + (uint32_t)n->imm;
         const int forward = n->imm >= 0;
-        if (n->operation == NS_S_CBRANCH_EXECZ || (n->operation == NS_S_CBRANCH_SCC0 && is_mask_op(last_scc_writer) && forward)) {
+        if ((n->operation == NS_S_CBRANCH_EXECZ && forward) ||
+            (n->operation == NS_S_CBRANCH_SCC0 && is_mask_op(last_scc_writer) && forward)) {
             plan[i].kind = BR_SKIP;
             continue;
         }
-        if (n->operation == NS_S_BRANCH || n->operation == NS_S_CBRANCH_EXECNZ) {
+        if (n->operation == NS_S_BRANCH || n->operation == NS_S_CBRANCH_EXECNZ || n->operation == NS_S_CBRANCH_EXECZ) {
             fail(c, "branch at %u not handled", lines[i].at);
             return 0;
         }
@@ -994,6 +996,10 @@ uint32_t *ns_translate(const NsShader *s, uint32_t *word_count, char *error, siz
             if ((plan[j].kind == BR_DO_WHILE || plan[j].kind == BR_WHILE_EXIT) && plan[j].partner == i) {
                 if (open_header != UINT32_MAX) { fail(c, "nested loops"); break; }
                 open_header = i;
+                /* A loop back-edge can re-enter with a narrower EXEC or modified lane masks than
+                 * pre-loop state; conservatively invalidate cached all-true masks here. */
+                memset(c->mask_true, 0, sizeof(c->mask_true));
+                c->exec_partial = 1;
                 loop_header = id(c), loop_continue = id(c), loop_merge = id(c);
                 OP(&c->body, OpBranch, loop_header);
                 label(c, loop_header);

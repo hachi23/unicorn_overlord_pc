@@ -654,6 +654,7 @@ u32 slot_index;
 Image frame;          // the last game frame at window aspect (TRANSFER_SRC_OPTIMAL once drawn)
 bool frame_valid;     // frame holds a game image
 float game_ratio = 16.0f / 9.0f;
+std::mutex present_frame_mutex;
 std::mutex native_views_mutex;
 struct NativeViewKey {
     u64 image;
@@ -828,6 +829,7 @@ void Show(VkImage image, u32 width, u32 height, DisplayFormat format, bool draw)
     vkBeginCommandBuffer(cmd, &begin);
 
     static const char* dump_trigger = std::getenv("VW_FRAME_DUMP_TRIGGER");
+    std::unique_lock frame_lock{present_frame_mutex};
     if (image) DrawFrame(cmd, image, width, height, format);
     else if (draw) frame_valid = false;
     const bool dump = image && dump_trigger && std::remove(dump_trigger) == 0;
@@ -893,6 +895,7 @@ void Show(VkImage image, u32 width, u32 height, DisplayFormat format, bool draw)
     {
         std::scoped_lock lock{queue_mutex};
         Check(vkQueueSubmit(vk.queue, 1, &submit, slot.done), "present submit");
+        frame_lock.unlock();
         presented = vkQueuePresentKHR(vk.queue, &present);
     }
     if (presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_SUBOPTIMAL_KHR) UpdateSwapchain(true);
@@ -941,8 +944,9 @@ void PresentAgain() {
 
 extern "C" void vwgpu_presenter_drop_image(uint64_t vk_image) {
     if (!vk_image || !Platform::vk.device) return;
-    /* Display resolution changes are rare; drain the shared graphics queue so no in-flight
-     * presenter command buffer still samples this image or its view before destruction. */
+    /* Serialize with FlipThread's DrawFrame()+vkQueueSubmit() and drain the shared graphics queue
+     * so no in-flight presenter command buffer still samples this image or its view. */
+    std::scoped_lock frame_lock{Platform::present_frame_mutex};
     Platform::WaitIdle();
     std::scoped_lock lock{Platform::native_views_mutex};
     for (bool srgb : {false, true}) {

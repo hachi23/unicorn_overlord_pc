@@ -227,7 +227,7 @@ static ABI void hook_rw_buffers(void *l, uint64_t stage, uint32_t slot, const vo
     if (b) memcpy(p + 4, b, 16); else memset(p + 4, 0, 16);
 }
 static ABI void hook_vertex_buffers(void *l, uint32_t stage, uint32_t slot, int count, const void *b) {
-    if (stage == GNM_STAGE_VS) {
+    if (stage == GNM_STAGE_VS && slot < 32 && count > 0) {
         NativeList *list = of_lcue(l);
         for (int i = 0; i < count && slot + (uint32_t)i < 32; ++i) {
             if (b) {
