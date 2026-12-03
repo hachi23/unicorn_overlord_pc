@@ -134,20 +134,15 @@ void NoteFlip() {
 }
 
 void Flip(const Request& r) {
-    void* image = nullptr;
-    u32 width = 0, height = 0;
+    u64 address = 0;
     DisplayFormat format = DisplayFormat::Srgb;
     if (r.index >= 0 && r.index < Buffers) {
-        u64 address;
-        {
-            std::scoped_lock lock{port.mutex};
-            address = port.buffers[r.index].address;
-            const s32 group = port.buffers[r.index].group;
-            if (group >= 0) format = FormatOf(port.groups[group].pixel_format);
-        }
-        if (!native_present_image(address, &image, &width, &height)) image = nullptr;
+        std::scoped_lock lock{port.mutex};
+        address = port.buffers[r.index].address;
+        const s32 group = port.buffers[r.index].group;
+        if (group >= 0) format = FormatOf(port.groups[group].pixel_format);
     }
-    Present(static_cast<VkImage>(image), width, height, format);
+    PresentNative(address, format);
     NoteFlip();
     std::vector<s64> queues;
     {

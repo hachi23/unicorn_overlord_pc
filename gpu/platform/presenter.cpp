@@ -17,6 +17,7 @@
 #include <span>
 #include <unordered_map>
 #include <vector>
+#include "../vwgpu.h"
 #include "anime4k_models.h"
 #include "platform.h"
 #include "sdl_window.h"
@@ -802,7 +803,7 @@ void WriteDump(Dump& d, VkFence done) {
 
 /// One presentation: the game's image when given (else the last frame, or black when draw is
 /// false), the overlay over it.
-void Show(VkImage image, u32 width, u32 height, DisplayFormat format, bool draw) {
+void Show(VkImage image, u32 width, u32 height, DisplayFormat format, bool draw, u64 native_address = 0) {
     if (!UpdateSwapchain(false)) return;
     Slot& slot = slots[slot_index];
     slot_index = (slot_index + 1) % InFlight;
@@ -830,6 +831,15 @@ void Show(VkImage image, u32 width, u32 height, DisplayFormat format, bool draw)
 
     static const char* dump_trigger = std::getenv("VW_FRAME_DUMP_TRIGGER");
     std::unique_lock frame_lock{present_frame_mutex};
+    if (native_address) {
+        void* native_img = nullptr;
+        u32 nw = 0, nh = 0;
+        if (native_present_image(native_address, &native_img, &nw, &nh)) {
+            image = static_cast<VkImage>(native_img);
+            width = nw;
+            height = nh;
+        }
+    }
     if (image) DrawFrame(cmd, image, width, height, format);
     else if (draw) frame_valid = false;
     const bool dump = image && dump_trigger && std::remove(dump_trigger) == 0;
@@ -934,6 +944,10 @@ void PresenterInit() {
 
 void Present(VkImage image, u32 width, u32 height, DisplayFormat format) {
     Show(image, width, height, format, true);
+}
+
+void PresentNative(u64 display_address, DisplayFormat format) {
+    Show(VK_NULL_HANDLE, 0, 0, format, true, display_address);
 }
 
 void PresentAgain() {

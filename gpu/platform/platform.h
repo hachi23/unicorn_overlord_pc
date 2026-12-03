@@ -69,6 +69,9 @@ void PresenterInit();
 /// Shows the image (or black when image is null), scaled into the window, with the overlay on
 /// top. Flip thread only. The image is sampled in SHADER_READ_ONLY_OPTIMAL.
 void Present(VkImage image, u32 width, u32 height, DisplayFormat format);
+/// Looks up the native renderer's present image for `display_address` under the presenter frame
+/// lock and shows it (or black if none), preventing retirement races with staging_collect().
+void PresentNative(u64 display_address, DisplayFormat format);
 /// The last frame again (overlay changes while the game shows none).
 void PresentAgain();
 

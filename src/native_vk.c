@@ -68,6 +68,9 @@ enum { MAX_TARGETS = 1024, MAX_TEXTURES = 2048, MAX_PIPELINES = 4096, MAX_SAMPLE
        LOCATIONS = 16, CONSTANT_RANGE = 4096, GAME_SLOTS = NATIVE_GAME_SLOTS, TEXTURE_SLOTS = NATIVE_TEXTURE_SLOTS,
        FRAMES = 2, MAX_IMAGES = MAX_TARGETS + MAX_TEXTURES + 16 };
 static int has_mirror_clamp_to_edge = 1;
+static int has_dual_src_blend = 1;
+static uint32_t max_image_dim = 16384;
+static uint32_t max_draw_indirect = 0;
 
 /* The features the converted shaders and the bindless tables use; the presenter's device
  * enables each one its GPU has (gpu/platform/vulkan.cpp). 0, naming the first one missing, otherwise. */
@@ -81,7 +84,10 @@ static int features_present(VkPhysicalDevice gpu) {
     VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &subgroup};
     vkGetPhysicalDeviceProperties2(gpu, &p);
     max_memory_allocations = p.properties.limits.maxMemoryAllocationCount;
+    max_image_dim = p.properties.limits.maxImageDimension2D;
+    max_draw_indirect = p.properties.limits.maxDrawIndirectCount ? p.properties.limits.maxDrawIndirectCount : 1;
     has_mirror_clamp_to_edge = f12.samplerMirrorClampToEdge != 0;
+    has_dual_src_blend = f.features.dualSrcBlend != 0;
     const VkShaderStageFlags stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     const struct { int present; const char *name; } needed[] = {
         {p.properties.apiVersion >= VK_API_VERSION_1_3, "Vulkan 1.3"},
@@ -652,7 +658,7 @@ static Target *target_get(const GnmTarget *t) {
         target->tiling = t->tiling;
         return target;
     }
-    if (!t->width || !t->height) return NULL;
+    if (!t->width || !t->height || (max_image_dim && (t->width > max_image_dim || t->height > max_image_dim))) return NULL;
     end_rendering();
     if (target) {
         /* Earlier commands in this frame may still reference the old image and its descriptor. */
@@ -900,9 +906,13 @@ static Texture *texture_slot(void) {
      * idle textures well before the cap so presenter.cpp (resize, Anime4K, FSR, overlay) retains
      * allocation headroom instead of aborting on VK_ERROR_TOO_MANY_OBJECTS. */
     if (max_memory_allocations > 512 && completed_frame) {
-        const uint32_t staging_allocs = frames[0].staging_count + frames[1].staging_count;
-        const uint32_t approx_allocs = texture_count + target_count + staging_allocs + 32;
-        if (approx_allocs + 256 >= max_memory_allocations) texture_evict(completed_frame);
+        for (int tries = 0; tries < 4; ++tries) {
+            const uint32_t frame_allocs = frames[0].staging_count + frames[1].staging_count +
+                                          frames[0].retired_present_count + frames[1].retired_present_count;
+            const uint32_t approx_allocs = texture_count + target_count + frame_allocs + 32;
+            if (approx_allocs + 256 < max_memory_allocations) break;
+            if (!texture_evict(completed_frame)) break;
+        }
     }
     if (texture_count == MAX_TEXTURES && (!completed_frame || !texture_evict(completed_frame))) return NULL;
     if (texture_count < texture_slots) {
@@ -960,6 +970,9 @@ static void allocate_device_memory(const VkMemoryAllocateInfo *allocate, VkDevic
 static uint32_t texture_index(const uint8_t raw[32]) {
     GnmTexture t;
     gnm_texture(raw, &t);
+    if (!t.address || !t.width || !t.height || t.pitch < t.width ||
+        (max_image_dim && (t.width > max_image_dim || t.height > max_image_dim)))
+        return dummy_texture.index;
     Target *target = target_of(t.address);
     if (target && t.format == GNM_FMT_8_8_8_8 && t.width == target->width && t.height == target->height)
         return target->image.index;
@@ -1079,6 +1092,7 @@ static VkBlendFactor blend_factor(uint32_t f) {
         VK_BLEND_FACTOR_CONSTANT_COLOR, VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR, VK_BLEND_FACTOR_SRC1_COLOR,
         VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR, VK_BLEND_FACTOR_SRC1_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA,
         VK_BLEND_FACTOR_CONSTANT_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA};
+    if (!has_dual_src_blend && f >= 15 && f <= 18) f -= 13; /* SRC1_* -> SRC_* when dualSrcBlend is unavailable */
     return f < 21 ? table[f] : VK_BLEND_FACTOR_ONE;
 }
 static VkBlendOp blend_op(uint32_t f) {
@@ -1353,11 +1367,15 @@ static void draw(const uint8_t *payload) {
     uint8_t *index_mapped;
     const VkDeviceSize index_at = index_reserve((size_t)index_count * 4, &draw_index_buffer, &index_mapped);
     uint32_t *out = (uint32_t *)index_mapped;
-    if (ib == 4 && !fan && !quads) {
+    const int strip = topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+    if (ib == 4 && !fan && !quads && strip) {
         memcpy(out, index_data, (size_t)n * 4);
     } else {
         uint32_t k = 0;
-#define INDEX(i) (ib == 2 ? ((const uint16_t *)index_data)[i] : ((const uint32_t *)index_data)[i])
+#define RAW_IDX(i) (ib == 2 ? (uint32_t)((const uint16_t *)index_data)[i] : ((const uint32_t *)index_data)[i])
+        /* On non-strip topologies primitiveRestartEnable is FALSE: clamp 0xFFFFFFFF / OOB indices
+         * so the vertex shader never reads gigabytes past the vertex ring via BDA. */
+#define INDEX(i) ((!strip && RAW_IDX(i) == 0xffffffffu) ? 0u : RAW_IDX(i))
         if (fan)
             for (uint32_t i = 0; i + 2 < n; ++i) { out[k++] = INDEX(0); out[k++] = INDEX(i + 1); out[k++] = INDEX(i + 2); }
         else if (quads)
@@ -1368,6 +1386,7 @@ static void draw(const uint8_t *payload) {
         else
             for (uint32_t i = 0; i < n; ++i) out[k++] = INDEX(i);
 #undef INDEX
+#undef RAW_IDX
     }
     /* Resources. Texture uploads end the open pass, so they come before it begins. A target
      * never samples itself (the game unbinds it; a stale binding reads the dummy instead). */
@@ -1421,7 +1440,10 @@ static void draw(const uint8_t *payload) {
     VkDrawIndexedIndirectCommand *command = (VkDrawIndexedIndirectCommand *)frame->indirect.mapped + record_index;
     *command = (VkDrawIndexedIndirectCommand){index_count, 1, (uint32_t)(index_at / 4), 0, record_index};
     if (!batch_count) batch_first = record_index;
-    else if (batch_first + batch_count != record_index) { flush_draws(); batch_first = record_index; }
+    else if (batch_first + batch_count != record_index || (max_draw_indirect && batch_count >= max_draw_indirect)) {
+        flush_draws();
+        batch_first = record_index;
+    }
     ++batch_count;
     ++drawn_draws;
     if (WATCHED()) { ++watch_logged; printf("Native: watch frame %" PRIu64 " vs %08x ps %08x drawn, %u indices\n", frame_number, state.vs, state.ps, index_count); }

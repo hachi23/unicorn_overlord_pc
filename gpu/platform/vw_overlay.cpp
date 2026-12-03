@@ -64,7 +64,7 @@ namespace VwOverlay {
 namespace {
 
 std::mutex imgui_mutex; // the ImGui context: window thread (input) and present thread
-bool initialized = false;
+std::atomic<bool> initialized{false};
 std::atomic<bool> menu_open{false};
 bool r3_down = false, l2_down = false;
 bool dirty = false; // settings changed while open: saved on close
@@ -72,7 +72,7 @@ int requested_tab = -1; // switch on the next frame (L1/R1, Q/E, menu opened)
 // Keyboard legend (issue #50): the game's prompts show controller icons (Xbox letters when only
 // a keyboard is used), so F1 shows which key presses each one. The first key press of a session
 // shows a hint for it for a few seconds.
-bool key_legend_open = false;
+std::atomic<bool> key_legend_open{false};
 std::chrono::steady_clock::time_point key_hint_until{};
 bool key_hint_shown = false;
 
@@ -80,7 +80,7 @@ bool key_hint_shown = false;
 int binding_button = -1;
 bool binding_keyboard = false;
 // The game's text dialog (SetTextEntry), guarded by imgui_mutex.
-bool text_entry_active = false;
+std::atomic<bool> text_entry_active{false};
 std::string text_entry_prompt, text_entry_text;
 // The game's save list (sceSaveDataDialog): a choice made with the arrows/D-pad.
 std::atomic<bool> choice_active{false};

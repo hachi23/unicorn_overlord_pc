@@ -646,6 +646,16 @@ static void test_present_resize_retires_old_image_without_leaking(void) {
     assert(reclaimed > 0 && dropped_present_images == 1 && frame->retired_present_count == 0);
 }
 
+static void make_tsharp(uint8_t out[32], uint64_t addr, uint32_t w, uint32_t h, uint32_t pitch,
+                        uint32_t fmt, uint32_t tiling) {
+    uint64_t q[4] = {0};
+    q[0] = ((addr >> 8) & ((1ull << 38) - 1)) | ((uint64_t)fmt << 52) | ((uint64_t)GNM_NUM_UNORM << 58);
+    q[1] = (uint64_t)(w - 1) | ((uint64_t)(h - 1) << 14) | (4ull << 32) | (5ull << 35) | (6ull << 38) |
+           (7ull << 41) | ((uint64_t)tiling << 52);
+    q[2] = (uint64_t)(pitch - 1) << 13;
+    memcpy(out, q, 32);
+}
+
 static void test_nvidia_allocation_headroom_and_stale_rt_guard(void) {
     reset_state();
     /* Proactive eviction when approaching NVIDIA's 4096 maxMemoryAllocationCount cap. */
@@ -660,15 +670,38 @@ static void test_nvidia_allocation_headroom_and_stale_rt_guard(void) {
     Texture *s = texture_slot();
     assert(s == &textures[0] && texture_evictions == 1);
 
-    /* A stale render target at an address later reused for a BC1 or different-size CPU texture
-     * must not hijack texture_index() lookup. */
+    /* Invalid texture descriptors (null address, pitch < width, > max_image_dim) must safely
+     * return dummy_texture.index instead of dereferencing NULL or aborting vkCreateImage. */
     reset_state();
+    dummy_texture.index = 99;
+    max_image_dim = 4096;
+    uint8_t raw_null[32] = {0};
+    assert(texture_index(raw_null) == 99);
+    uint8_t raw_bad_pitch[32] = {0};
+    make_tsharp(raw_bad_pitch, 0x10000, 128, 64, 64, GNM_FMT_8_8_8_8, 8); /* pitch 64 < width 128 */
+    assert(texture_index(raw_bad_pitch) == 99);
+    uint8_t raw_huge[32] = {0};
+    make_tsharp(raw_huge, 0x10000, 8192, 64, 8192, GNM_FMT_8_8_8_8, 8); /* width 8192 > max_image_dim 4096 */
+    assert(texture_index(raw_huge) == 99);
+
+    /* Stale RT at same address with mismatched format must NOT hijack texture_index(). */
     targets[0] = (Target){.address = 0x80000, .width = 1280, .height = 720, .image = test_image(7, 64)};
     assert(map_set(&target_map, 0x80000, 1));
-    GnmTexture gt = {.address = 0x80000, .width = 256, .height = 256, .pitch = 256,
-                     .format = GNM_FMT_BC1, .number = 0, .tiling = 8};
-    Target *t = target_of(gt.address);
-    assert(t && !(gt.format == GNM_FMT_8_8_8_8 && gt.width == t->width && gt.height == t->height));
+    uint8_t raw_bc1_bad_pitch[32] = {0};
+    make_tsharp(raw_bc1_bad_pitch, 0x80000, 256, 256, 256, GNM_FMT_BC1, 8);
+    /* Put an existing BC1 texture at 0x80000 in texture_map; texture_index must return IT (42), not RT (7). */
+    textures[0] = (Texture){.address = 0x80000, .width = 256, .height = 256, .format = GNM_FMT_BC1,
+                            .number = 0, .tiling = 8, .swizzle = {4, 5, 6, 7},
+                            .source = {.pitch = 256}, .image = test_image(42, 64)};
+    assert(map_set(&texture_map, 0x80000, 1));
+    assert(texture_index(raw_bc1_bad_pitch) == 42);
+
+    /* dualSrcBlend == 0 must fall back SRC1_* factors to SRC_* instead of violating VUID. */
+    has_dual_src_blend = 0;
+    assert(blend_factor(15) == VK_BLEND_FACTOR_SRC_COLOR);
+    assert(blend_factor(17) == VK_BLEND_FACTOR_SRC_ALPHA);
+    has_dual_src_blend = 1;
+    assert(blend_factor(15) == VK_BLEND_FACTOR_SRC1_COLOR);
 }
 
 int main(void) {
