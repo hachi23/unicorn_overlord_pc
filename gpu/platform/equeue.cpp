@@ -23,6 +23,7 @@ struct Queue {
     std::mutex mutex;
     std::condition_variable cv;
     std::vector<Entry> events;
+    bool deleted = false;
 };
 
 std::mutex queues_mutex;
@@ -70,8 +71,20 @@ s32 PS4_ABI sceKernelCreateEqueue(s64* handle, const char* name) {
 }
 
 s32 PS4_ABI sceKernelDeleteEqueue(s64 handle) {
-    std::scoped_lock lock{queues_mutex};
-    return queues.erase(handle) ? OK : KERNEL_EBADF;
+    std::shared_ptr<Queue> removed;
+    {
+        std::scoped_lock lock{queues_mutex};
+        const auto it = queues.find(handle);
+        if (it == queues.end()) return KERNEL_EBADF;
+        removed = std::move(it->second);
+        queues.erase(it);
+    }
+    {
+        std::scoped_lock lock{removed->mutex};
+        removed->deleted = true;
+    }
+    removed->cv.notify_all();
+    return OK;
 }
 
 s32 PS4_ABI sceKernelWaitEqueue(s64 handle, Event* events, int count, int* out, const u32* timeout_us) {
@@ -84,7 +97,7 @@ s32 PS4_ABI sceKernelWaitEqueue(s64 handle, Event* events, int count, int* out, 
     }
     int n = 0;
     std::unique_lock lock{q->mutex};
-    const auto ready = [&] { return (n = Collect(*q, events, count)) > 0; };
+    const auto ready = [&] { return q->deleted || (n = Collect(*q, events, count)) > 0; };
     if (timeout_us && *timeout_us == 0) {
         ready();
     } else if (timeout_us) {
@@ -93,6 +106,7 @@ s32 PS4_ABI sceKernelWaitEqueue(s64 handle, Event* events, int count, int* out, 
         q->cv.wait(lock, ready);
     }
     if (out) *out = n;
+    if (n == 0 && q->deleted) return KERNEL_EBADF;
     return n == 0 && timeout_us ? KERNEL_ETIMEDOUT : OK;
 }
 

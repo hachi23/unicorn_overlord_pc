@@ -69,6 +69,9 @@ void PresenterInit();
 /// Shows the image (or black when image is null), scaled into the window, with the overlay on
 /// top. Flip thread only. The image is sampled in SHADER_READ_ONLY_OPTIMAL.
 void Present(VkImage image, u32 width, u32 height, DisplayFormat format);
+/// Looks up the native renderer's present image for `display_address` under the presenter frame
+/// lock and shows it (or black if none), preventing retirement races with staging_collect().
+void PresentNative(u64 display_address, DisplayFormat format);
 /// The last frame again (overlay changes while the game shows none).
 void PresentAgain();
 
@@ -97,6 +100,7 @@ void Trigger(u64 ident, s16 filter, u64 data);
 /// The graphics end-of-pipe interrupt (sceGnmAddEqEvent id) and its event type.
 constexpr u64 GfxEop = 0x40;
 namespace VideoOut {
+constexpr int Buffers = 16;
 /// The address of the buffer labels (one u64 per display buffer): 1 from the flip request in a
 /// command buffer until the buffer stops being shown.
 u64* BufferLabels();

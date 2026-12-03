@@ -20,6 +20,7 @@
  * 0, bindings 0 and 1, as unbounded arrays. VS parameter export k goes to location
  * semantic - 15; PS input i reads location semantic - 15; colour target 0 is location 0. */
 #include "native_shader.h"
+#include "native_abi.h"
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -30,8 +31,11 @@
 #include <direct.h>
 #endif
 
-enum { RECORD_SIZE = 544, SLOT_OFFSET = 0, BLOCK_OFFSET = 32, STREAM_OFFSET = 288, BLOCKS_PER_STAGE = 16,
-       RECORD_SLOTS = 8, RECORD_STREAMS = 16, INDEX_LOCATION = 15, CONSTANT_BUFFER_STRIDE = 16 };
+enum { RECORD_SIZE = NATIVE_RECORD_SIZE, SLOT_OFFSET = (int)offsetof(NativeRecord, slot),
+       BLOCK_OFFSET = (int)offsetof(NativeRecord, block), STREAM_OFFSET = (int)offsetof(NativeRecord, stream),
+       BLOCKS_PER_STAGE = NATIVE_GAME_SLOTS, RECORD_SLOTS = NATIVE_TEXTURE_SLOTS,
+       RECORD_STREAMS = NATIVE_RECORD_STREAMS, INDEX_LOCATION = NATIVE_INDEX_LOCATION,
+       CONSTANT_BUFFER_STRIDE = NATIVE_CONSTANT_BUFFER_STRIDE };
 
 /* ---- SPIR-V words ---- */
 
@@ -103,7 +107,7 @@ enum {
     StorageUniformConstant = 0, StorageInput = 1, StorageOutput = 3, StorageFunction = 7, StoragePushConstant = 9,
     StoragePhysical = 5349, DecorationBlock = 2, DecorationBuiltIn = 11, DecorationFlat = 14,
     DecorationNoContraction = 42, DecorationLocation = 30, DecorationBinding = 33, DecorationDescriptorSet = 34,
-    DecorationOffset = 35, BuiltInPosition = 0, BuiltInVertexIndex = 42, BuiltInInstanceIndex = 43,
+    DecorationOffset = 35, DecorationNonUniform = 5300, BuiltInPosition = 0, BuiltInVertexIndex = 42, BuiltInInstanceIndex = 43,
     MemoryAligned = 2, ScopeSubgroup = 3,
 };
 
@@ -199,6 +203,7 @@ static uint32_t global(Ctx *c, uint32_t pointer_type, uint32_t storage) {
     const uint32_t r = id(c);
     OP(&c->types, OpVariable, pointer_type, r, storage);
     if (c->interface_count < 64) c->interface[c->interface_count++] = r;
+    else fail(c, "too many shader interface variables");
     return r;
 }
 
@@ -502,11 +507,20 @@ static void image_sample(Ctx *c, const NsInst *n) {
     const uint32_t word = slot_word(c, t->slot);
     const uint32_t texture_index = emit2(c, &c->body, OpBitwiseAnd, c->t_u32, word, const_u32(c, 0xfffff));
     const uint32_t sampler_index = emit2(c, &c->body, OpShiftRightLogical, c->t_u32, word, const_u32(c, 20));
-    const uint32_t texture = load(c, &c->body, c->t_image,
-                                  emit2(c, &c->body, OpAccessChain, type_pointer(c, StorageUniformConstant, c->t_image), c->textures, texture_index));
-    const uint32_t sampler = load(c, &c->body, c->t_sampler,
-                                  emit2(c, &c->body, OpAccessChain, type_pointer(c, StorageUniformConstant, c->t_sampler), c->samplers, sampler_index));
+    /* Draws batched via vkCmdDrawIndexedIndirect can share a subgroup across different records,
+     * so texture/sampler descriptor indices are non-uniform across the subgroup. */
+    decorate(c, texture_index, DecorationNonUniform);
+    decorate(c, sampler_index, DecorationNonUniform);
+    const uint32_t tex_ptr = emit2(c, &c->body, OpAccessChain, type_pointer(c, StorageUniformConstant, c->t_image), c->textures, texture_index);
+    const uint32_t samp_ptr = emit2(c, &c->body, OpAccessChain, type_pointer(c, StorageUniformConstant, c->t_sampler), c->samplers, sampler_index);
+    decorate(c, tex_ptr, DecorationNonUniform);
+    decorate(c, samp_ptr, DecorationNonUniform);
+    const uint32_t texture = load(c, &c->body, c->t_image, tex_ptr);
+    const uint32_t sampler = load(c, &c->body, c->t_sampler, samp_ptr);
+    decorate(c, texture, DecorationNonUniform);
+    decorate(c, sampler, DecorationNonUniform);
     const uint32_t sampled = emit2(c, &c->body, OpSampledImage, c->t_sampled, texture, sampler);
+    decorate(c, sampled, DecorationNonUniform);
     const uint32_t u = bitcast(c, c->t_f32, read_vgpr(c, n->vaddr)), v = bitcast(c, c->t_f32, read_vgpr(c, n->vaddr + 1u));
     const uint32_t uv = emit2(c, &c->body, OpCompositeConstruct, c->t_v2f32, u, v);
     const uint32_t r = id(c);
@@ -777,11 +791,12 @@ static int plan_branches(Ctx *c, const Line *lines, uint32_t count, Branch *plan
         if (plan[i].kind != BR_NONE) continue;   /* the back edge of a while loop, already planned */
         const uint32_t target_at = lines[i].at + 1 + (uint32_t)n->imm;
         const int forward = n->imm >= 0;
-        if (n->operation == NS_S_CBRANCH_EXECZ || (n->operation == NS_S_CBRANCH_SCC0 && is_mask_op(last_scc_writer) && forward)) {
+        if ((n->operation == NS_S_CBRANCH_EXECZ && forward) ||
+            (n->operation == NS_S_CBRANCH_SCC0 && is_mask_op(last_scc_writer) && forward)) {
             plan[i].kind = BR_SKIP;
             continue;
         }
-        if (n->operation == NS_S_BRANCH || n->operation == NS_S_CBRANCH_EXECNZ) {
+        if (n->operation == NS_S_BRANCH || n->operation == NS_S_CBRANCH_EXECNZ || n->operation == NS_S_CBRANCH_EXECZ) {
             fail(c, "branch at %u not handled", lines[i].at);
             return 0;
         }
@@ -878,7 +893,9 @@ static void define_globals(Ctx *c) {
     decorate(c, c->index_var, DecorationFlat);
 }
 
-/* record = records + broadcastFirst(index) * 544; the VS passes its index on. */
+/* record = records + index * 544; the VS passes its index on. Do NOT broadcastFirst(index):
+ * vkCmdDrawIndexedIndirect batches multiple draws with distinct firstInstance into one call, so
+ * lanes in the same subgroup (warp32/wave32/wave64/SIMD8-32) can belong to different draws. */
 static void emit_prologue(Ctx *c) {
     Buf *p = &c->prologue;
     const uint32_t member = emit2(c, p, OpAccessChain, type_pointer(c, StoragePushConstant, c->t_u64), c->push, const_u32(c, 0));
@@ -892,7 +909,6 @@ static void emit_prologue(Ctx *c) {
     } else {
         index = load(c, p, c->t_u32, c->index_var);
     }
-    index = emit2(c, p, OpGroupNonUniformBroadcastFirst, c->t_u32, const_u32(c, ScopeSubgroup), index);
     const uint32_t offset = emit2(c, p, OpIMul, c->t_u64, emit1(c, p, OpUConvert, c->t_u64, index), const_u64(c, RECORD_SIZE));
     c->record = emit2(c, p, OpIAdd, c->t_u64, records, offset);
     if (c->s->vertex) OP(p, OpStore, vgpr_var(c, 0), load(c, p, c->t_u32, c->vertex_index));   /* v0: vertex index */
@@ -980,6 +996,10 @@ uint32_t *ns_translate(const NsShader *s, uint32_t *word_count, char *error, siz
             if ((plan[j].kind == BR_DO_WHILE || plan[j].kind == BR_WHILE_EXIT) && plan[j].partner == i) {
                 if (open_header != UINT32_MAX) { fail(c, "nested loops"); break; }
                 open_header = i;
+                /* A loop back-edge can re-enter with a narrower EXEC or modified lane masks than
+                 * pre-loop state; conservatively invalidate cached all-true masks here. */
+                memset(c->mask_true, 0, sizeof(c->mask_true));
+                c->exec_partial = 1;
                 loop_header = id(c), loop_continue = id(c), loop_merge = id(c);
                 OP(&c->body, OpBranch, loop_header);
                 label(c, loop_header);
@@ -1062,8 +1082,12 @@ uint32_t *ns_translate(const NsShader *s, uint32_t *word_count, char *error, siz
     uint32_t *result = NULL;
     if (!c->failed) {
         /* capabilities, the instruction import, the memory model, the entry point */
-        static const uint32_t capabilities[] = {1 /* Shader */, 11 /* Int64 */, 61 /* GroupNonUniform */,
-                                                62 /* Vote */, 64 /* Ballot */, 5302 /* RuntimeDescriptorArray */,
+        static const uint32_t capabilities[] = {1 /* Shader */, 11 /* Int64 */,
+                                                22 /* SampledImageArrayDynamicIndexing */,
+                                                61 /* GroupNonUniform */, 62 /* Vote */, 64 /* Ballot */,
+                                                5301 /* ShaderNonUniform */,
+                                                5302 /* RuntimeDescriptorArray */,
+                                                5304 /* SampledImageArrayNonUniformIndexing */,
                                                 5347 /* PhysicalStorageBufferAddresses */, 5379 /* Demote */};
         for (size_t i = 0; i < sizeof(capabilities) / 4; ++i) OP(&c->caps, OpCapability, capabilities[i]);
         op_string(&c->header, OpExtInstImport, (const uint32_t[]){c->glsl}, 1, "GLSL.std.450", NULL, 0);

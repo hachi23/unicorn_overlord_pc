@@ -116,10 +116,12 @@ static inline void gnm_shader(const void *raw, GnmShader *s) {
     /* The code starts with a move whose immediate is the distance, in 8-byte units less one, to
      * the compiler's footer ("OrbShdr", flags, then the hash). */
     const uint8_t *code = (const uint8_t *)(uintptr_t)s->code;
-    uint32_t words;
+    uint32_t first, words;
+    memcpy(&first, code, 4);
     memcpy(&words, code + 4, 4);
+    if (first != 0xbeeb03ffu) return;
     const uint64_t at = ((uint64_t)words + 1) * 8;
-    if (at <= (1u << 20) && !memcmp(code + at, "OrbShdr", 7)) memcpy(&s->hash, code + at + 0x10, 4);
+    if (at <= 0x10000u && !memcmp(code + at, "OrbShdr", 7)) memcpy(&s->hash, code + at + 0x10, 4);
 }
 
 /* A fetch shader: the small GCN routine the vertex shader calls first to load its inputs. Each
@@ -135,6 +137,7 @@ static inline int gnm_fetch(const uint32_t *code, GnmFetch *f) {
     int8_t sgpr_slot[104];
     memset(sgpr_slot, -1, sizeof(sgpr_slot));
     f->count = 0;
+    int saw_return = 0;
     for (int at = 0, n = 0; n < 128; ++n) {
         const uint32_t w = code[at];
         if ((w >> 27) == 0x18) {                                   /* SMRD */
@@ -162,7 +165,7 @@ static inline int gnm_fetch(const uint32_t *code, GnmFetch *f) {
             ++f->count;
             at += 2;
         } else if ((w >> 23) == 0x17d) {                           /* SOP1 */
-            if (((w >> 8) & 0xff) == 0x20) break;                   /* s_setpc_b64: back to the shader */
+            if (((w >> 8) & 0xff) == 0x20) { saw_return = 1; break; } /* s_setpc_b64: back to the shader */
             at += 1 + ((w & 0xff) == 0xff);
         } else if ((w >> 23) == 0x17f || (w >> 28) == 0xb) {        /* SOPP, SOPK */
             at += 1;
@@ -176,6 +179,7 @@ static inline int gnm_fetch(const uint32_t *code, GnmFetch *f) {
             return 0;
         }
     }
+    if (!saw_return) return 0;
     /* Input order is register order. */
     for (uint32_t i = 1; i < f->count; ++i)
         for (uint32_t j = i; j > 0 && f->input[j].vgpr < f->input[j - 1].vgpr; --j) {

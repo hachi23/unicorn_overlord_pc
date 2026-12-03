@@ -132,10 +132,74 @@ static void test_transitive_vertex_range_merge(void) {
 #endif
 }
 
+/* Vertex buffer ending right at a page boundary before PROT_NONE must not over-read, and
+ * 32-bit primitive-restart index 0xFFFFFFFF must not overflow vertex_count to 0. */
+static void test_vertex_page_boundary_and_u32_restart_index(void) {
+    captured_lists = NULL;
+    uint8_t dummy_ctx[512] = {0};
+    void *lcue = dummy_ctx + LCUE_OFFSET;
+
+#ifdef _WIN32
+    uint8_t *pages = VirtualAlloc((void *)0x14000000ull, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!pages) pages = VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    assert(pages != NULL);
+    DWORD old_prot = 0;
+    assert(VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &old_prot));
+    uint8_t *verts = pages + 4096 - 16; /* 4 vertices * stride 4 = 16 bytes right up to guard page */
+    memset(verts, 0x5a, 16);
+#else
+    /* 2 pages: page 1 RW, page 2 PROT_NONE. Place 4 x 4-byte vertices at exact end of page 1. */
+    uint8_t *pages = mmap((void *)0x14000000ull, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(pages != MAP_FAILED);
+    assert((((uint64_t)(uintptr_t)pages) & ~((1ull << 44) - 1)) == 0);
+    assert(mprotect(pages + 4096, 4096, PROT_NONE) == 0);
+    uint8_t *verts = pages + 4096 - 16; /* 4 vertices * stride 4 = 16 bytes right up to guard page */
+    memset(verts, 0x5a, 16);
+#endif
+
+    uint8_t vb[16];
+    make_vbuf(vb, verts, 4, 4); /* stride=4, count=4 -> 16 bytes total */
+    hook_vertex_buffers(lcue, GNM_STAGE_VS, 0, 1, vb);
+
+    /* 32-bit indices including 0xFFFFFFFF (primitive restart) must yield vertex_count == 4, not 0. */
+    hook_index_size(dummy_ctx, 1, 0); /* 32-bit indices */
+    const uint32_t indices[4] = {0, 1, 3, 0xFFFFFFFFu};
+    hook_draw_index(dummy_ctx, 4, indices, 0);
+    submit_list(dummy_ctx, 1);
+    assert(captured_lists != NULL);
+
+    int found_draw = 0;
+    for (size_t at = 0; at < captured_lists->used;) {
+        const NativeCommand *cmd = (const NativeCommand *)(captured_lists->data + at);
+        if (cmd->op == NC_DRAW) {
+            const NativeDraw *d = (const NativeDraw *)(cmd + 1);
+            const NativeStream *s = (const NativeStream *)(d + 1);
+            const NativeRange *r = (const NativeRange *)(s + d->stream_count);
+            assert(d->vertex_count == 4);
+            assert(d->range_count == 1);
+            assert(r[0].bytes == 16);
+            found_draw = 1;
+        }
+        at += sizeof(*cmd) + cmd->bytes;
+    }
+    assert(found_draw == 1);
+    while (captured_lists) {
+        NativeList *next = captured_lists->next;
+        native_list_free(captured_lists);
+        captured_lists = next;
+    }
+#ifdef _WIN32
+    VirtualFree(pages, 0, MEM_RELEASE);
+#else
+    munmap(pages, 8192);
+#endif
+}
+
 int main(void) {
     test_concurrent_context_registration_no_duplicates();
     test_null_constants_and_empty_draw_are_safe();
     test_transitive_vertex_range_merge();
+    test_vertex_page_boundary_and_u32_restart_index();
     puts("Native renderer recorder tests passed");
     return 0;
 }

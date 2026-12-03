@@ -17,6 +17,7 @@
 #include <span>
 #include <unordered_map>
 #include <vector>
+#include "../vwgpu.h"
 #include "anime4k_models.h"
 #include "platform.h"
 #include "sdl_window.h"
@@ -532,10 +533,17 @@ struct Swapchain {
         format = {VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
         if (count && formats[0].format == VK_FORMAT_UNDEFINED) return;
         for (const auto& f : formats)
+            if ((f.format == VK_FORMAT_R8G8B8A8_UNORM || f.format == VK_FORMAT_B8G8R8A8_UNORM) &&
+                f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+                format = f;
+                return;
+            }
+        for (const auto& f : formats)
             if (f.format == VK_FORMAT_R8G8B8A8_UNORM || f.format == VK_FORMAT_B8G8R8A8_UNORM) {
                 format = f;
                 return;
             }
+        if (count) format = formats[0];
     }
 
     void ChooseMode() {
@@ -557,7 +565,7 @@ struct Swapchain {
     }
 
     /// Callers hold no queue work on the old images (the queue is idle).
-    void Create(u32 w, u32 h) {
+    bool Create(u32 w, u32 h) {
         width = w;
         height = h;
         VkSurfaceCapabilitiesKHR caps;
@@ -568,6 +576,17 @@ struct Swapchain {
         if (extent.width == UINT32_MAX) {
             extent.width = std::clamp(w, caps.minImageExtent.width, caps.maxImageExtent.width);
             extent.height = std::clamp(h, caps.minImageExtent.height, caps.maxImageExtent.height);
+        }
+        if (extent.width == 0 || extent.height == 0) return false;
+        VkCompositeAlphaFlagBitsKHR alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+        for (VkCompositeAlphaFlagBitsKHR candidate : {VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+                                                      VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+                                                      VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+                                                      VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR}) {
+            if (caps.supportedCompositeAlpha & candidate) {
+                alpha = candidate;
+                break;
+            }
         }
         u32 count = caps.minImageCount + 1;
         if (caps.maxImageCount) count = std::min(count, caps.maxImageCount);
@@ -585,9 +604,7 @@ struct Swapchain {
             .preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
                                 ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
                                 : caps.currentTransform,
-            .compositeAlpha = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)
-                                  ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
-                                  : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+            .compositeAlpha = alpha,
             .presentMode = mode,
             .clipped = VK_TRUE,
             .oldSwapchain = old};
@@ -611,6 +628,7 @@ struct Swapchain {
             Check(vkCreateSemaphore(vk.device, &semaphore_info, nullptr, &semaphore), "semaphore");
             rendered.push_back(semaphore);
         }
+        return true;
     }
 
     void DestroyViews() {
@@ -637,7 +655,19 @@ u32 slot_index;
 Image frame;          // the last game frame at window aspect (TRANSFER_SRC_OPTIMAL once drawn)
 bool frame_valid;     // frame holds a game image
 float game_ratio = 16.0f / 9.0f;
-std::unordered_map<u64, VkImageView> native_views;
+std::mutex present_frame_mutex;
+std::mutex native_views_mutex;
+struct NativeViewKey {
+    u64 image;
+    bool srgb;
+    bool operator==(const NativeViewKey&) const = default;
+};
+struct NativeViewKeyHash {
+    size_t operator()(const NativeViewKey& k) const noexcept {
+        return std::hash<u64>{}(k.image) ^ (size_t(k.srgb) << 1);
+    }
+};
+std::unordered_map<NativeViewKey, VkImageView, NativeViewKeyHash> native_views;
 
 void WaitIdle() {
     std::scoped_lock lock{queue_mutex};
@@ -652,9 +682,9 @@ bool UpdateSwapchain(bool force) {
     if (force || vsync_changed || w != swapchain.width || h != swapchain.height) {
         WaitIdle();
         if (vsync_changed) swapchain.ChooseMode();
-        swapchain.Create(w, h);
+        if (!swapchain.Create(w, h)) return false;
     }
-    return true;
+    return swapchain.handle != VK_NULL_HANDLE;
 }
 
 /// The frame size for the swapchain: the game's aspect ratio fitted into it.
@@ -668,7 +698,8 @@ VkExtent2D FrameSize(VkExtent2D target) {
 }
 
 VkImageView NativeView(VkImage image, bool srgb) {
-    const u64 key = reinterpret_cast<u64>(image) ^ u64(srgb);
+    std::scoped_lock lock{native_views_mutex};
+    const NativeViewKey key{reinterpret_cast<u64>(image), srgb};
     VkImageView& view = native_views[key];
     if (!view) {
         const VkImageViewCreateInfo info{
@@ -772,7 +803,7 @@ void WriteDump(Dump& d, VkFence done) {
 
 /// One presentation: the game's image when given (else the last frame, or black when draw is
 /// false), the overlay over it.
-void Show(VkImage image, u32 width, u32 height, DisplayFormat format, bool draw) {
+void Show(VkImage image, u32 width, u32 height, DisplayFormat format, bool draw, u64 native_address = 0) {
     if (!UpdateSwapchain(false)) return;
     Slot& slot = slots[slot_index];
     slot_index = (slot_index + 1) % InFlight;
@@ -799,6 +830,16 @@ void Show(VkImage image, u32 width, u32 height, DisplayFormat format, bool draw)
     vkBeginCommandBuffer(cmd, &begin);
 
     static const char* dump_trigger = std::getenv("VW_FRAME_DUMP_TRIGGER");
+    std::unique_lock frame_lock{present_frame_mutex};
+    if (native_address) {
+        void* native_img = nullptr;
+        u32 nw = 0, nh = 0;
+        if (native_present_image(native_address, &native_img, &nw, &nh)) {
+            image = static_cast<VkImage>(native_img);
+            width = nw;
+            height = nh;
+        }
+    }
     if (image) DrawFrame(cmd, image, width, height, format);
     else if (draw) frame_valid = false;
     const bool dump = image && dump_trigger && std::remove(dump_trigger) == 0;
@@ -864,6 +905,7 @@ void Show(VkImage image, u32 width, u32 height, DisplayFormat format, bool draw)
     {
         std::scoped_lock lock{queue_mutex};
         Check(vkQueueSubmit(vk.queue, 1, &submit, slot.done), "present submit");
+        frame_lock.unlock();
         presented = vkQueuePresentKHR(vk.queue, &present);
     }
     if (presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_SUBOPTIMAL_KHR) UpdateSwapchain(true);
@@ -904,8 +946,28 @@ void Present(VkImage image, u32 width, u32 height, DisplayFormat format) {
     Show(image, width, height, format, true);
 }
 
+void PresentNative(u64 display_address, DisplayFormat format) {
+    Show(VK_NULL_HANDLE, 0, 0, format, true, display_address);
+}
+
 void PresentAgain() {
     Show(VK_NULL_HANDLE, 0, 0, DisplayFormat::Srgb, false);
 }
 
 } // namespace Platform
+
+extern "C" void vwgpu_presenter_drop_image(uint64_t vk_image) {
+    if (!vk_image || !Platform::vk.device) return;
+    /* Serialize with FlipThread's DrawFrame()+vkQueueSubmit() and drain the shared graphics queue
+     * so no in-flight presenter command buffer still samples this image or its view. */
+    std::scoped_lock frame_lock{Platform::present_frame_mutex};
+    Platform::WaitIdle();
+    std::scoped_lock lock{Platform::native_views_mutex};
+    for (bool srgb : {false, true}) {
+        auto it = Platform::native_views.find(Platform::NativeViewKey{vk_image, srgb});
+        if (it != Platform::native_views.end()) {
+            vkDestroyImageView(Platform::vk.device, it->second, nullptr);
+            Platform::native_views.erase(it);
+        }
+    }
+}

@@ -227,7 +227,7 @@ static ABI void hook_rw_buffers(void *l, uint64_t stage, uint32_t slot, const vo
     if (b) memcpy(p + 4, b, 16); else memset(p + 4, 0, 16);
 }
 static ABI void hook_vertex_buffers(void *l, uint32_t stage, uint32_t slot, int count, const void *b) {
-    if (stage == GNM_STAGE_VS) {
+    if (stage == GNM_STAGE_VS && slot < 32 && count > 0) {
         NativeList *list = of_lcue(l);
         for (int i = 0; i < count && slot + (uint32_t)i < 32; ++i) {
             if (b) {
@@ -301,14 +301,23 @@ static ABI void hook_draw_index(void *c, uint32_t count, const void *indices, in
     NativeList *list = of_context(c);
     const uint32_t index_bytes = list->index_bytes;
     uint32_t highest = 0;
+    int has_index = 0;
     if (index_bytes == 2) {
         const uint16_t *p = indices;
-        for (uint32_t i = 0; i < count; ++i) if (p[i] > highest) highest = p[i];
+        for (uint32_t i = 0; i < count; ++i) {
+            if (!has_index || p[i] > highest) highest = p[i];
+            has_index = 1;
+        }
     } else {
         const uint32_t *p = indices;
-        for (uint32_t i = 0; i < count; ++i) if (p[i] > highest) highest = p[i];
+        for (uint32_t i = 0; i < count; ++i) {
+            if (p[i] == 0xffffffffu) continue; /* primitive restart sentinel; do not overflow highest + 1 */
+            if (!has_index || p[i] > highest) highest = p[i];
+            has_index = 1;
+        }
     }
-    const uint32_t vertices = count ? highest + 1 : 0;
+    const uint64_t vertices64 = has_index ? (uint64_t)highest + 1 : 0;
+    const uint32_t vertices = vertices64 > UINT32_MAX ? UINT32_MAX : (uint32_t)vertices64;
     NativeStream streams[32];
     struct { uint64_t start, end; } ranges[32];
     uint32_t stream_count = 0, range_count = 0;
@@ -321,12 +330,16 @@ static ABI void hook_draw_index(void *c, uint32_t count, const void *indices, in
         GnmBuffer buffer;
         gnm_buffer(list->stream_raw[slot], &buffer);
         if (!buffer.address) continue;
-        buffer.address += list->fetch_known ? list->fetch_offset[i] : 0;
+        const uint64_t raw_base = buffer.address;
+        const uint32_t fetch_off = list->fetch_known ? list->fetch_offset[i] : 0;
         const uint32_t stride = buffer.stride ? buffer.stride : 1;
+        const uint64_t buffer_end = raw_base + (uint64_t)buffer.count * stride;
+        const uint64_t begin = raw_base + fetch_off;
         uint32_t reach = vertices < buffer.count ? vertices : buffer.count;
-        /* The last vertex's element can be shorter than the stride; 16 bytes covers every format. */
-        const uint64_t begin = buffer.address;
-        const uint64_t end = begin + (reach ? (uint64_t)(reach - 1) * stride + 16 : 0);
+        /* The last vertex's element can be shorter than the stride (up to 16 bytes), but never
+         * read past the guest buffer's end (avoids SIGSEGV at page boundaries). */
+        uint64_t end = begin + (reach ? (uint64_t)(reach - 1) * stride + 16 : 0);
+        if (buffer.count && end > buffer_end) end = begin <= buffer_end ? buffer_end : begin;
         NativeStream *s = &streams[stream_count++];
         memset(s, 0, sizeof(*s));
         s->slot = slot; s->stride = stride; s->format = buffer.format; s->number = buffer.number;

@@ -204,6 +204,76 @@ static void vgpr_out_of_range_is_rejected(void) {
     assert(ns_translate(&vs, &words, error, sizeof(error)) == NULL);
 }
 
+/* Batching draws with different firstInstance into vkCmdDrawIndexedIndirect shares a subgroup
+ * across draws; broadcasting gl_InstanceIndex corrupts every draw after lane 0. Dynamic bindless
+ * texture/sampler indexing also requires SampledImageArrayDynamicIndexing + NonUniform. */
+static void indirect_batch_index_is_not_broadcast_and_bindless_is_nonuniform(void) {
+    /* Minimal PS sampling texture slot 0 + sampler slot 0:
+     *   s_mov_b32 vcc_hi, 5
+     *   v_mov_b32 v0, 0.5 (0x3f000000 -> literal)
+     *   v_mov_b32 v1, 0.5
+     *   image_sample v[0:3], v[0:1], s[0:7], s[8:11] dmask:0xf
+     *   exp mrt0 v0, v1, v2, v3 done vm
+     *   s_endpgm */
+    static const uint32_t ps_code[] = {
+        0xbeeb03ffu, 6,
+        0x7e0002ffu, 0x3f000000u,
+        0x7e0202ffu, 0x3f000000u,
+        0xf0800f00u, 0x00400000u, /* image_sample (op=0x20), dmask=0xf, vaddr=v0, vdata=v0, srsrc=s0, ssamp=s8 */
+        0xf800180fu, 0x03020100u,
+        0xbf810000u
+    };
+    NsShader ps;
+    memset(&ps, 0, sizeof(ps));
+    ps.hash = 0x12345678u;
+    ps.code = ps_code;
+    ps.code_words = sizeof(ps_code) / 4;
+    ps.slots[0] = (NsSlot){NS_IMM_RESOURCE, 0, 0, 0};
+    ps.slots[1] = (NsSlot){NS_IMM_SAMPLER, 0, 8, 0};
+    ps.slot_count = 2;
+    uint32_t words = 0;
+    char error[256];
+    uint32_t *module = ns_translate(&ps, &words, error, sizeof(error));
+    if (!module) fprintf(stderr, "translation failed: %s\n", error);
+    assert(module && words > 5);
+    assert(valid_spirv(module, words));
+
+    int has_broadcast_first = 0, has_dyn_idx = 0, has_nonuniform_cap = 0, has_nonuniform_dec = 0;
+    for (uint32_t i = 5; i < words;) {
+        const uint32_t wc = module[i] >> 16, op = module[i] & 0xffffu;
+        assert(wc >= 1 && i + wc <= words);
+        if (op == 338 /* OpGroupNonUniformBroadcastFirst */) has_broadcast_first = 1;
+        if (op == 17 /* OpCapability */ && wc >= 2) {
+            if (module[i + 1] == 22 /* SampledImageArrayDynamicIndexing */) has_dyn_idx = 1;
+            if (module[i + 1] == 5304 /* SampledImageArrayNonUniformIndexing */) has_nonuniform_cap = 1;
+        }
+        if (op == 71 /* OpDecorate */ && wc >= 3 && module[i + 2] == 5300 /* NonUniform */) has_nonuniform_dec = 1;
+        i += wc;
+    }
+    assert(!has_broadcast_first);
+    assert(has_dyn_idx);
+    assert(has_nonuniform_cap);
+    assert(has_nonuniform_dec);
+    free(module);
+}
+
+/* Backward s_cbranch_execz must be rejected instead of silently dropped as BR_SKIP. */
+static void backward_execz_branch_is_rejected(void) {
+    static const uint32_t code[] = {
+        0xbeeb03ffu, 2,
+        0x7e0002f2u,        /* v_mov_b32 v0, 1.0 */
+        0xbf88fffeu,        /* s_cbranch_execz -2 (backward) */
+        0xbf810000u         /* s_endpgm */
+    };
+    NsShader ps;
+    memset(&ps, 0, sizeof(ps));
+    ps.code = code;
+    ps.code_words = sizeof(code) / 4;
+    uint32_t words = 0;
+    char error[256];
+    assert(ns_translate(&ps, &words, error, sizeof(error)) == NULL);
+}
+
 int main(void) {
     a_good_container_is_found();
     a_length_past_the_footer_is_a_failure();
@@ -214,6 +284,8 @@ int main(void) {
     a_truncated_header_fails_safely();
     conflicting_index_location_and_duplicate_inputs_are_rejected();
     vgpr_out_of_range_is_rejected();
+    indirect_batch_index_is_not_broadcast_and_bindless_is_nonuniform();
+    backward_execz_branch_is_rejected();
     puts("native shader containers: ok");
     return 0;
 }
