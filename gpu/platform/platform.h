@@ -97,6 +97,7 @@ void Trigger(u64 ident, s16 filter, u64 data);
 /// The graphics end-of-pipe interrupt (sceGnmAddEqEvent id) and its event type.
 constexpr u64 GfxEop = 0x40;
 namespace VideoOut {
+constexpr int Buffers = 16;
 /// The address of the buffer labels (one u64 per display buffer): 1 from the flip request in a
 /// command buffer until the buffer stops being shown.
 u64* BufferLabels();

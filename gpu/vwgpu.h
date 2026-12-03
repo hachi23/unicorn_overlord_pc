@@ -78,6 +78,9 @@ void vwgpu_queue_unlock(void);
  * fragment shader to sample in SHADER_READ_ONLY_OPTIMAL once earlier queue work completes;
  * 0 when it has none (the presenter then uses its own). */
 int native_present_image(uint64_t address, void **image, uint32_t *width, uint32_t *height);
+/* Destroys any cached VkImageViews the presenter holds for a native present image before the
+ * native renderer destroys that VkImage (e.g. on display resolution change). */
+void vwgpu_presenter_drop_image(uint64_t vk_image);
 #ifdef __cplusplus
 }
 #endif

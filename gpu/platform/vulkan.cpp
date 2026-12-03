@@ -121,6 +121,7 @@ bool CreateVulkan(Frontend::WindowSDL& w) {
     VkPhysicalDeviceFeatures2 features{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f11};
     vkGetPhysicalDeviceFeatures2(vk.physical, &features);
     features.features.robustBufferAccess = VK_FALSE;
+    f12.bufferDeviceAddressCaptureReplay = VK_FALSE;
     f13.robustImageAccess = VK_FALSE;
 
     std::vector<const char*> device_extensions{VK_KHR_SWAPCHAIN_EXTENSION_NAME};
@@ -156,6 +157,16 @@ bool CreateVulkan(Frontend::WindowSDL& w) {
 u32 MemoryType(u32 bits, VkMemoryPropertyFlags flags) {
     for (u32 i = 0; i < memory_properties.memoryTypeCount; ++i)
         if ((bits & (1u << i)) && (memory_properties.memoryTypes[i].propertyFlags & flags) == flags) return i;
+    /* Never return a non-HOST_VISIBLE type for a host-mapped allocation if HOST_CACHED is absent. */
+    if (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+        const VkMemoryPropertyFlags min_host =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        for (u32 i = 0; i < memory_properties.memoryTypeCount; ++i)
+            if ((bits & (1u << i)) && (memory_properties.memoryTypes[i].propertyFlags & min_host) == min_host) return i;
+        for (u32 i = 0; i < memory_properties.memoryTypeCount; ++i)
+            if ((bits & (1u << i)) && (memory_properties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+                return i;
+    }
     for (u32 i = 0; i < memory_properties.memoryTypeCount; ++i)
         if (bits & (1u << i)) return i;
     return 0;

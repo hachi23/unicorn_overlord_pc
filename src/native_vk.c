@@ -20,6 +20,7 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include "../gpu/vwgpu.h"
+#include "native_abi.h"
 #include "native_gfx.h"
 #include "native_gnm.h"
 #include "native_shader.h"
@@ -63,6 +64,11 @@ static int shaders_prepare(void) {
 
 static uint32_t max_memory_allocations;
 
+enum { MAX_TARGETS = 1024, MAX_TEXTURES = 2048, MAX_PIPELINES = 4096, MAX_SAMPLERS = 64, MAX_STAGING = 256,
+       LOCATIONS = 16, CONSTANT_RANGE = 4096, GAME_SLOTS = NATIVE_GAME_SLOTS, TEXTURE_SLOTS = NATIVE_TEXTURE_SLOTS,
+       FRAMES = 2, MAX_IMAGES = MAX_TARGETS + MAX_TEXTURES + 16 };
+static int has_mirror_clamp_to_edge = 1;
+
 /* The features the converted shaders and the bindless tables use; the presenter's device
  * enables each one its GPU has (gpu/platform/vulkan.cpp). 0, naming the first one missing, otherwise. */
 static int features_present(VkPhysicalDevice gpu) {
@@ -70,19 +76,28 @@ static int features_present(VkPhysicalDevice gpu) {
     VkPhysicalDeviceVulkan12Features f12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &f13};
     VkPhysicalDeviceFeatures2 f = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f12};
     vkGetPhysicalDeviceFeatures2(gpu, &f);
-    VkPhysicalDeviceSubgroupProperties subgroup = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+    VkPhysicalDeviceVulkan12Properties p12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
+    VkPhysicalDeviceSubgroupProperties subgroup = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES, .pNext = &p12};
     VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &subgroup};
     vkGetPhysicalDeviceProperties2(gpu, &p);
     max_memory_allocations = p.properties.limits.maxMemoryAllocationCount;
+    has_mirror_clamp_to_edge = f12.samplerMirrorClampToEdge != 0;
     const VkShaderStageFlags stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     const struct { int present; const char *name; } needed[] = {
         {p.properties.apiVersion >= VK_API_VERSION_1_3, "Vulkan 1.3"},
         {f.features.shaderInt64, "shaderInt64"},
+        {f.features.multiDrawIndirect, "multiDrawIndirect"},
+        {f.features.drawIndirectFirstInstance, "drawIndirectFirstInstance"},
+        {f.features.shaderSampledImageArrayDynamicIndexing, "shaderSampledImageArrayDynamicIndexing"},
+        {f.features.textureCompressionBC, "textureCompressionBC"},
         {f12.bufferDeviceAddress, "bufferDeviceAddress"},
         {f12.runtimeDescriptorArray, "runtimeDescriptorArray"},
+        {f12.shaderSampledImageArrayNonUniformIndexing, "shaderSampledImageArrayNonUniformIndexing"},
         {f12.descriptorBindingPartiallyBound, "descriptorBindingPartiallyBound"},
         {f12.descriptorBindingSampledImageUpdateAfterBind, "descriptorBindingSampledImageUpdateAfterBind"},
         {f12.descriptorBindingUpdateUnusedWhilePending, "descriptorBindingUpdateUnusedWhilePending"},
+        {p12.maxPerStageDescriptorUpdateAfterBindSampledImages >= MAX_IMAGES, "update-after-bind sampled image limit"},
+        {p12.maxPerStageDescriptorUpdateAfterBindSamplers >= MAX_SAMPLERS, "update-after-bind sampler limit"},
         {f13.dynamicRendering, "dynamicRendering"},
         {f13.shaderDemoteToHelperInvocation, "shaderDemoteToHelperInvocation"},
         {(subgroup.supportedStages & stages) == stages &&
@@ -111,10 +126,6 @@ static void vk_failed(VkResult result, const char *call, const char *file, int l
 }
 #define CHECK(call) do { VkResult check_ = (call); if (check_ != VK_SUCCESS) vk_failed(check_, #call, __FILE__, __LINE__); } while (0)
 
-enum { MAX_TARGETS = 1024, MAX_TEXTURES = 2048, MAX_PIPELINES = 4096, MAX_SAMPLERS = 64, MAX_STAGING = 256,
-       LOCATIONS = 16, CONSTANT_RANGE = 4096, GAME_SLOTS = 16, TEXTURE_SLOTS = 8, FRAMES = 2,
-       MAX_IMAGES = MAX_TARGETS + MAX_TEXTURES + 16 };
-
 /* index: the image's place in the bindless texture array (set 1, binding 0). */
 typedef struct { VkImage image; VkDeviceMemory memory; VkImageView view; uint32_t index; VkDeviceSize bytes; } Image;
 typedef struct Ring {
@@ -125,21 +136,11 @@ typedef struct Ring {
     VkDeviceAddress address;
     struct Ring *next;
 } Ring;
-/* Each draw's record (the layout src/native_shader_spirv.c reads): per texture slot the bindless
- * texture index (low 20 bits) and sampler index (high 12 bits); per stage and game constant slot
- * the GPU address of its block (an unbound slot reads the ring's zeroed start); per vertex input
- * its stream's address, stride and format (stream_code). The draw's firstInstance is its
- * record's index; the push constant is the address of the frame's records. One draw is then one
- * vkCmdDrawIndexed. */
-enum { RECORD_STREAMS = 16, MAX_RECORDS = 16384 };
-typedef struct { uint32_t address_low, address_high, stride, format; } RecordStream;
-typedef struct {
-    uint32_t slot[TEXTURE_SLOTS];
-    VkDeviceAddress block[2][GAME_SLOTS];
-    RecordStream stream[RECORD_STREAMS];
-} Record;
-_Static_assert(sizeof(Record) == 544, "Record must match the layout src/native_shader_spirv.c reads");
-typedef struct { VkDeviceAddress records; } Push;
+/* Draw record and push constants: shared binary contract with src/native_shader_spirv.c (native_abi.h). */
+enum { RECORD_STREAMS = NATIVE_RECORD_STREAMS, MAX_RECORDS = 16384 };
+typedef NativeRecordStream RecordStream;
+typedef NativeRecord Record;
+typedef NativePush Push;
 typedef struct Target {
     uint64_t address;
     uint32_t width, height, swap, tiling;
@@ -201,26 +202,36 @@ static void pipeline_cache_open(void) {
     free(data);
 }
 static void pipeline_cache_save(void) {
-    size_t bytes = 0;
-    if (vkGetPipelineCacheData(device, pipeline_cache, &bytes, NULL) != VK_SUCCESS || !bytes) return;
-    void *data = malloc(bytes);
-    if (data && vkGetPipelineCacheData(device, pipeline_cache, &bytes, data) == VK_SUCCESS) {
-        char path[1100], temp[1110];
-        snprintf(path, sizeof(path), "%s/pipelines.bin", shader_dir);
-        snprintf(temp, sizeof(temp), "%s.tmp", path);
-        FILE *f = fopen(temp, "wb");
-        if (f) {
-            const int ok = fwrite(data, 1, bytes, f) == bytes;
-            if (fclose(f) == 0 && ok) {
-#ifdef _WIN32
-                remove(path);   /* rename does not replace an existing file there */
-#endif
-                rename(temp, path);
-            }
-        }
-    }
-    free(data);
+    /* Clear dirty before querying so a concurrent warm-up thread finishing mid-save is not lost. */
     __atomic_store_n(&pipeline_cache_dirty, 0, __ATOMIC_RELAXED);
+    int saved = 0;
+    for (int attempt = 0; attempt < 2 && !saved; ++attempt) {
+        size_t bytes = 0;
+        if (vkGetPipelineCacheData(device, pipeline_cache, &bytes, NULL) != VK_SUCCESS || !bytes) break;
+        void *data = malloc(bytes);
+        if (!data) break;
+        const VkResult r = vkGetPipelineCacheData(device, pipeline_cache, &bytes, data);
+        if (r == VK_SUCCESS) {
+            char path[1100], temp[1110];
+            snprintf(path, sizeof(path), "%s/pipelines.bin", shader_dir);
+            snprintf(temp, sizeof(temp), "%s.tmp", path);
+            FILE *f = fopen(temp, "wb");
+            if (f) {
+                const int ok = fwrite(data, 1, bytes, f) == bytes;
+                if (fclose(f) == 0 && ok) {
+#ifdef _WIN32
+                    remove(path);   /* rename does not replace an existing file there */
+#endif
+                    if (rename(temp, path) == 0) saved = 1;
+                }
+            }
+            free(data);
+            break;
+        }
+        free(data);
+        if (r != VK_INCOMPLETE) break;
+    }
+    if (!saved) __atomic_store_n(&pipeline_cache_dirty, 1, __ATOMIC_RELAXED);
 }
 /* A pipeline by what it is made of (shader hashes, the game's blend word and write mask, the
  * Vulkan topology). Every one the renderer makes is appended to <shader dir>/pipelines.txt; at
@@ -246,8 +257,9 @@ typedef struct {
      * next use when a frame needed more; what does not fit goes to one-off staging buffers. */
     Ring upload;
     VkDeviceSize upload_wanted;
-    uint32_t staging_count, record_count;
+    uint32_t staging_count, record_count, retired_present_count;
     struct { VkBuffer buffer; VkDeviceMemory memory; VkDeviceSize bytes; } staging[MAX_STAGING];
+    struct { VkImage image; VkDeviceMemory memory; VkDeviceSize bytes; } retired_presents[16];
 } Frame;
 static Frame frames[FRAMES];
 static Frame *frame;
@@ -287,11 +299,35 @@ static int watch_logged;
     return; } while (0)
 
 /* ---- Memory, images, buffers ---- */
+static uint32_t memory_type_find(uint32_t bits, VkMemoryPropertyFlags required, VkMemoryPropertyFlags forbidden) {
+    for (uint32_t i = 0; i < memory_properties.memoryTypeCount; ++i) {
+        const VkMemoryPropertyFlags p = memory_properties.memoryTypes[i].propertyFlags;
+        if ((bits & (1u << i)) && (p & required) == required && !(p & forbidden)) return i;
+    }
+    return UINT32_MAX;
+}
 static uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags flags) {
-    for (uint32_t i = 0; i < memory_properties.memoryTypeCount; ++i)
-        if ((bits & (1u << i)) && (memory_properties.memoryTypes[i].propertyFlags & flags) == flags) return i;
+    const uint32_t found = memory_type_find(bits, flags, 0);
+    if (found != UINT32_MAX) return found;
     fprintf(stderr, "Native: no memory type for %x\n", (unsigned)flags);
     abort();
+}
+/* Host-written streaming/staging rings: avoid DEVICE_LOCAL|HOST_VISIBLE (256 MiB BAR on non-ReBAR
+ * AMD/NVIDIA GPUs) so 300+ MiB of host rings land in system RAM instead of exhausting the BAR. */
+static uint32_t memory_type_host(uint32_t bits) {
+    const VkMemoryPropertyFlags hc = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const uint32_t sys = memory_type_find(bits, hc, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    return sys != UINT32_MAX ? sys : memory_type(bits, hc);
+}
+/* CPU readback buffers (screenshots, target readback): prefer cached system RAM over WC/BAR. */
+static uint32_t memory_type_readback(uint32_t bits) {
+    const VkMemoryPropertyFlags hcc = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                      VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    uint32_t found = memory_type_find(bits, hcc, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (found != UINT32_MAX) return found;
+    found = memory_type_find(bits, hcc, 0);
+    if (found != UINT32_MAX) return found;
+    return memory_type_host(bits);
 }
 static void allocate_device_memory(const VkMemoryAllocateInfo *allocate, VkDeviceMemory *memory, const char *what);
 
@@ -357,8 +393,8 @@ static void buffer_create(VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer 
     vkGetBufferMemoryRequirements(device, *buffer, &need);
     const VkMemoryAllocateInfo allocate = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .pNext = (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) ? &flags : NULL, .allocationSize = need.size,
-        .memoryTypeIndex = memory_type(need.memoryTypeBits,
-                                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+        .memoryTypeIndex = usage == VK_BUFFER_USAGE_TRANSFER_DST_BIT ? memory_type_readback(need.memoryTypeBits)
+                                                                     : memory_type_host(need.memoryTypeBits)};
     allocate_device_memory(&allocate, memory, "buffer");
     CHECK(vkBindBufferMemory(device, *buffer, *memory, 0));
     void *p;
@@ -446,7 +482,7 @@ static VkDeviceSize index_reserve(size_t bytes, VkBuffer *buffer, uint8_t **mapp
     *mapped = chunk->mapped + at;
     return at;
 }
-static void to_general(VkImage image, VkImageLayout from) {
+static void to_general_cmd(VkCommandBuffer c, VkImage image, VkImageLayout from) {
     const VkImageMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .oldLayout = from,
         .newLayout = VK_IMAGE_LAYOUT_GENERAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = image,
@@ -454,9 +490,10 @@ static void to_general(VkImage image, VkImageLayout from) {
         .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT |
                          VK_ACCESS_TRANSFER_WRITE_BIT,
         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-    vkCmdPipelineBarrier(cmd, from == VK_IMAGE_LAYOUT_UNDEFINED ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT,
+    vkCmdPipelineBarrier(c, from == VK_IMAGE_LAYOUT_UNDEFINED ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &barrier);
 }
+static void to_general(VkImage image, VkImageLayout from) { to_general_cmd(cmd, image, from); }
 
 /* ---- Address maps: game address -> index + 1 (0: empty), open addressing ---- */
 enum { MAP_SIZE = 8192 };
@@ -520,16 +557,17 @@ static struct {
 
 /* Images stay in GENERAL; one global barrier orders a pass's writes (or a clear's) before any
  * later read or write. */
-static void barrier(void) {
+static void barrier_cmd(VkCommandBuffer c) {
     const VkMemoryBarrier b = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
         .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
                          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+    vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
                          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                          0, 1, &b, 0, NULL, 0, NULL);
 }
+static void barrier(void) { barrier_cmd(cmd); }
 /* What was last recorded into the command buffer, to skip repeating it. Reset per frame. */
 static struct {
     VkPipeline pipeline;
@@ -586,6 +624,7 @@ static VkDeviceSize targets_collect(Frame *completed) {
     return bytes;
 }
 
+static void present_scrub(VkImage image);
 static VkDeviceSize staging_collect(Frame *completed) {
     VkDeviceSize bytes = 0;
     for (uint32_t i = 0; i < completed->staging_count; ++i) {
@@ -594,6 +633,15 @@ static VkDeviceSize staging_collect(Frame *completed) {
         bytes += completed->staging[i].bytes;
     }
     completed->staging_count = 0;
+    for (uint32_t i = 0; i < completed->retired_present_count; ++i) {
+        const VkImage old_img = completed->retired_presents[i].image;
+        present_scrub(old_img);
+        vwgpu_presenter_drop_image((uint64_t)(uintptr_t)old_img);
+        vkDestroyImage(device, old_img, NULL);
+        vkFreeMemory(device, completed->retired_presents[i].memory, NULL);
+        bytes += completed->retired_presents[i].bytes;
+    }
+    completed->retired_present_count = 0;
     return bytes;
 }
 
@@ -725,7 +773,7 @@ static void untile(const uint8_t *src, uint8_t *dst, uint32_t width, uint32_t he
     for (int i = 1; i < THREADS; ++i)
         if (started[i]) pthread_join(threads[i], NULL);
 }
-/* A fast hash of game memory (8 bytes at a time). */
+/* A fast hash of game memory (8 bytes at a time, plus any trailing bytes). */
 static uint64_t memory_hash(const uint8_t *p, size_t n) {
     uint64_t h = 0x9e3779b97f4a7c15ull ^ n, w;
     size_t i = 0;
@@ -735,14 +783,20 @@ static uint64_t memory_hash(const uint8_t *p, size_t n) {
         h = (h ^ (a + (b << 1) + (c << 2) + (d << 3)) ^ (a >> 29)) * 0xbf58476d1ce4e5b9ull;
     }
     for (; i + 8 <= n; i += 8) { memcpy(&w, p + i, 8); h = (h ^ w) * 0xbf58476d1ce4e5b9ull; }
+    if (i < n) {
+        w = 0;
+        memcpy(&w, p + i, n - i);
+        h = (h ^ w) * 0xbf58476d1ce4e5b9ull;
+    }
     return h;
 }
-/* A sample of game memory: 64 bytes of every 16 KiB (and the last 64). New content replaces a
- * whole texture, so the sample changes with it; each sample is a cache and TLB miss, so few. */
+/* A sample of game memory: 64 bytes of every 16 KiB (and the last 64), or the full buffer when
+ * smaller than 64 bytes. */
 static uint64_t memory_sample_hash(const uint8_t *p, size_t n) {
+    if (n < 64) return memory_hash(p, n);
     uint64_t h = 0x9e3779b97f4a7c15ull ^ n;
     for (size_t i = 0; i + 64 <= n; i += 16384) h = memory_hash(p + i, 64) ^ (h * 0xbf58476d1ce4e5b9ull);
-    if (n >= 64) h = memory_hash(p + n - 64, 64) ^ (h * 0xbf58476d1ce4e5b9ull);
+    h = memory_hash(p + n - 64, 64) ^ (h * 0xbf58476d1ce4e5b9ull);
     return h;
 }
 static uint64_t slow_upload_bytes, slow_alloc_ns, slow_copy_ns;   /* texture bytes uploaded this frame (VW_NATIVE_SLOW_LOG) */
@@ -926,7 +980,8 @@ static uint32_t texture_index(const uint8_t raw[32]) {
     memcpy(x->swizzle, t.swizzle, 4);
     x->source = t;
     const uint32_t height = block ? (t.height + 3) / 4 : t.height, pitch = block ? (t.pitch + 3) / 4 : t.pitch;
-    x->span = (size_t)pitch * (t.tiling == 13 ? (height + 7) & ~7u : height) * bytes;
+    const uint32_t span_pitch = t.tiling == 13 ? (pitch + 7) & ~7u : pitch;
+    x->span = (size_t)span_pitch * (t.tiling == 13 ? (height + 7) & ~7u : height) * bytes;
     x->image = image_create(t.width, t.height, format, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, t.swizzle);
     if (!map_set(&texture_map, t.address, (uint32_t)(x - textures) + 1)) {
         image_destroy(&x->image);
@@ -947,9 +1002,11 @@ static uint32_t sampler_index(const uint8_t raw[16]) {
     for (uint32_t i = 0; i < sampler_count; ++i)
         if (samplers[i].key[0] == key[0] && samplers[i].key[1] == key[1]) return i;
     if (sampler_count == MAX_SAMPLERS) return 0;
-    static const VkSamplerAddressMode modes[8] = {VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT,
-        VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE,
-        VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE,
+    const VkSamplerAddressMode mirror_clamp = has_mirror_clamp_to_edge ? VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE
+                                                                       : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    const VkSamplerAddressMode modes[8] = {VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT,
+        VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, mirror_clamp,
+        VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, mirror_clamp,
         VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER};
     const VkSamplerCreateInfo info = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
         .magFilter = ((w[2] >> 20) & 3) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
@@ -1167,6 +1224,11 @@ static void *pipeline_warm_thread(void *unused) {
     printf("Native: %u pipelines compiled ahead in %.1f s\n", built, (double)(clock_ns() - start) / 1e9);
     return NULL;
 }
+static int topology_valid(uint32_t t) {
+    return t == VK_PRIMITIVE_TOPOLOGY_POINT_LIST || t == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ||
+           t == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP || t == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST ||
+           t == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP || t == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;
+}
 /* Collects the port's list and this machine's pipelines.txt, then starts the warm-up thread. */
 static void pipeline_warm_start(void) {
     const uint32_t shipped = sizeof(native_known_pipelines) / sizeof(*native_known_pipelines);
@@ -1176,14 +1238,14 @@ static void pipeline_warm_start(void) {
     for (uint32_t i = 0; i < shipped; ++i) {
         const PipelineKey k = {native_known_pipelines[i][0], native_known_pipelines[i][1], native_known_pipelines[i][2],
                                native_known_pipelines[i][3], native_known_pipelines[i][4]};
-        if (pipeline_key_add(k)) warm_keys[warm_count++] = k;
+        if (topology_valid(k.topology) && pipeline_key_add(k)) warm_keys[warm_count++] = k;
     }
     char path[1100];
     snprintf(path, sizeof(path), "%s/pipelines.txt", shader_dir);
     FILE *f = fopen(path, "r");
     PipelineKey k;
     while (f && fscanf(f, "%x %x %x %x %u", &k.vs, &k.ps, &k.blend, &k.mask, &k.topology) == 5) {
-        if (!pipeline_key_add(k)) continue;
+        if (!topology_valid(k.topology) || !pipeline_key_add(k)) continue;
         if (warm_count == capacity) {
             PipelineKey *grown = realloc(warm_keys, (capacity *= 2) * sizeof(*warm_keys));
             if (!grown) break;
@@ -1397,8 +1459,8 @@ static void replay(const NativeList *list) {
             if (w[0] == GNM_STAGE_PS && w[1] < TEXTURE_SLOTS) { memcpy(state.sampler[w[1]], w + 4, 16); state.dirty |= 1u << w[1]; }
             break;
         case NC_CONSTANTS:
-            if (w[1] < GAME_SLOTS && w[2] && (w[0] == GNM_STAGE_VS || w[0] == GNM_STAGE_PS))
-                state.constants[w[0] == GNM_STAGE_PS][w[1]] = constants_put(payload + 24, w[2]);
+            if (w[1] < GAME_SLOTS && (w[0] == GNM_STAGE_VS || w[0] == GNM_STAGE_PS))
+                state.constants[w[0] == GNM_STAGE_PS][w[1]] = w[2] ? constants_put(payload + 24, w[2]) : 0;
             break;
         case NC_FILL: {
             uint64_t address;
@@ -1485,9 +1547,10 @@ static void png_write(const char *path, const uint8_t *rgba, uint32_t width, uin
  * images the presenter samples (gpu/platform/presenter.cpp, through native_present_image),
  * found by the display buffer's address. The copy leaves it in SHADER_READ_ONLY_OPTIMAL; the
  * presenter's later submission on the same queue is ordered after it by the barrier here.
- * Images are never destroyed (a new size makes new ones): the presenter caches views by image. */
+ * On resize, replaced images are scrubbed from shown[] and retired onto the current frame so
+ * staging_collect() drops cached presenter views (draining the queue) before destroying them. */
 enum { PRESENTS = 4, SHOWN_MAX = 16 };
-static struct { VkImage image; VkDeviceMemory memory; uint32_t width, height; int used; } presents[PRESENTS];
+static struct { VkImage image; VkDeviceMemory memory; VkDeviceSize bytes; uint32_t width, height; int used; } presents[PRESENTS];
 /* Each shown entry holds a self-contained snapshot published under present_mutex only after the
  * frame's copy has been submitted, so resizing a present slot never races with the flip thread. */
 static struct { uint64_t address; VkImage image; uint32_t width, height; uint64_t seq; } shown[SHOWN_MAX];
@@ -1498,6 +1561,15 @@ static uint64_t present_pending_address;
 static VkImage present_pending_image;
 static uint32_t present_pending_width, present_pending_height;
 static pthread_mutex_t present_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static void present_scrub(VkImage image) {
+    pthread_mutex_lock(&present_mutex);
+    for (uint32_t s = 0; s < shown_count;) {
+        if (shown[s].image == image) shown[s] = shown[--shown_count];
+        else ++s;
+    }
+    pthread_mutex_unlock(&present_mutex);
+}
 
 static void present_copy(const Target *display) {
     if (!display) return;
@@ -1520,8 +1592,15 @@ static void present_copy(const Target *display) {
             .memoryTypeIndex = memory_type(need.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
         allocate_device_memory(&allocate, &next_memory, "present image");
         CHECK(vkBindImageMemory(device, next_image, next_memory, 0));
+        if (presents[k].image && frame && frame->retired_present_count < 16) {
+            const uint32_t r = frame->retired_present_count++;
+            frame->retired_presents[r].image = presents[k].image;
+            frame->retired_presents[r].memory = presents[k].memory;
+            frame->retired_presents[r].bytes = presents[k].bytes;
+        }
         presents[k].image = next_image;
         presents[k].memory = next_memory;
+        presents[k].bytes = need.size;
         presents[k].width = display->width;
         presents[k].height = display->height;
         presents[k].used = 0;
@@ -1599,7 +1678,7 @@ static void begin_commands(VkCommandBuffer c) {
     CHECK(vkBeginCommandBuffer(c, &begin));
 }
 /* Work outside the frames (start-up, image dumps): submitted and waited for. */
-static void once_begin(void) { begin_commands(once_cmd); cmd = once_cmd; }
+static void once_begin(void) { begin_commands(once_cmd); }
 static void once_end(void) {
     CHECK(vkEndCommandBuffer(once_cmd));
     const VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &once_cmd};
@@ -1618,7 +1697,7 @@ static void shot(const Target *target) {
     once_begin();
     const VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                                     .imageExtent = {target->width, target->height, 1}};
-    vkCmdCopyImageToBuffer(cmd, target->image.image, VK_IMAGE_LAYOUT_GENERAL, buffer, 1, &copy);
+    vkCmdCopyImageToBuffer(once_cmd, target->image.image, VK_IMAGE_LAYOUT_GENERAL, buffer, 1, &copy);
     once_end();
     snprintf(path, sizeof(path), "%s/native_shot_%06" PRIu64 "_%" PRIx64 ".png", dir && *dir ? dir : ".", frame_number,
              target->address);
@@ -1663,14 +1742,12 @@ int native_target_read(uint64_t address, void *out, uint32_t left, uint32_t top,
             buffer_create(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &buffer, &memory, &mapped);
             capacity = size;
         }
-        const VkCommandBuffer saved = cmd;
         once_begin();
-        barrier();   /* after the frames already submitted on this queue */
+        barrier_cmd(once_cmd);   /* after the frames already submitted on this queue */
         const VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                                         .imageExtent = {t->width, t->height, 1}};
-        vkCmdCopyImageToBuffer(cmd, t->image.image, VK_IMAGE_LAYOUT_GENERAL, buffer, 1, &copy);
+        vkCmdCopyImageToBuffer(once_cmd, t->image.image, VK_IMAGE_LAYOUT_GENERAL, buffer, 1, &copy);
         once_end();
-        cmd = saved;
         read_address = address, read_frame = frame_number;
         static int told;
         if (!told++) printf("Native: the game reads render target %" PRIx64 " (%ux%u) back\n", address, t->width, t->height);
@@ -1868,10 +1945,10 @@ static int render_init(uint32_t family) {
     sampler_count = 1;
     dummy_texture = image_create(1, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, NULL);
     once_begin();
-    to_general(dummy_texture.image, VK_IMAGE_LAYOUT_UNDEFINED);
+    to_general_cmd(once_cmd, dummy_texture.image, VK_IMAGE_LAYOUT_UNDEFINED);
     const VkClearColorValue white = {{1, 1, 1, 1}};
     const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    vkCmdClearColorImage(cmd, dummy_texture.image, VK_IMAGE_LAYOUT_GENERAL, &white, 1, &range);
+    vkCmdClearColorImage(once_cmd, dummy_texture.image, VK_IMAGE_LAYOUT_GENERAL, &white, 1, &range);
     once_end();
     pipeline_cache_open();
     pipeline_warm_start();

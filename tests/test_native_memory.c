@@ -196,6 +196,8 @@ VKAPI_ATTR void VKAPI_CALL test_destroy_buffer(VkDevice dev, VkBuffer buffer, co
 }
 
 /* These entry points belong to replay or initialization, outside these tests. */
+static uint32_t dropped_present_images;
+void vwgpu_presenter_drop_image(uint64_t vk_image) { (void)vk_image; ++dropped_present_images; }
 void vwgpu_queue_lock(void) { abort(); }
 void vwgpu_queue_unlock(void) { abort(); }
 void native_dump_frame(NativeList *lists, const char *path) { (void)lists; (void)path; abort(); }
@@ -582,6 +584,68 @@ static void test_sustained_vram_pressure_churn(void) {
     assert(texture_evictions > 0);
 }
 
+static void test_host_memory_avoids_bar_and_readback_prefers_cached(void) {
+    reset_state();
+    /* Typical discrete AMD (non-ReBAR 256 MiB BAR) / NVIDIA Turing+ layout:
+     *   0: DEVICE_LOCAL
+     *   1: DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (256 MiB BAR!)
+     *   2: HOST_VISIBLE | HOST_COHERENT (system RAM)
+     *   3: HOST_VISIBLE | HOST_COHERENT | HOST_CACHED (system RAM) */
+    memory_properties.memoryTypeCount = 4;
+    memory_properties.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    memory_properties.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    memory_properties.memoryTypes[2].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    memory_properties.memoryTypes[3].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                                     VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    assert(memory_type_host(0xf) == 2);
+    assert(memory_type_readback(0xf) == 3);
+
+    /* UMA (Intel/AMD iGPU) where only DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT exists. */
+    memory_properties.memoryTypeCount = 2;
+    assert(memory_type_host(0x3) == 1);
+    assert(memory_type_readback(0x3) == 1);
+}
+
+static void test_small_texture_hash_and_constants_unbind_and_topology(void) {
+    reset_state();
+    const uint8_t a[13] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
+    const uint8_t b[13] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 99};
+    assert(memory_sample_hash(a, sizeof(a)) != memory_sample_hash(b, sizeof(b)));
+
+    /* Unbinding a constant buffer (bytes == 0) must clear the slot to 0. */
+    state.constants[1][3] = 0x12345678ull;
+    struct { NativeCommand hdr; uint32_t w[6]; } unbind = {
+        .hdr = {.op = NC_CONSTANTS, .bytes = 24},
+        .w = {GNM_STAGE_PS, 3, 0, 0, 0, 0}
+    };
+    NativeList list = {.data = (uint8_t *)&unbind, .used = sizeof(unbind)};
+    replay(&list);
+    assert(state.constants[1][3] == 0);
+
+    assert(topology_valid(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST));
+    assert(!topology_valid(999u));
+}
+
+static void test_present_resize_retires_old_image_without_leaking(void) {
+    reset_state();
+    dropped_present_images = 0;
+    available = 1024;
+    frame_number = 2;
+    Target t1 = {.address = 0x7000, .width = 100, .height = 100, .image = test_image(1, 64)};
+    present_copy(&t1);
+    /* Force slot 0 to be reused at a different resolution -> old present image retires on frame. */
+    present_next = 0;
+    Target t2 = {.address = 0x7000, .width = 200, .height = 200, .image = test_image(1, 64)};
+    present_copy(&t2);
+    assert(frame->retired_present_count == 1);
+    const VkDeviceSize reclaimed = staging_collect(frame);
+    assert(reclaimed > 0 && dropped_present_images == 1 && frame->retired_present_count == 0);
+}
+
 int main(void) {
     test_pressure();
     test_superseded_texture_and_pitch_identity();
@@ -593,6 +657,9 @@ int main(void) {
     test_draw_early_scissor_and_viewport_culling();
     test_corrupt_shader_module_fails_gracefully();
     test_sustained_vram_pressure_churn();
+    test_host_memory_avoids_bar_and_readback_prefers_cached();
+    test_small_texture_hash_and_constants_unbind_and_topology();
+    test_present_resize_retires_old_image_without_leaking();
     puts("Native renderer memory tests passed");
     return 0;
 }

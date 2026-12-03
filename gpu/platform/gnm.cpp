@@ -132,6 +132,7 @@ void Run(const u32* cmd, u32 dwords, int depth);
 void RunPacket(u32 opcode, const u32* body, u32 count, int depth) {
     switch (opcode) {
     case WriteData: {   // control, address lo, hi, data...
+        if (count < 3) return;
         Note(opcode, "WRITE_DATA");
         const u32 dst_sel = (body[0] >> 8) & 0xf;
         if (dst_sel != 1 && dst_sel != 2 && dst_sel != 5) return;   // memory only
@@ -140,6 +141,7 @@ void RunPacket(u32 opcode, const u32* body, u32 count, int depth) {
         return;
     }
     case EventWriteEop: {   // event, address lo, address hi | int_sel | data_sel, data lo, hi
+        if (count < 5) return;
         Note(opcode, "EVENT_WRITE_EOP");
         const u64 address = u64(body[1] & ~3u) | u64(body[2] & 0xffff) << 32;
         const u32 data_sel = body[2] >> 29, int_sel = (body[2] >> 24) & 3;
@@ -148,6 +150,7 @@ void RunPacket(u32 opcode, const u32* body, u32 count, int depth) {
         return;
     }
     case ReleaseMem: {   // event, data_sel | int_sel | dst_sel, address lo, hi, data lo, hi
+        if (count < 6) return;
         Note(opcode, "RELEASE_MEM");
         const u32 data_sel = body[1] >> 29, int_sel = (body[1] >> 24) & 3;
         const u64 address = u64(body[2] & ~3u) | u64(body[3]) << 32;
@@ -156,12 +159,14 @@ void RunPacket(u32 opcode, const u32* body, u32 count, int depth) {
         return;
     }
     case EventWriteEos: {   // event, address lo, address hi | command, data
+        if (count < 4) return;
         Note(opcode, "EVENT_WRITE_EOS");
         const u32 command = body[2] >> 29;
         if (command == 2) Write(u64(body[1] & ~3u) | u64(body[2] & 0xffff) << 32, body[3], 4);
         return;
     }
     case WaitRegMem: {   // function | mem_space, address lo, hi, ref, mask, interval
+        if (count < 5) return;
         Note(opcode, "WAIT_REG_MEM");
         if (!((body[0] >> 4) & 1)) return;   // registers: nothing to wait for
         const u32 function = body[0] & 7;
@@ -174,6 +179,7 @@ void RunPacket(u32 opcode, const u32* body, u32 count, int depth) {
         return;
     }
     case DmaData: {   // control, src lo (or data), src hi, dst lo, dst hi, command (bytes)
+        if (count < 6) return;
         Note(opcode, "DMA_DATA");
         const u32 src_sel = (body[0] >> 29) & 3, dst_sel = (body[0] >> 20) & 3;
         const u32 bytes = body[5] & 0x1fffff;
@@ -191,6 +197,7 @@ void RunPacket(u32 opcode, const u32* body, u32 count, int depth) {
         return;
     }
     case IndirectBuffer: case IndirectBufferConst: {   // address lo, hi, size
+        if (count < 3) return;
         Note(opcode, "INDIRECT_BUFFER");
         const u64 address = u64(body[0] & ~3u) | u64(body[1] & 0xffff) << 32;
         if (opcode == IndirectBuffer) Run(reinterpret_cast<const u32*>(address), body[2] & 0xfffff, depth + 1);
@@ -207,6 +214,7 @@ void Run(const u32* cmd, u32 dwords, int depth) {
         const u32 type = header >> 30;
         if (type == 2) { ++at; continue; }
         const u32 count = ((header >> 16) & 0x3fff) + 1;   // body dwords
+        if (count > dwords - at - 1) break;
         if (type == 3 && depth < 4) RunPacket((header >> 8) & 0xff, cmd + at + 1, count, depth);
         at += 1 + count;
     }
@@ -215,8 +223,10 @@ void Run(const u32* cmd, u32 dwords, int depth) {
 // The flip marker: the buffer label goes to 1, the flip is queued, then the payload's label
 // write and interrupt.
 void RunFlip(const Flip& f) {
-    u64* labels = VideoOut::BufferLabels();
-    std::atomic_ref<u64>(labels[f.index]).store(1, std::memory_order_release);
+    if (f.index >= 0 && f.index < VideoOut::Buffers) {
+        u64* labels = VideoOut::BufferLabels();
+        std::atomic_ref<u64>(labels[f.index]).store(1, std::memory_order_release);
+    }
     VideoOut::SubmitEopFlip(f.handle, f.index, f.arg);
     const u32 type = f.payload[0];
     if (type == PrepareFlipLabel || type == PrepareFlipInterruptLabel) {
@@ -293,6 +303,8 @@ s32 PS4_ABI sceGnmSubmitAndFlipCommandBuffers(u32 count, const u32* const* dcb, 
                                               const u32* const*, const u32*, u32 handle, u32 index,
                                               u32 /*flip_mode*/, s64 arg) {
     if (!count || !dcb || !dcb_bytes || dcb_bytes[count - 1] / 4 < 64) return ErrorBadCommandBuffer;
+    for (u32 i = 0; i < count; ++i)
+        if (!dcb_bytes[i] || dcb_bytes[i] > 0x3ffffc) return ErrorBadCommandBuffer;
     Work work;
     const u32 dwords = dcb_bytes[count - 1] / 4;
     const u32* marker = dcb[count - 1] + dwords - 64;
@@ -362,7 +374,7 @@ s32 PS4_ABI sceGnmInsertMarker(u32* cmd, u32 dwords, const char*) {
 
 // The wait for a display buffer to stop being shown (its label back to 0).
 s32 PS4_ABI sceGnmInsertWaitFlipDone(u32* cmd, u32 dwords, s32 /*handle*/, u32 index) {
-    if (dwords != 7) return -1;
+    if (dwords != 7 || index >= u32(VideoOut::Buffers)) return -1;
     const u64 address = reinterpret_cast<u64>(VideoOut::BufferLabels() + index);
     cmd[0] = 0xc0000000u | (5u << 16) | (WaitRegMem << 8);
     cmd[1] = 0x13;   // memory, equal
