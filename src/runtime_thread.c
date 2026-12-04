@@ -17,6 +17,7 @@
 #include <unistd.h>
 #ifdef _WIN32
 #include <windows.h>
+#include <malloc.h>
 #else
 #include <sys/syscall.h>
 #include <sys/mman.h>
@@ -51,6 +52,8 @@ typedef struct GuestThread {
 #ifdef _WIN32
     vw_jmp_buf exit_jump; /* no SEH unwinding through guest frames */
 #else
+    void *stack_memory;
+    size_t stack_bytes;
     jmp_buf exit_jump;
 #endif
     struct GuestThread *next;
@@ -59,11 +62,18 @@ typedef struct GuestThread {
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static ThreadAttr *attributes;
 static GuestThread *threads;
+static GuestThread *reap_list;
 static _Thread_local GuestThread *current;
 static _Thread_local int32_t guest_errno;
 static const unsigned char *tls_template;
 static uint64_t tls_filesz, tls_memsz, tls_align=16;
-static size_t created, joined_count, exited;
+static size_t created, joined_count, exited, logged_creations;
+#ifndef _WIN32
+typedef struct StackCache { void *mem; size_t bytes; struct StackCache *next; } StackCache;
+static StackCache *stack_cache;
+static size_t stack_cache_count;
+enum { STACK_CACHE_LIMIT = 64 };
+#endif
 
 void runtime_set_main_tls(const void *data,uint64_t filesz,uint64_t memsz,uint64_t align) {
     tls_template=data; tls_filesz=filesz; tls_memsz=memsz; tls_align=align ? align : 16;
@@ -84,12 +94,77 @@ static void set_gs(void *base) {
     if (!TlsSetValue(tls_slot,base)) { fprintf(stderr,"STOP: TlsSetValue failed (%lu)\n",GetLastError()); exit(21); }
 }
 #define tls_block_alloc(size) _aligned_malloc(size,64)
+#define tls_block_free(p) _aligned_free(p)
 #else
 static void set_gs(void *base) {
     if (syscall(SYS_arch_prctl,ARCH_SET_GS,(unsigned long)base)) { perror("STOP: arch_prctl(ARCH_SET_GS)"); exit(21); }
 }
 #define tls_block_alloc(size) aligned_alloc(64,size)
+#define tls_block_free(p) free(p)
+static void *stack_alloc(size_t bytes) {
+    pthread_mutex_lock(&lock);
+    StackCache **link=&stack_cache;
+    while (*link) {
+        if ((*link)->bytes==bytes) {
+            StackCache *c=*link;
+            *link=c->next;
+            --stack_cache_count;
+            pthread_mutex_unlock(&lock);
+            void *mem=c->mem;
+            free(c);
+            return mem;
+        }
+        link=&(*link)->next;
+    }
+    pthread_mutex_unlock(&lock);
+    return runtime_low_map(bytes,PROT_READ|PROT_WRITE);
+}
+static void stack_release(void *mem,size_t bytes) {
+    if (!mem) return;
+    StackCache *c=malloc(sizeof(*c));
+    if (c) {
+        pthread_mutex_lock(&lock);
+        if (stack_cache_count<STACK_CACHE_LIMIT) {
+            c->mem=mem; c->bytes=bytes; c->next=stack_cache; stack_cache=c; ++stack_cache_count;
+            pthread_mutex_unlock(&lock);
+            return;
+        }
+        pthread_mutex_unlock(&lock);
+        free(c);
+    }
+    munmap(mem,bytes);
+}
 #endif
+static void unlink_thread_locked(GuestThread *t) {
+    GuestThread **link=&threads;
+    while (*link) {
+        if (*link==t) { *link=t->next; t->next=NULL; return; }
+        link=&(*link)->next;
+    }
+}
+static GuestThread *find_thread_locked(void *handle) {
+    for (GuestThread *t=threads;t;t=t->next) if (t==handle) return t;
+    return NULL;
+}
+static void free_thread(GuestThread *t) {
+    if (t->tls_block) tls_block_free(t->tls_block);
+#ifndef _WIN32
+    if (t->stack_memory) stack_release(t->stack_memory,t->stack_bytes);
+#endif
+    free(t);
+}
+static void reap_detached(void) {
+    pthread_mutex_lock(&lock);
+    GuestThread *list=reap_list;
+    reap_list=NULL;
+    pthread_mutex_unlock(&lock);
+    while (list) {
+        GuestThread *next=list->next;
+        pthread_join(list->host,NULL);
+        free_thread(list);
+        list=next;
+    }
+}
 /* Build TCB/static TLS for the calling host thread and point GS at it. */
 static void attach(GuestThread *t) {
     uint64_t offset=tls_offset();
@@ -285,11 +360,20 @@ static void *host_start(void *p) {
     if (!exit_setjmp(t)) t->result=t->entry(t->argument);
     if (thread_dtors) thread_dtors();
     runtime_thread_keys_cleanup();
-    pthread_mutex_lock(&lock); t->finished=1; ++exited; pthread_mutex_unlock(&lock);
+    pthread_mutex_lock(&lock);
+    t->finished=1;
+    ++exited;
+    if (t->detached) {
+        unlink_thread_locked(t);
+        t->next=reap_list;
+        reap_list=t;
+    }
+    pthread_mutex_unlock(&lock);
     return t->result;
 }
 static int32_t create(GuestThread **out,ThreadAttr **attr_slot,GuestEntry entry,void *argument,const char *name) {
     if (!out || !entry) return ERR(22);
+    reap_detached();
     ThreadAttr *a=NULL;
     if (attr_slot && !(a=find_attr(attr_slot))) return ERR(22);
     GuestThread *t=new_thread();
@@ -307,41 +391,72 @@ static int32_t create(GuestThread **out,ThreadAttr **attr_slot,GuestEntry entry,
      * guest code has no stack probes and would step over the guard page. */
     pthread_attr_setstacksize(&host,stack_bytes);
 #else
-    void *stack_memory=runtime_low_map(stack_bytes,PROT_READ|PROT_WRITE);
-    if (stack_memory) pthread_attr_setstack(&host,stack_memory,stack_bytes);
-    else pthread_attr_setstacksize(&host,stack_bytes);
+    void *stack_memory=stack_alloc(stack_bytes);
+    if (stack_memory) {
+        t->stack_memory=stack_memory; t->stack_bytes=stack_bytes;
+        pthread_attr_setstack(&host,stack_memory,stack_bytes);
+    } else {
+        pthread_attr_setstacksize(&host,stack_bytes);
+    }
 #endif
-    publish(t);
-    /* Publish the handle before the thread can run and inspect itself. */
+    char log_name[sizeof(t->name)];
+    memcpy(log_name,t->name,sizeof(log_name));
+    int log_prio=t->attr.prio;
+    /* Hold lock across publish + pthread_create so t->host is populated before
+     * host_start can finish and queue t onto reap_list. */
+    pthread_mutex_lock(&lock);
+    t->next=threads; threads=t;
     *out=t;
     int e=pthread_create(&t->host,&host,host_start,t);
+    if (!e) ++created;
+    else unlink_thread_locked(t);
+    size_t log_n=logged_creations++;
+    pthread_mutex_unlock(&lock);
     pthread_attr_destroy(&host);
-    if (e) { fprintf(stderr,"STOP: host pthread_create failed: %d\n",e); exit(21); }
-    if (t->detached) pthread_detach(t->host);
-    pthread_mutex_lock(&lock); ++created; pthread_mutex_unlock(&lock);
-    printf("Runtime: guest thread '%s' created (stack=%llu, prio=%d)\n",t->name,(unsigned long long)stack,t->attr.prio);
+    if (e) { free_thread(t); fprintf(stderr,"STOP: host pthread_create failed: %d\n",e); exit(21); }
+    const char *verbose=getenv("VW_THREAD_LOG");
+    if ((verbose && verbose[0]) || log_n<32)
+        printf("Runtime: guest thread '%s' created (stack=%llu, prio=%d)\n",log_name,(unsigned long long)stack,log_prio);
+    else if (log_n==32)
+        printf("Runtime: suppressing further guest thread creation logs (set VW_THREAD_LOG=1 to show all)\n");
     return 0;
 }
 static ABI int32_t thread_create(GuestThread **out,ThreadAttr **attr,GuestEntry entry,void *argument,const char *name) {
     return create(out,attr,entry,argument,name);
 }
 static ABI int32_t thread_join(GuestThread *t,void **result) {
-    if (!find_thread(t) || t->host_owned) return ERR(3);
-    if (t==current) return ERR(11);
-    if (t->detached || t->joined) return ERR(22);
+    reap_detached();
+    pthread_mutex_lock(&lock);
+    if (!find_thread_locked(t) || t->host_owned) { pthread_mutex_unlock(&lock); return ERR(3); }
+    if (t==current) { pthread_mutex_unlock(&lock); return ERR(11); }
+    if (t->detached || t->joined) { pthread_mutex_unlock(&lock); return ERR(22); }
     t->joined=1;
+    pthread_t host=t->host;
+    pthread_mutex_unlock(&lock);
     void *value=NULL;
-    int e=pthread_join(t->host,&value);
+    int e=pthread_join(host,&value);
     if (e) { fprintf(stderr,"STOP: host pthread_join failed: %d\n",e); exit(21); }
     if (result) *result=t->result;
-    pthread_mutex_lock(&lock); ++joined_count; pthread_mutex_unlock(&lock);
+    pthread_mutex_lock(&lock);
+    unlink_thread_locked(t);
+    ++joined_count;
+    pthread_mutex_unlock(&lock);
+    free_thread(t);
     return 0;
 }
 static ABI int32_t thread_detach(GuestThread *t) {
-    if (!find_thread(t)) return ERR(3);
-    if (t->detached) return ERR(22);
+    reap_detached();
+    pthread_mutex_lock(&lock);
+    if (!find_thread_locked(t)) { pthread_mutex_unlock(&lock); return ERR(3); }
+    if (t->detached || t->joined) { pthread_mutex_unlock(&lock); return ERR(22); }
     t->detached=1;
-    if (!t->host_owned) pthread_detach(t->host);
+    if (!t->host_owned && t->finished) {
+        unlink_thread_locked(t);
+        t->next=reap_list;
+        reap_list=t;
+    }
+    pthread_mutex_unlock(&lock);
+    reap_detached();
     return 0;
 }
 static ABI __attribute__((noreturn)) void thread_exit(void *value) {
