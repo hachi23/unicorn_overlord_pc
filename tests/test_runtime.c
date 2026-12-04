@@ -326,6 +326,54 @@ static void rw_timeouts(void) {
     assert(rw_unlock(&f.lock)==0);
     fixture_destroy(&f);
 }
+static ABI void *thread_echo(void *arg) { return arg; }
+static _Atomic int detached_done;
+static ABI void *thread_detached_worker(void *arg) {
+    (void)arg;
+    atomic_fetch_add(&detached_done,1);
+    return NULL;
+}
+static void thread_lifecycle(void) {
+    typedef int32_t (ABI *TCreate)(void **, void **, void *(ABI *)(void *), void *, const char *);
+    typedef int32_t (ABI *TJoin)(void *, void **);
+    typedef int32_t (ABI *TDetach)(void *);
+    typedef int32_t (ABI *TAttrInit)(void **);
+    typedef int32_t (ABI *TAttrDetach)(void **, int);
+    typedef int32_t (ABI *TAttrDestroy)(void **);
+    TCreate tcreate=GET(TCreate,"6UgtwV+0zb4#libkernel");
+    TJoin tjoin=GET(TJoin,"onNY9Byn-W8#libkernel");
+    TDetach tdetach=GET(TDetach,"4qGrR6eoP9Y#libkernel");
+    TAttrInit ainit=GET(TAttrInit,"nsYoNRywwNg#libkernel");
+    TAttrDetach adetach=GET(TAttrDetach,"-Wreprtu0Qs#libkernel");
+    TAttrDestroy adestroy=GET(TAttrDestroy,"62KCwEMmzcM#libkernel");
+    assert(tcreate && tjoin && tdetach && ainit && adetach && adestroy);
+    /* Joinable threads: create/join many times and verify stacks/records are reclaimed. */
+    for (int i=1;i<=128;++i) {
+        void *t=NULL, *res=NULL;
+        void *want=(void *)(uintptr_t)(i*17);
+        assert(tcreate(&t,NULL,thread_echo,want,"worker")==0 && t);
+        assert(tjoin(t,&res)==0 && res==want);
+        assert((uint32_t)tjoin(t,NULL)==0x80020003); /* already joined -> ESRCH */
+    }
+    /* Detached threads (via attr and via scePthreadDetach) are reaped cleanly. */
+    void *attr=NULL;
+    assert(ainit(&attr)==0 && adetach(&attr,1)==0);
+    atomic_store(&detached_done,0);
+    for (int i=0;i<64;++i) {
+        void *t=NULL;
+        assert(tcreate(&t,&attr,thread_detached_worker,NULL,"detached")==0 && t);
+    }
+    for (int i=0;i<32;++i) {
+        void *t=NULL;
+        assert(tcreate(&t,NULL,thread_detached_worker,NULL,"detach-later")==0 && t);
+        assert(tdetach(t)==0);
+    }
+    while (atomic_load(&detached_done)<96) sched_yield();
+    /* One more joinable thread triggers reap_detached() for finished detached workers. */
+    void *last=NULL;
+    assert(tcreate(&last,NULL,thread_echo,NULL,"reap")==0 && tjoin(last,NULL)==0);
+    assert(adestroy(&attr)==0);
+}
 int main(int argc,char **argv) {
     runtime_start(0); assert(runtime_resolve("bzQExy189ZI#libc",0)==0);
     runtime_start(1);
@@ -357,7 +405,7 @@ int main(int argc,char **argv) {
     if (argc>1 && !strcmp(argv[1],"--rwlock-concurrency")) { rw_concurrency(); return 0; }
     if (argc>1 && !strcmp(argv[1],"--rwlock-timeouts")) { rw_timeouts(); return 0; }
     libc_support(); posix_mutexes(); wall_time(); exit_handlers(); guards(); mutexes(); direct_memory(); memory_primitives();
-    rw_lifecycle(); rw_concurrency(); rw_timeouts();
+    rw_lifecycle(); rw_concurrency(); rw_timeouts(); thread_lifecycle();
     puts("PASS: callback lifecycle, guard ABI, mutex errors, shared direct memory, memory primitives, resolver scope");
     return 0;
 }
