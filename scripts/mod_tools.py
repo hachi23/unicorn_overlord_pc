@@ -551,8 +551,12 @@ def main():
         print(f'Imported ({res["kind"]}) to {res["dest"]}: {res["files_copied"]} files, '
               f'{res["cpks_converted"]} CPKs converted, {res["ftx_converted"]} Switch textures converted')
         for patch in res['exefs_patches']:
-            print(f'  Warning: Switch ARM64 exefs patch {patch["file"]} ({patch["format"]}, '
-                  f'Build ID {patch["build_id"]}) cannot run directly on PS4 x86-64')
+            tr = patch.get('translated')
+            if tr:
+                print(f'  Auto-translated: {patch["file"]} -> {tr["name"]} (PS4 native hook)')
+            else:
+                print(f'  Warning: Switch ARM64 exefs patch {patch["file"]} ({patch["format"]}, '
+                      f'Build ID {patch["build_id"]}) cannot run directly on PS4 x86-64')
     elif args.command == 'validate':
         res = cmd_validate(args.mod, args.game)
         print(f'Status: {"OK" if res["ok"] else "FAILED"} (layout: {res["layout"]})')

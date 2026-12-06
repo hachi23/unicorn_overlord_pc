@@ -426,6 +426,14 @@ def merge_archives(overlay, merge, archives, loose=(), pictures=None):
             for name in archive.files:
                 spelling = files.get(name.casefold(), (name,))[0]
                 if name.casefold().endswith(tuple(merge.get('skip', ()))):
+                    try:
+                        is_ps4_tex = ftx.is_ps4(cpk.crilayla(archive.read(name)))
+                    except ValueError:
+                        is_ps4_tex = False
+                    if is_ps4_tex:
+                        files[name.casefold()] = (spelling, archive, name)
+                        taken.add(name.casefold())
+                        continue
                     data = pictures(archive, name)
                     if data is None:
                         skipped += 1
@@ -679,8 +687,18 @@ def write_slots(overlay, merge, sources, pictures=None, loose=()):
             text_only = older_switch(archive)
             for name in archive.files:
                 spelling = files.get(name.casefold(), (name,))[0]
-                # The patch's own pictures are PS4 ones (the English tutorial pictures).
+                # The patch's own pictures (or pre-converted PS4 .ftx) are already PS4 GNF.
                 if label != ENGLISH_PATCH and name.casefold().endswith(tuple(merge.get('skip', ()))):
+                    try:
+                        raw_tex = cpk.crilayla(archive.read(name))
+                        is_ps4_tex = ftx.is_ps4(raw_tex)
+                    except ValueError:
+                        is_ps4_tex = False
+                    if is_ps4_tex:
+                        files[name.casefold()] = (spelling, archive, name)
+                        if name.casefold().startswith('font_4k/'):
+                            fonts[Path(name).stem] = raw_tex
+                        continue
                     data = pictures(archive, name)
                     if data is None:
                         skipped += 1
