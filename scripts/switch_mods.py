@@ -114,74 +114,109 @@ def _single_wrapper(folder):
     return folders[0]
 
 
+def _scan_title_id_dir(tid_dir, romfs_list, exefs_dirs, title_ids):
+    """Collect romfs/ and exefs/ inside `<TitleID>/` or `<TitleID>/<mod_name>/` (Ryujinx/Eden/Yuzu)."""
+    tid = tid_dir.name.upper()
+    found_any = False
+    r = _child_ci(tid_dir, 'romfs')
+    e = _child_ci(tid_dir, 'exefs')
+    if r and r.is_dir():
+        romfs_list.append(r)
+        found_any = True
+    if e and e.is_dir():
+        exefs_dirs.append(e)
+        found_any = True
+    # Emulator layout: contents/<TitleID>/<mod_name>/{romfs,exefs}
+    for sub in sorted(tid_dir.iterdir(), key=lambda p: p.name.casefold()):
+        if not sub.is_dir() or sub.name.casefold() in ('romfs', 'exefs'):
+            continue
+        sr = _child_ci(sub, 'romfs')
+        se = _child_ci(sub, 'exefs')
+        if sr and sr.is_dir():
+            romfs_list.append(sr)
+            found_any = True
+        if se and se.is_dir():
+            exefs_dirs.append(se)
+            found_any = True
+    if found_any and tid not in title_ids:
+        title_ids.append(tid)
+
+
+def _scan_atmosphere_dir(atmo, romfs_list, exefs_dirs, title_ids):
+    contents = _child_ci(atmo, 'contents')
+    if contents and contents.is_dir():
+        for tid_dir in sorted(contents.iterdir(), key=lambda p: p.name.casefold()):
+            if tid_dir.is_dir() and is_title_id(tid_dir.name):
+                _scan_title_id_dir(tid_dir, romfs_list, exefs_dirs, title_ids)
+    patches_root = _child_ci(atmo, 'exefs_patches')
+    if patches_root and patches_root.is_dir():
+        for sub in sorted(patches_root.iterdir(), key=lambda p: p.name.casefold()):
+            if sub.is_dir():
+                exefs_dirs.append(sub)
+        if any(p.is_file() and p.suffix.casefold() in ('.ips', '.pchtxt')
+               for p in patches_root.iterdir()):
+            exefs_dirs.append(patches_root)
+
+
 def find_switch_layout(folder, _depth=0):
-    """Locate Switch `romfs/` and `exefs/` roots inside `folder` (unwrapping Atmosphere
-    `atmosphere/contents/<TitleID>/`, `<TitleID>/`, `atmosphere/exefs_patches/`, and single-folder
-    archive wrappers)."""
+    """Locate Switch `romfs/` and `exefs/` roots inside `folder` (unwrapping Ryujinx/Eden/Yuzu
+    `emulator/contents/<TitleID>/<mod>/`, `contents/<TitleID>/<mod>/`, Atmosphere
+    `atmosphere/contents/<TitleID>/`, `modded-switch/atmosphere/`, `<TitleID>/`,
+    `atmosphere/exefs_patches/`, and single-folder archive wrappers)."""
     folder = Path(folder)
     if not folder.is_dir() or _depth > 4:
         return SwitchModLayout()
 
-    romfs = None
+    romfs_list = []
     exefs_dirs = []
     title_ids = []
 
     # 1. Direct romfs/ and exefs/
     direct_romfs = _child_ci(folder, 'romfs')
     if direct_romfs and direct_romfs.is_dir():
-        romfs = direct_romfs
+        romfs_list.append(direct_romfs)
     direct_exefs = _child_ci(folder, 'exefs')
     if direct_exefs and direct_exefs.is_dir():
         exefs_dirs.append(direct_exefs)
 
-    # 2. atmosphere/contents/<TitleID>/{romfs,exefs} and atmosphere/exefs_patches/<name>/
+    # 2. Dual-platform bundles (e.g. melisand.re: emulator/contents/<TID>/<mod>/ + modded-switch/atmosphere/)
+    emu = _child_ci(folder, 'emulator')
+    if emu and emu.is_dir():
+        emu_contents = _child_ci(emu, 'contents')
+        if emu_contents and emu_contents.is_dir():
+            for tid_dir in sorted(emu_contents.iterdir(), key=lambda p: p.name.casefold()):
+                if tid_dir.is_dir() and is_title_id(tid_dir.name):
+                    _scan_title_id_dir(tid_dir, romfs_list, exefs_dirs, title_ids)
+
+    modded_sw = _child_ci(folder, 'modded-switch')
+    if modded_sw and modded_sw.is_dir():
+        ms_atmo = _child_ci(modded_sw, 'atmosphere')
+        if ms_atmo and ms_atmo.is_dir():
+            _scan_atmosphere_dir(ms_atmo, romfs_list, exefs_dirs, title_ids)
+
+    # 3. atmosphere/contents/<TitleID>/{romfs,exefs} and atmosphere/exefs_patches/<name>/
     atmo = _child_ci(folder, 'atmosphere')
     if atmo and atmo.is_dir():
-        contents = _child_ci(atmo, 'contents')
-        if contents and contents.is_dir():
-            for tid_dir in sorted(contents.iterdir(), key=lambda p: p.name.casefold()):
-                if not tid_dir.is_dir() or not is_title_id(tid_dir.name):
-                    continue
-                tid = tid_dir.name.upper()
-                r = _child_ci(tid_dir, 'romfs')
-                e = _child_ci(tid_dir, 'exefs')
-                if r and r.is_dir() and romfs is None:
-                    romfs = r
-                if e and e.is_dir():
-                    exefs_dirs.append(e)
-                if (r and r.is_dir()) or (e and e.is_dir()):
-                    if tid not in title_ids:
-                        title_ids.append(tid)
-        patches_root = _child_ci(atmo, 'exefs_patches')
-        if patches_root and patches_root.is_dir():
-            for sub in sorted(patches_root.iterdir(), key=lambda p: p.name.casefold()):
-                if sub.is_dir():
-                    exefs_dirs.append(sub)
-            # Also handle .ips placed directly in exefs_patches/
-            if any(p.is_file() and p.suffix.casefold() in ('.ips', '.pchtxt')
-                   for p in patches_root.iterdir()):
-                exefs_dirs.append(patches_root)
+        _scan_atmosphere_dir(atmo, romfs_list, exefs_dirs, title_ids)
 
-    # 3. Direct <TitleID>/{romfs,exefs} (e.g. extracted Ryujinx/Yuzu mod pack)
-    if romfs is None and not exefs_dirs:
+    # 4. Direct contents/<TitleID>/{romfs,exefs} or contents/<TitleID>/<mod>/{romfs,exefs}
+    contents = _child_ci(folder, 'contents')
+    if contents and contents.is_dir():
+        for tid_dir in sorted(contents.iterdir(), key=lambda p: p.name.casefold()):
+            if tid_dir.is_dir() and is_title_id(tid_dir.name):
+                _scan_title_id_dir(tid_dir, romfs_list, exefs_dirs, title_ids)
+
+    # 5. Direct <TitleID>/{romfs,exefs} or <TitleID>/<mod>/{romfs,exefs}
+    if not romfs_list and not exefs_dirs:
         for tid_dir in sorted(folder.iterdir(), key=lambda p: p.name.casefold()):
-            if not tid_dir.is_dir() or not is_title_id(tid_dir.name):
-                continue
-            tid = tid_dir.name.upper()
-            r = _child_ci(tid_dir, 'romfs')
-            e = _child_ci(tid_dir, 'exefs')
-            if r and r.is_dir() and romfs is None:
-                romfs = r
-            if e and e.is_dir():
-                exefs_dirs.append(e)
-            if (r and r.is_dir()) or (e and e.is_dir()):
-                if tid not in title_ids:
-                    title_ids.append(tid)
+            if tid_dir.is_dir() and is_title_id(tid_dir.name):
+                _scan_title_id_dir(tid_dir, romfs_list, exefs_dirs, title_ids)
 
-    if romfs is not None or exefs_dirs:
-        return SwitchModLayout(romfs=romfs, exefs_dirs=exefs_dirs, title_ids=title_ids)
+    if romfs_list or exefs_dirs:
+        return SwitchModLayout(romfs=romfs_list[0] if romfs_list else None,
+                               exefs_dirs=exefs_dirs, title_ids=title_ids)
 
-    # 4. Single wrapper folder (archive extracted into a folder of its own name)
+    # 6. Single wrapper folder (archive extracted into a folder of its own name)
     wrapper = _single_wrapper(folder)
     if wrapper is not None:
         return find_switch_layout(wrapper, _depth + 1)
@@ -372,12 +407,12 @@ def inspect_mod(source):
             return inspect_mod(Path(tmp))
 
     layout = find_switch_layout(source)
-    root = layout.romfs or source
+    root = layout.romfs if layout.is_switch_layout else source
     cpks = []
     loose_files = []
     switch_ftx_count = 0
 
-    if root.is_dir():
+    if root and root.is_dir():
         for dirpath, _, filenames in os.walk(root, followlinks=False):
             dirpath = Path(dirpath)
             for fname in sorted(filenames):
@@ -447,7 +482,7 @@ def convert_mod(source, dest, game_dir=None):
             return convert_mod(Path(tmp), dest, game_dir=game_dir)
 
     layout = find_switch_layout(source)
-    root = layout.romfs or source
+    root = layout.romfs if layout.is_switch_layout else source
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
     templates = _open_templates(game_dir)
@@ -457,7 +492,7 @@ def convert_mod(source, dest, game_dir=None):
     ftx_converted = 0
     ftx_skipped = 0
 
-    if root.is_dir():
+    if root and root.is_dir():
         for dirpath, _, filenames in os.walk(root, followlinks=False):
             dirpath = Path(dirpath)
             for fname in sorted(filenames):

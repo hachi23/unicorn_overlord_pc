@@ -242,6 +242,30 @@ class SwitchModTests(unittest.TestCase):
         self.assertFalse(ftx.is_switch(out_cpk.read('CharaImg/Hero.ftx')))
         self.assertIn(b'GNF ', out_cpk.read('CharaImg/Hero.ftx')[:0x200])
 
+    def test_melisandre_dual_platform_emulator_and_modded_switch_layout(self):
+        bundle = self.root / 'melisandre_bundle'
+        emu_exefs = bundle / 'emulator' / 'contents' / '010069401adb8000' / 'imperfect_preview' / 'exefs'
+        emu_exefs.mkdir(parents=True)
+        (emu_exefs / 'main.pchtxt').write_text(
+            '@nsobid-C841FFE2717FF03A13990480C51DA73F091C04FA\n'
+            '@flag offset_shift 0x100\n'
+            '@enabled\n'
+            '000F2FB8 7F000714\n'
+            '@stop\n',
+            encoding='utf-8',
+        )
+        atmo_exefs = bundle / 'modded-switch' / 'atmosphere' / 'exefs_patches' / 'imperfect_preview'
+        atmo_exefs.mkdir(parents=True)
+        (atmo_exefs / 'C841FFE2717FF03A13990480C51DA73F091C04FA.ips').write_bytes(
+            b'IPS32' + struct.pack('>IH', 0x000F30B8, 4) + b'\x7f\x00\x07\x14' + b'EEOF'
+        )
+        info = switch_mods.inspect_mod(bundle)
+        self.assertTrue(info['is_switch_layout'])
+        self.assertEqual(info['title_ids'], ['010069401ADB8000'])
+        self.assertEqual(info['loose_files'], [])
+        self.assertEqual(len(info['exefs_patches']), 2)
+        self.assertEqual({p['format'] for p in info['exefs_patches']}, {'pchtxt', 'ips32'})
+
 
 if __name__ == '__main__':
     unittest.main()
