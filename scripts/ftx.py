@@ -22,10 +22,39 @@ FTEX_HEADER = 0xC0
 GNF_HEADER = 0x100
 # GNF data formats: bytes per 4x4 block.
 BLOCK_BYTES = {35: 8, 36: 16, 37: 16, 38: 8, 39: 16, 40: 16, 41: 16}
+FORMAT_NAMES = {35: 'BC1', 36: 'BC2', 37: 'BC3', 38: 'BC4', 39: 'BC5', 40: 'BC6H', 41: 'BC7'}
 
 
 def is_switch(data):
     return data[:4] == b'FTEX' and data[FTEX_HEADER:FTEX_HEADER + 4] == b'.tex'  # .texI, .texM
+
+
+def is_ps4(data):
+    return data[:4] == b'FTEX' and data[FTEX_HEADER:FTEX_HEADER + 4] == b'GNF '
+
+
+def info(data):
+    """Inspect an uncompressed FTEX texture header. Returns a dict with platform, dimensions,
+    format, and byte size."""
+    if data[:4] != b'FTEX' or len(data) < FTEX_HEADER + 0x24:
+        return {'platform': 'unknown'}
+    if is_switch(data):
+        tag = data[FTEX_HEADER:FTEX_HEADER + 5].decode('ascii', 'replace')
+        width, height = struct.unpack_from('<II', data, FTEX_HEADER + 0x0C)
+        offset, size = struct.unpack_from('<II', data, FTEX_HEADER + 0x1C)
+        return {'platform': 'switch', 'tag': tag, 'width': width, 'height': height,
+                'offset': offset, 'size': size}
+    if is_ps4(data) and len(data) >= FTEX_HEADER + GNF_HEADER:
+        words = struct.unpack_from('<8I', data, FTEX_HEADER + 0x10)
+        fmt = (words[1] >> 20) & 0x3F
+        width = (words[2] & 0x3FFF) + 1
+        height = ((words[2] >> 14) & 0x3FFF) + 1
+        tile_mode = (words[3] >> 20) & 0x1F
+        size = words[7]
+        return {'platform': 'ps4', 'width': width, 'height': height, 'data_format': fmt,
+                'format_name': FORMAT_NAMES.get(fmt, f'fmt_{fmt}'), 'tile_mode': tile_mode,
+                'size': size}
+    return {'platform': 'unknown'}
 
 
 def _morton(x, y):

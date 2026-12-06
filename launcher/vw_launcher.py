@@ -25,8 +25,10 @@ installation:
 Arguments: --choose-game asks for the game folder again; --after PID first waits for that
 process to end (the in-game "Change game folder" restart); --export-diagnostics only saves a
 diagnostics ZIP of the newest run (works while the game is still running); --export-text
-[FOLDER] writes the game's text as a translation mod to edit (docs/MODS.md); --finish-update
-FOLDER (with --after) is the second half of a Windows update (scripts/updates.py).
+[FOLDER] writes the game's text as a translation mod to edit (docs/MODS.md); --convert-switch-mod
+[SOURCE [DEST]] converts a Switch mod folder or .zip into data/mods/; --mod-tools <cmd> ...
+runs the mod authoring CLI (scripts/mod_tools.py); --finish-update FOLDER (with --after) is the
+second half of a Windows update (scripts/updates.py).
 
 Packaged, each start first looks for a newer release (unless check_updates=0 in vw.ini) and
 offers it; see scripts/updates.py.
@@ -950,6 +952,11 @@ def main(key):
         sys.exit(export_text(game_info, data, args[args.index('--export-text') + 1:][:1]))
     if '--convert-switch-mod' in args:
         sys.exit(convert_switch_mod_cli(game_info, data, args[args.index('--convert-switch-mod') + 1:][:2]))
+    if '--mod-tools' in args:
+        idx = args.index('--mod-tools')
+        sys.argv = ['mod_tools.py', *args[idx + 1:]]
+        runpy.run_path(str(RUNTIME / 'scripts' / 'mod_tools.py'), run_name='__main__')
+        sys.exit(0)
     settings = load_settings(data)
     folder = settings.get('game_dir')
     if '--choose-game' in args or not check_game(game_info, folder)[0]:

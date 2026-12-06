@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import struct
 import sys
 import tempfile
@@ -37,7 +38,27 @@ UNICORN_SWITCH_TITLE_IDS = frozenset({
 })
 
 _TITLE_ID_RE = re.compile(r'^[0-9a-fA-F]{16}$')
-_IGNORED_WRAPPER_SUFFIXES = ('.txt', '.md', '.jpg', '.jpeg', '.png', '.ini', '.url', '.pdf')
+_IGNORED_WRAPPER_SUFFIXES = ('.txt', '.md', '.jpg', '.jpeg', '.png', '.ini', '.url', '.pdf', '.json')
+
+
+def safe_extract_zip(zip_path, dest_dir):
+    """Safely extract `zip_path` into `dest_dir`, rejecting path traversal (Zip Slip) and
+    symlinks inside the archive."""
+    dest_root = Path(dest_dir).resolve()
+    with zipfile.ZipFile(zip_path) as zf:
+        for member in zf.infolist():
+            # Reject Unix symlinks stored in zip archives
+            if stat.S_ISLNK(member.external_attr >> 16):
+                raise ValueError(f'{Path(zip_path).name}: symlinks inside archives are unsupported: {member.filename}')
+            target = (dest_root / member.filename).resolve()
+            if target != dest_root and not target.is_relative_to(dest_root):
+                raise ValueError(f'{Path(zip_path).name}: unsafe archive path: {member.filename}')
+            if member.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(member, 'r') as src, open(target, 'wb') as dst:
+                    shutil.copyfileobj(src, dst, 1024 * 1024)
 
 
 def _child_ci(folder, name):
@@ -347,8 +368,7 @@ def inspect_mod(source):
     source = Path(source)
     if source.is_file() and source.suffix.casefold() == '.zip':
         with tempfile.TemporaryDirectory(prefix='switch-mod-inspect-') as tmp:
-            with zipfile.ZipFile(source) as zf:
-                zf.extractall(tmp)
+            safe_extract_zip(source, tmp)
             return inspect_mod(Path(tmp))
 
     layout = find_switch_layout(source)
@@ -423,8 +443,7 @@ def convert_mod(source, dest, game_dir=None):
     source = Path(source)
     if source.is_file() and source.suffix.casefold() == '.zip':
         with tempfile.TemporaryDirectory(prefix='switch-mod-convert-') as tmp:
-            with zipfile.ZipFile(source) as zf:
-                zf.extractall(tmp)
+            safe_extract_zip(source, tmp)
             return convert_mod(Path(tmp), dest, game_dir=game_dir)
 
     layout = find_switch_layout(source)

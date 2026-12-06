@@ -4,7 +4,8 @@ For players:
 
 - [KNOWN_ISSUES.md](KNOWN_ISSUES.md): what is known not to work yet
 - [TROUBLESHOOTING.md](TROUBLESHOOTING.md): first steps when the game does not start or misbehaves
-- [MODS.md](MODS.md): loose-file mods and XML code patches (the shadPS4/GoldHEN format)
+- [MODS.md](MODS.md): loose-file mods, Switch romfs/CPK mods, and XML code patches (the shadPS4/GoldHEN format)
+- [MODDING_GUIDE.md](MODDING_GUIDE.md): step-by-step guide & CLI tools for importing Switch mods and creating new mods
 - [LANGUAGE_MODS.md](LANGUAGE_MODS.md): other languages from Switch text files or JSON translations (experimental)
 
 For contributors:

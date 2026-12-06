@@ -1,7 +1,8 @@
 # File mods and third-party patches
 
 Both work for every game and are applied by `run.py` at each start. The game folder is never
-changed.
+changed. For a step-by-step walkthrough of importing Switch mods and creating new mods with
+`scripts/mod_tools.py`, see [MODDING_GUIDE.md](MODDING_GUIDE.md).
 
 ## File mods
 

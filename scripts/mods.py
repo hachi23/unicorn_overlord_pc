@@ -67,7 +67,8 @@ def content_root(folder, names):
     entries = [e for e in folder.iterdir() if not e.name.startswith('.')]
     folders = [e for e in entries if e.is_dir()]
     if len(folders) == 1 and not [e for e in entries if e.is_file() and
-                                  e.suffix.casefold() not in ('.txt', '.md', '.jpg', '.png', '.ini')]:
+                                  e.suffix.casefold() not in ('.txt', '.md', '.jpg', '.jpeg', '.png',
+                                                              '.ini', '.json', '.url', '.pdf')]:
         return content_root(folders[0], names)
     return None
 
@@ -537,12 +538,25 @@ def merge_data_archive(overlay, merge, data_archives, data_loose, pictures=None,
     through unchanged. The merged archive is cached in `cache_dir` when provided."""
     target = merge.get('data_into')
     if not target:
-        return
+        return False
     destination = child(overlay, target)
     if not is_link(destination):
-        return
+        return False
     base_path = link_target(destination)
     mods = list(dict.fromkeys([m for m, _ in data_archives] + [m for m, _, _ in data_loose]))
+
+    # Within the same mod, merge Unicorn.CPK before UnicornPatch.CPK so patch always wins.
+    ordered_archives = []
+    i = 0
+    while i < len(data_archives):
+        mod_name = data_archives[i][0]
+        group = []
+        while i < len(data_archives) and data_archives[i][0] == mod_name:
+            group.append(data_archives[i])
+            i += 1
+        group.sort(key=lambda item: (1 if item[1].name.casefold() == target.casefold() else 0))
+        ordered_archives.extend(group)
+    data_archives = ordered_archives
 
     cached_path = None
     if cache_dir is not None:
@@ -554,7 +568,7 @@ def merge_data_archive(overlay, merge, data_archives, data_loose, pictures=None,
             make_link(destination, cached_path)
             print(f'Mods: {destination.name}: using cached merged archive ({", ".join(mods)})',
                   file=sys.stderr)
-            return
+            return True
 
     base = cpk.Archive(base_path)
     files = {name.casefold(): (name, base, name) for name in base.files}
@@ -630,6 +644,7 @@ def merge_data_archive(overlay, merge, data_archives, data_loose, pictures=None,
     print(f'Mods: {destination.name}: {len(taken)} files merged from {", ".join(mods)}'
           f'{f", {converted} Switch textures converted" if converted else ""}'
           f'{f", {skipped} Switch textures skipped" if skipped else ""}', file=sys.stderr)
+    return False
 
 
 def write_slots(overlay, merge, sources, pictures=None, loose=()):
@@ -836,13 +851,15 @@ def build_overlay(game, out, mods, languages=None, text_language=None):
             make_link(destination, source)
         print(f'Mods: {replaced} game files replaced, {added} added', file=sys.stderr)
         pictures = Pictures(overlay, merge, out / 'switch_textures')
+        data_cache_hit = False
         if data_archives or data_loose:
-            merge_data_archive(overlay, merge, data_archives, data_loose, pictures, out / 'mod_cache')
+            data_cache_hit = merge_data_archive(overlay, merge, data_archives, data_loose, pictures, out / 'mod_cache')
         if archives or loose:
             merge_archives(overlay, merge, archives, loose, pictures)
         if slot_sources:
             write_slots(overlay, merge, slot_sources, pictures, loose)
-        pictures.prune()
+        if not data_cache_hit:
+            pictures.prune()
         return overlay
     except BaseException:
         try:
