@@ -1,0 +1,580 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Switch mod layout detection, exefs patch inspection, and standalone Switch -> PS4 mod converter.
+
+Recognizes standard Nintendo Switch emulator (Ryujinx, Yuzu, Eden, Citron, Suyu) and Atmosphere
+mod layouts:
+  - <mod>/romfs/...
+  - <mod>/atmosphere/contents/<16-hex-TitleID>/romfs/...
+  - <mod>/<16-hex-TitleID>/romfs/...
+  - <mod>/exefs/<build_id>.ips or *.pchtxt
+  - <mod>/atmosphere/contents/<16-hex-TitleID>/exefs/...
+  - <mod>/atmosphere/exefs_patches/<name>/<build_id>.ips
+
+CLI:
+  python3 scripts/switch_mods.py inspect <mod folder or .zip>
+  python3 scripts/switch_mods.py convert <mod folder or .zip> <out folder> [--game <ps4 game dir>]
+"""
+import argparse
+from dataclasses import dataclass, field
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import sys
+import tempfile
+import zipfile
+
+import cpk
+import ftx
+
+# Known Nintendo Switch Title IDs for Unicorn Overlord (uppercase).
+UNICORN_SWITCH_TITLE_IDS = frozenset({
+    '010069401ADB8000',  # US / EU / Worldwide
+    '010054B01AD92000',  # Asia (HK / TW / KR)
+    '0100A3101B632000',  # Japan
+})
+
+_TITLE_ID_RE = re.compile(r'^[0-9a-fA-F]{16}$')
+_IGNORED_WRAPPER_SUFFIXES = ('.txt', '.md', '.jpg', '.jpeg', '.png', '.ini', '.url', '.pdf')
+
+
+def _child_ci(folder, name):
+    folder = Path(folder)
+    if not folder.is_dir():
+        return None
+    target = name.casefold()
+    for entry in folder.iterdir():
+        if entry.name.casefold() == target:
+            return entry
+    return None
+
+
+def is_title_id(name):
+    return bool(_TITLE_ID_RE.match(name))
+
+
+@dataclass
+class SwitchCodePatch:
+    """A parsed Switch exefs binary/text patch (.ips or .pchtxt)."""
+    path: Path
+    fmt: str  # 'ips32', 'ips', 'pchtxt'
+    build_id: str
+    offset_shift: int = 0
+    entries: list = field(default_factory=list)  # list of (offset, bytes)
+    enabled: bool = True
+    description: str = ''
+
+
+@dataclass
+class SwitchModLayout:
+    """Detected Switch mod roots inside a mod folder."""
+    romfs: Path | None = None
+    exefs_dirs: list = field(default_factory=list)
+    title_ids: list = field(default_factory=list)
+
+    @property
+    def is_switch_layout(self):
+        return self.romfs is not None or bool(self.exefs_dirs)
+
+
+def _single_wrapper(folder):
+    """If `folder` holds a single non-hidden subfolder (with only optional readme/image files
+    beside it), return that subfolder; otherwise None."""
+    entries = [e for e in folder.iterdir() if not e.name.startswith('.')]
+    folders = [e for e in entries if e.is_dir()]
+    if len(folders) != 1:
+        return None
+    other_files = [e for e in entries if e.is_file()
+                   and e.suffix.casefold() not in _IGNORED_WRAPPER_SUFFIXES]
+    if other_files:
+        return None
+    return folders[0]
+
+
+def find_switch_layout(folder, _depth=0):
+    """Locate Switch `romfs/` and `exefs/` roots inside `folder` (unwrapping Atmosphere
+    `atmosphere/contents/<TitleID>/`, `<TitleID>/`, `atmosphere/exefs_patches/`, and single-folder
+    archive wrappers)."""
+    folder = Path(folder)
+    if not folder.is_dir() or _depth > 4:
+        return SwitchModLayout()
+
+    romfs = None
+    exefs_dirs = []
+    title_ids = []
+
+    # 1. Direct romfs/ and exefs/
+    direct_romfs = _child_ci(folder, 'romfs')
+    if direct_romfs and direct_romfs.is_dir():
+        romfs = direct_romfs
+    direct_exefs = _child_ci(folder, 'exefs')
+    if direct_exefs and direct_exefs.is_dir():
+        exefs_dirs.append(direct_exefs)
+
+    # 2. atmosphere/contents/<TitleID>/{romfs,exefs} and atmosphere/exefs_patches/<name>/
+    atmo = _child_ci(folder, 'atmosphere')
+    if atmo and atmo.is_dir():
+        contents = _child_ci(atmo, 'contents')
+        if contents and contents.is_dir():
+            for tid_dir in sorted(contents.iterdir(), key=lambda p: p.name.casefold()):
+                if not tid_dir.is_dir() or not is_title_id(tid_dir.name):
+                    continue
+                tid = tid_dir.name.upper()
+                r = _child_ci(tid_dir, 'romfs')
+                e = _child_ci(tid_dir, 'exefs')
+                if r and r.is_dir() and romfs is None:
+                    romfs = r
+                if e and e.is_dir():
+                    exefs_dirs.append(e)
+                if (r and r.is_dir()) or (e and e.is_dir()):
+                    if tid not in title_ids:
+                        title_ids.append(tid)
+        patches_root = _child_ci(atmo, 'exefs_patches')
+        if patches_root and patches_root.is_dir():
+            for sub in sorted(patches_root.iterdir(), key=lambda p: p.name.casefold()):
+                if sub.is_dir():
+                    exefs_dirs.append(sub)
+            # Also handle .ips placed directly in exefs_patches/
+            if any(p.is_file() and p.suffix.casefold() in ('.ips', '.pchtxt')
+                   for p in patches_root.iterdir()):
+                exefs_dirs.append(patches_root)
+
+    # 3. Direct <TitleID>/{romfs,exefs} (e.g. extracted Ryujinx/Yuzu mod pack)
+    if romfs is None and not exefs_dirs:
+        for tid_dir in sorted(folder.iterdir(), key=lambda p: p.name.casefold()):
+            if not tid_dir.is_dir() or not is_title_id(tid_dir.name):
+                continue
+            tid = tid_dir.name.upper()
+            r = _child_ci(tid_dir, 'romfs')
+            e = _child_ci(tid_dir, 'exefs')
+            if r and r.is_dir() and romfs is None:
+                romfs = r
+            if e and e.is_dir():
+                exefs_dirs.append(e)
+            if (r and r.is_dir()) or (e and e.is_dir()):
+                if tid not in title_ids:
+                    title_ids.append(tid)
+
+    if romfs is not None or exefs_dirs:
+        return SwitchModLayout(romfs=romfs, exefs_dirs=exefs_dirs, title_ids=title_ids)
+
+    # 4. Single wrapper folder (archive extracted into a folder of its own name)
+    wrapper = _single_wrapper(folder)
+    if wrapper is not None:
+        return find_switch_layout(wrapper, _depth + 1)
+
+    return SwitchModLayout()
+
+
+def parse_ips(data, path=Path('unknown.ips')):
+    """Parse a Switch IPS32 (or standard 24-bit IPS) patch."""
+    if data[:5] == b'IPS32':
+        fmt, addr_size, eof_marker, pos = 'ips32', 4, b'EEOF', 5
+    elif data[:5] == b'PATCH':
+        fmt, addr_size, eof_marker, pos = 'ips', 3, b'EOF', 5
+    else:
+        raise ValueError(f'{path.name}: not an IPS/IPS32 patch')
+
+    entries = []
+    n = len(data)
+    while pos < n:
+        if data[pos:pos + len(eof_marker)] == eof_marker:
+            break
+        if pos + addr_size + 2 > n:
+            raise ValueError(f'{path.name}: truncated IPS record at byte {pos}')
+        offset = int.from_bytes(data[pos:pos + addr_size], 'big')
+        pos += addr_size
+        length = struct.unpack_from('>H', data, pos)[0]
+        pos += 2
+        if length == 0:
+            if pos + 3 > n:
+                raise ValueError(f'{path.name}: truncated IPS RLE record at byte {pos}')
+            rle_len = struct.unpack_from('>H', data, pos)[0]
+            fill = data[pos + 2:pos + 3]
+            pos += 3
+            entries.append((offset, fill * rle_len))
+        else:
+            if pos + length > n:
+                raise ValueError(f'{path.name}: truncated IPS payload at byte {pos}')
+            entries.append((offset, data[pos:pos + length]))
+            pos += length
+    return SwitchCodePatch(
+        path=Path(path),
+        fmt=fmt,
+        build_id=Path(path).stem.upper(),
+        offset_shift=0x100 if fmt == 'ips32' else 0,
+        entries=entries,
+        enabled=True,
+    )
+
+
+def parse_pchtxt(text, path=Path('unknown.pchtxt')):
+    """Parse an Atmosphere/IPS Switch .pchtxt patch file."""
+    build_id = ''
+    offset_shift = 0
+    enabled = False
+    entries = []
+    comments = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith('//'):
+            comment = line[2:].strip()
+            if comment and len(comments) < 3:
+                comments.append(comment)
+            continue
+        if '//' in line:
+            line = line.split('//', 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith('@nsobid-'):
+            build_id = line[len('@nsobid-'):].strip().upper()
+            continue
+        if line.startswith('@flag'):
+            parts = line.split()
+            if len(parts) >= 3 and parts[1].lower() == 'offset_shift':
+                try:
+                    offset_shift = int(parts[2], 0)
+                except ValueError:
+                    pass
+            continue
+        if line == '@enabled':
+            enabled = True
+            continue
+        if line == '@disabled':
+            enabled = False
+            continue
+        if line == '@stop':
+            break
+        if line.startswith('@'):
+            continue
+        parts = line.split()
+        if len(parts) >= 2:
+            try:
+                offset = int(parts[0], 16)
+                payload = bytes.fromhex(''.join(parts[1:]))
+            except ValueError:
+                continue
+            entries.append((offset + offset_shift, payload))
+    return SwitchCodePatch(
+        path=Path(path),
+        fmt='pchtxt',
+        build_id=build_id or Path(path).stem.upper(),
+        offset_shift=offset_shift,
+        entries=entries,
+        enabled=enabled or bool(entries),
+        description=' — '.join(comments),
+    )
+
+
+def discover_exefs_patches(folder):
+    """Find and parse all Switch exefs patches (.ips, .pchtxt) inside `folder`."""
+    layout = find_switch_layout(folder)
+    patches = []
+    seen = set()
+    for exefs_dir in layout.exefs_dirs:
+        if not exefs_dir.is_dir():
+            continue
+        for entry in sorted(exefs_dir.rglob('*')):
+            if not entry.is_file() or entry.is_symlink():
+                continue
+            resolved = entry.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            suffix = entry.suffix.casefold()
+            try:
+                if suffix == '.ips':
+                    patches.append(parse_ips(entry.read_bytes(), entry))
+                elif suffix == '.pchtxt':
+                    patches.append(parse_pchtxt(entry.read_text(encoding='utf-8', errors='replace'), entry))
+            except (OSError, ValueError):
+                continue
+    return patches
+
+
+def convert_ftx_for_name(data, rel_path, templates):
+    """Convert a Switch FTEX `data` (raw or CRILAYLA) for internal archive path `rel_path`
+    using the matching PS4 template in `templates` (list of cpk.Archive).
+    Returns:
+      ('ps4', data)        if `data` is already PS4 GNF FTEX (or not a Switch FTEX),
+      ('converted', bytes) if converted from Switch NVT to PS4 GNF,
+      ('skipped', None)    if it is a Switch FTEX that cannot be converted."""
+    try:
+        raw = cpk.crilayla(data)
+    except ValueError:
+        return 'ps4', data
+    if not ftx.is_switch(raw):
+        return 'ps4', data
+    key = rel_path.casefold()
+    template_bytes = None
+    for archive in templates:
+        match = next((n for n in archive.files if n.casefold() == key), None)
+        if match is not None:
+            try:
+                template_bytes = cpk.crilayla(archive.read(match))
+            except (OSError, ValueError):
+                template_bytes = None
+            break
+    if template_bytes is None:
+        return 'skipped', None
+    try:
+        return 'converted', ftx.convert(raw, template_bytes)
+    except ValueError:
+        return 'skipped', None
+
+
+def _open_templates(game_dir):
+    if not game_dir:
+        return []
+    game_dir = Path(game_dir)
+    archives = []
+    for name in ('UnicornPatch.CPK', 'Unicorn.CPK'):
+        p = _child_ci(game_dir, name)
+        if p and p.is_file():
+            try:
+                archives.append(cpk.Archive(p))
+            except (OSError, ValueError):
+                pass
+    return archives
+
+
+def inspect_mod(source):
+    """Inspect a Switch mod directory or .zip archive and return a structured summary dict."""
+    source = Path(source)
+    if source.is_file() and source.suffix.casefold() == '.zip':
+        with tempfile.TemporaryDirectory(prefix='switch-mod-inspect-') as tmp:
+            with zipfile.ZipFile(source) as zf:
+                zf.extractall(tmp)
+            return inspect_mod(Path(tmp))
+
+    layout = find_switch_layout(source)
+    root = layout.romfs or source
+    cpks = []
+    loose_files = []
+    switch_ftx_count = 0
+
+    if root.is_dir():
+        for dirpath, _, filenames in os.walk(root, followlinks=False):
+            dirpath = Path(dirpath)
+            for fname in sorted(filenames):
+                p = dirpath / fname
+                if p.is_symlink() or not p.is_file():
+                    continue
+                rel = p.relative_to(root).as_posix()
+                if fname.casefold().endswith('.cpk'):
+                    try:
+                        arc = cpk.Archive(p)
+                        ftx_files = [n for n in arc.files if n.casefold().endswith('.ftx')]
+                        cpks.append({
+                            'path': rel,
+                            'file_count': len(arc.files),
+                            'ftx_count': len(ftx_files),
+                            'sample_files': sorted(arc.files)[:10],
+                        })
+                    except (OSError, ValueError) as exc:
+                        cpks.append({'path': rel, 'error': str(exc)})
+                else:
+                    loose_files.append(rel)
+                    if fname.casefold().endswith('.ftx'):
+                        try:
+                            if ftx.is_switch(cpk.crilayla(p.read_bytes())):
+                                switch_ftx_count += 1
+                        except (OSError, ValueError):
+                            pass
+
+    exefs_patches = discover_exefs_patches(source)
+    return {
+        'is_switch_layout': layout.is_switch_layout,
+        'title_ids': layout.title_ids,
+        'romfs': str(layout.romfs) if layout.romfs else None,
+        'cpks': cpks,
+        'loose_files': loose_files,
+        'loose_switch_ftx': switch_ftx_count,
+        'exefs_patches': [
+            {
+                'file': p.path.name,
+                'format': p.fmt,
+                'build_id': p.build_id,
+                'entries': len(p.entries),
+                'description': p.description,
+            }
+            for p in exefs_patches
+        ],
+    }
+
+
+def convert_mod(source, dest, game_dir=None):
+    """Convert an existing Switch mod (folder or .zip) into a PS4-ready mod folder at `dest`.
+
+    - Unwraps `romfs/` / `atmosphere/contents/<TitleID>/romfs/` to the mod root.
+    - Copies language CPKs (`Unicorn_US/FR/DE/IT/ES.CPK`) directly (mods.py merges them).
+    - Copies/converts `UnicornPatch.CPK` / `Unicorn.CPK`: if `game_dir` is given, pre-converts
+      any Switch `.ftx` textures inside the CPK to PS4 GNF `.ftx` (and skips unconvertible ones
+      so PS4 textures stay intact).
+    - Copies loose files under `romfs/`, pre-converting any Switch `.ftx` if `game_dir` is given.
+    - Reports any `exefs` patches (`.ips` / `.pchtxt`) that could not be auto-translated.
+
+    Returns a summary dict with counts.
+    """
+    source = Path(source)
+    if source.is_file() and source.suffix.casefold() == '.zip':
+        with tempfile.TemporaryDirectory(prefix='switch-mod-convert-') as tmp:
+            with zipfile.ZipFile(source) as zf:
+                zf.extractall(tmp)
+            return convert_mod(Path(tmp), dest, game_dir=game_dir)
+
+    layout = find_switch_layout(source)
+    root = layout.romfs or source
+    dest = Path(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    templates = _open_templates(game_dir)
+
+    copied = 0
+    cpks_converted = 0
+    ftx_converted = 0
+    ftx_skipped = 0
+
+    if root.is_dir():
+        for dirpath, _, filenames in os.walk(root, followlinks=False):
+            dirpath = Path(dirpath)
+            for fname in sorted(filenames):
+                src_file = dirpath / fname
+                if src_file.is_symlink() or not src_file.is_file():
+                    continue
+                rel = src_file.relative_to(root)
+                # Don't copy exefs/ or atmosphere/ metadata if root fell back to source
+                if rel.parts[0].casefold() in ('exefs', 'atmosphere'):
+                    continue
+                out_file = dest / rel
+                out_file.parent.mkdir(parents=True, exist_ok=True)
+
+                if fname.casefold().endswith('.cpk') and templates:
+                    try:
+                        arc = cpk.Archive(src_file)
+                    except (OSError, ValueError):
+                        shutil.copy2(src_file, out_file)
+                        copied += 1
+                        continue
+                    # Pre-convert Switch .ftx entries inside the CPK when game templates exist.
+                    mem = cpk.Memory()
+                    out_files = {}
+                    had_switch_ftx = False
+                    for entry_name in arc.files:
+                        if entry_name.casefold().endswith('.ftx'):
+                            status, converted = convert_ftx_for_name(
+                                arc.read(entry_name), entry_name, templates)
+                            if status == 'converted':
+                                mem.add(entry_name, converted)
+                                out_files[entry_name] = (mem, entry_name)
+                                ftx_converted += 1
+                                had_switch_ftx = True
+                            elif status == 'skipped':
+                                ftx_skipped += 1
+                                had_switch_ftx = True
+                            else:
+                                out_files[entry_name] = (arc, entry_name)
+                        else:
+                            out_files[entry_name] = (arc, entry_name)
+                    if had_switch_ftx and out_files:
+                        cpk.write(out_file, out_files)
+                        cpks_converted += 1
+                    else:
+                        shutil.copy2(src_file, out_file)
+                        copied += 1
+                elif fname.casefold().endswith('.ftx') and templates:
+                    status, converted = convert_ftx_for_name(
+                        src_file.read_bytes(), rel.as_posix(), templates)
+                    if status == 'converted':
+                        out_file.write_bytes(converted)
+                        ftx_converted += 1
+                    elif status == 'skipped':
+                        ftx_skipped += 1
+                    else:
+                        shutil.copy2(src_file, out_file)
+                        copied += 1
+                else:
+                    shutil.copy2(src_file, out_file)
+                    copied += 1
+
+    exefs_patches = discover_exefs_patches(source)
+    return {
+        'dest': str(dest),
+        'title_ids': layout.title_ids,
+        'files_copied': copied,
+        'cpks_converted': cpks_converted,
+        'ftx_converted': ftx_converted,
+        'ftx_skipped': ftx_skipped,
+        'exefs_patches': [
+            {
+                'file': p.path.name,
+                'format': p.fmt,
+                'build_id': p.build_id,
+                'entries': len(p.entries),
+            }
+            for p in exefs_patches
+        ],
+    }
+
+
+def _print_inspect(info):
+    print(f'Switch layout: {"yes" if info["is_switch_layout"] else "no"}')
+    if info['title_ids']:
+        print(f'Title IDs: {", ".join(info["title_ids"])}')
+    if info['cpks']:
+        print('CPK archives:')
+        for item in info['cpks']:
+            if 'error' in item:
+                print(f'  - {item["path"]}: error ({item["error"]})')
+            else:
+                print(f'  - {item["path"]}: {item["file_count"]} files ({item["ftx_count"]} .ftx)')
+    if info['loose_files']:
+        print(f'Loose files: {len(info["loose_files"])} ({info["loose_switch_ftx"]} Switch .ftx)')
+        for rel in info['loose_files'][:15]:
+            print(f'  - {rel}')
+        if len(info['loose_files']) > 15:
+            print(f'  ... and {len(info["loose_files"]) - 15} more')
+    if info['exefs_patches']:
+        print('Switch exefs code patches (ARM64 — not directly runnable on PS4 x86-64):')
+        for p in info['exefs_patches']:
+            desc = f' ({p["description"]})' if p['description'] else ''
+            print(f'  - {p["file"]} [{p["format"]}, Build ID {p["build_id"]}, {p["entries"]} patches]{desc}')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest='command', required=True)
+
+    p_inspect = sub.add_parser('inspect', help='Inspect a Switch mod folder or .zip')
+    p_inspect.add_argument('source', type=Path)
+
+    p_convert = sub.add_parser('convert', help='Convert a Switch mod folder or .zip into a PS4-ready mod')
+    p_convert.add_argument('source', type=Path)
+    p_convert.add_argument('dest', type=Path)
+    p_convert.add_argument('--game', type=Path, default=None,
+                           help='PS4 game folder (enables pre-converting Switch .ftx textures)')
+
+    args = parser.parse_args()
+    if args.command == 'inspect':
+        _print_inspect(inspect_mod(args.source))
+    elif args.command == 'convert':
+        res = convert_mod(args.source, args.dest, game_dir=args.game)
+        skipped_msg = f', {res["ftx_skipped"]} textures skipped' if res['ftx_skipped'] else ''
+        print(f'Converted to {res["dest"]}: {res["files_copied"]} files copied, '
+              f'{res["cpks_converted"]} CPKs converted, {res["ftx_converted"]} Switch textures converted'
+              f'{skipped_msg}')
+        if res['exefs_patches']:
+            print('Note: Switch ARM64 exefs patches were found and cannot be auto-converted:')
+            for p in res['exefs_patches']:
+                print(f'  - {p["file"]} ({p["format"]}, Build ID {p["build_id"]}, {p["entries"]} writes)')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, zipfile.BadZipFile) as error:
+        print(f'switch_mods: {error}', file=sys.stderr)
+        sys.exit(1)

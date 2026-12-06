@@ -3,6 +3,7 @@
 """Merge loose-file mods through links, preserving the original game and mod files."""
 import argparse
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,8 @@ import sys
 import tempfile
 
 import cpk
+import ftx
+import switch_mods
 
 
 def child(folder, name):
@@ -41,19 +44,26 @@ def game_names(game):
     folders of loose files merged the same way: the paths a mod may replace or add under."""
     merge = archive_merge(game) or {}
     return ({e.name.casefold() for e in Path(game).iterdir()} - set(SYSTEM) |
-            {name.casefold() for name in (*merge.get('archives', ()), *merge.get('folders', ()))})
+            {name.casefold() for name in (*merge.get('archives', ()), *merge.get('folders', ()),
+                                          *merge.get('data_archives', ()),
+                                          *merge.get('data_folders', ()))})
 
 
 def content_root(folder, names):
-    """Where a mod's files are: the folder (or its app0/) when it holds some of the game's
-    top-level `names`, else the same inside its only subfolder (an archive extracted into a
-    folder of its name); None when there is no such layout."""
+    """Where a mod's files are: the folder (or its app0/, or a Switch romfs/ /
+    atmosphere/contents/<TitleID>/romfs/ layout) when it holds some of the game's top-level
+    `names`, else the same inside its only subfolder (an archive extracted into a folder of its
+    name); None when there is no such layout."""
     folder = Path(folder)
     if not folder.is_dir():
         return None
     for base in (folder, child(folder, 'app0')):
         if base.is_dir() and any(e.name.casefold() in names for e in base.iterdir()):
             return base
+    layout = switch_mods.find_switch_layout(folder)
+    if layout.romfs and layout.romfs.is_dir():
+        if any(e.name.casefold() in names for e in layout.romfs.iterdir()):
+            return layout.romfs
     entries = [e for e in folder.iterdir() if not e.name.startswith('.')]
     folders = [e for e in entries if e.is_dir()]
     if len(folders) == 1 and not [e for e in entries if e.is_file() and
@@ -313,14 +323,27 @@ class Pictures:
         self.done = {}
         self.cache, self.used = (Path(cache) if cache else None), set()
 
+    def _find_template(self, name):
+        key = name.casefold()
+        for t in self.templates:
+            if name in t.files:
+                return t.read(name)
+            match = next((n for n in t.files if n.casefold() == key), None)
+            if match is not None:
+                return t.read(match)
+        return None
+
     def __call__(self, archive, name):
         """The PS4 file for `name` in `archive`, or None (not a Switch texture, no template, or a
         layout ftx.convert does not handle)."""
         key = (str(archive.path), name)
         if key not in self.done:
-            template = next((t for t in self.templates if name in t.files), None)
-            self.done[key] = self._cached(archive.read(name), template and template.read(name))
+            self.done[key] = self._cached(archive.read(name), self._find_template(name))
         return self.done[key]
+
+    def convert_loose(self, name, stored):
+        """The PS4 file for loose Switch texture bytes `stored` at internal path `name`, or None."""
+        return self._cached(stored, self._find_template(name))
 
     def _cached(self, stored, template):
         import hashlib
@@ -490,7 +513,126 @@ def english_text(path):
     return latin > sum(1 for b in text if 0xe0 <= b <= 0xef)
 
 
-def write_slots(overlay, merge, sources, pictures=None):
+def _data_cache_key(base_path, data_archives, data_loose):
+    """Cache key for a merged UnicornPatch.CPK: base archive + all mod inputs in order."""
+    h = hashlib.sha256(b'vw-data-merge-v1\0')
+    def add_file(tag, path):
+        st = Path(path).stat()
+        h.update(f'{tag}\0{Path(path).resolve()}\0{st.st_size}\0{st.st_mtime_ns}\0'.encode())
+    add_file('base', base_path)
+    for mod, path in data_archives:
+        add_file(f'arc:{mod}', path)
+    for mod, rel, path in data_loose:
+        add_file(f'loose:{mod}:{rel}', path)
+    return h.hexdigest()[:16]
+
+
+def merge_data_archive(overlay, merge, data_archives, data_loose, pictures=None, cache_dir=None):
+    """Merges Switch/PC data archives (UnicornPatch.CPK, Unicorn.CPK) and loose internal CPK
+    files (Script/*.asb, OTM/*.otm, Chara/*, ...) into the overlay's merge['data_into'] archive
+    (UnicornPatch.CPK, which the game mounts above Unicorn.CPK).
+
+    Switch NVT .ftx textures are automatically converted to PS4 GNF .ftx using `pictures`
+    (unconvertible ones are skipped so the PS4 textures stay intact); PS4 GNF .ftx textures pass
+    through unchanged. The merged archive is cached in `cache_dir` when provided."""
+    target = merge.get('data_into')
+    if not target:
+        return
+    destination = child(overlay, target)
+    if not is_link(destination):
+        return
+    base_path = link_target(destination)
+    mods = list(dict.fromkeys([m for m, _ in data_archives] + [m for m, _, _ in data_loose]))
+
+    cached_path = None
+    if cache_dir is not None:
+        cache_dir = Path(cache_dir)
+        key = _data_cache_key(base_path, data_archives, data_loose)
+        cached_path = cache_dir / f'data-{key}.cpk'
+        if cached_path.is_file():
+            remove_link(destination)
+            make_link(destination, cached_path)
+            print(f'Mods: {destination.name}: using cached merged archive ({", ".join(mods)})',
+                  file=sys.stderr)
+            return
+
+    base = cpk.Archive(base_path)
+    files = {name.casefold(): (name, base, name) for name in base.files}
+    skip_exts = tuple(merge.get('skip', ()))
+    pictures = pictures or Pictures(overlay, merge)
+    memory = cpk.Memory()
+    taken, converted, skipped = set(), 0, 0
+
+    for mod, path in data_archives:
+        archive = cpk.Archive(path)
+        for name in archive.files:
+            key = name.casefold()
+            spelling = files.get(key, (name,))[0]
+            if key.endswith(skip_exts):
+                raw_stored = archive.read(name)
+                try:
+                    is_sw = ftx.is_switch(cpk.crilayla(raw_stored))
+                except ValueError:
+                    is_sw = False
+                if is_sw:
+                    data = pictures(archive, name)
+                    if data is None:
+                        skipped += 1
+                        continue
+                    memory.add(spelling, data)
+                    files[key] = (spelling, memory, spelling)
+                    taken.add(key)
+                    converted += 1
+                    continue
+            files[key] = (spelling, archive, name)
+            taken.add(key)
+
+    for mod, rel, source in data_loose:
+        key = rel.casefold()
+        spelling = files.get(key, (rel,))[0]
+        raw_bytes = source.read_bytes()
+        if key.endswith(skip_exts):
+            try:
+                is_sw = ftx.is_switch(cpk.crilayla(raw_bytes))
+            except ValueError:
+                is_sw = False
+            if is_sw:
+                data = pictures.convert_loose(spelling, raw_bytes)
+                if data is None:
+                    skipped += 1
+                    continue
+                raw_bytes = data
+                converted += 1
+        memory.add(spelling, raw_bytes)
+        files[key] = (spelling, memory, spelling)
+        taken.add(key)
+
+    remove_link(destination)
+    entries = {name: (archive, original) for name, archive, original in files.values()}
+    if cached_path is not None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        for old in cache_dir.glob('data-*.cpk'):
+            try:
+                old.unlink()
+            except OSError:
+                pass
+        tmp_path = cache_dir / f'.tmp-{cached_path.name}-{os.getpid()}'
+        try:
+            cpk.write(tmp_path, entries)
+            tmp_path.replace(cached_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        make_link(destination, cached_path)
+    else:
+        cpk.write(destination, entries)
+
+    print(f'Mods: {destination.name}: {len(taken)} files merged from {", ".join(mods)}'
+          f'{f", {converted} Switch textures converted" if converted else ""}'
+          f'{f", {skipped} Switch textures skipped" if skipped else ""}', file=sys.stderr)
+
+
+def write_slots(overlay, merge, sources, pictures=None, loose=()):
     """The game's language archives for Western text (merge['slots'].values(): the game opens
     Unicorn_US/FR/ES/DE/IT.CPK for text languages 1-5, which the Asia dump lacks), each from
     the archives for it in `sources` ((label, path, slot) in order: a later file wins),
@@ -543,6 +685,25 @@ def write_slots(overlay, merge, sources, pictures=None):
                     sheet = name[:-len('_original.fms')] + '.fms'
                     files[sheet.casefold()] = (files.get(sheet.casefold(), (sheet,))[0], archive, name)
         fitted = fit_sheets(files, cpk.Archive(reference), memory) if reference else []
+        if loose:
+            import fms
+            for mod, name, source in loose:
+                sheet = name.rsplit('.', 1)[0] + '.fms'
+                if sheet.casefold() not in files:
+                    continue
+                spelling, archive, original = files[sheet.casefold()]
+                if name.casefold().endswith('.json'):
+                    try:
+                        overrides = json.loads(source.read_text(encoding='utf-8-sig'))
+                    except json.JSONDecodeError as error:
+                        raise ValueError(f'{mod}: {name}: {error}') from None
+                    current = memory.read(original) if archive is memory else cpk.crilayla(archive.read(original))
+                    data = fms.apply(current, overrides, f'{mod}: {name}')
+                else:
+                    data = source.read_bytes()
+                    fms.parse(data)
+                memory.add(spelling, data)
+                files[sheet.casefold()] = (spelling, memory, spelling)
         # The converted fonts, for their glyph tables (scripts/glyphs.py, from patches.py).
         for stem, data in fonts.items():
             (overlay / SWITCH_FONTS).mkdir(exist_ok=True)
@@ -568,14 +729,23 @@ def build_overlay(game, out, mods, languages=None, text_language=None):
     merge = archive_merge(game) or {}
     merged = {name.casefold() for name in merge.get('archives', ())}
     folders = {name.casefold() for name in merge.get('folders', ())}
+    data_archive_names = {name.casefold() for name in merge.get('data_archives', ())}
+    data_folder_names = {name.casefold() for name in merge.get('data_folders', ())}
     slots = {name.casefold() for name in merge.get('slots', {}).values()}
     replacements = []
     archives = []
     loose = []
+    data_archives = []
+    data_loose = []
     owners = {}
     slot_sources = language_files(languages, merge.get('slots', {}).values())
     for name, root in mods:
         count = 0
+        for patch in switch_mods.discover_exefs_patches(root):
+            print(f'Mods: {name}: Switch ARM64 exefs patch {patch.path.name} '
+                  f'({patch.fmt}, Build ID {patch.build_id}, {len(patch.entries)} writes) '
+                  f'cannot run directly on the PS4 x86-64 executable (romfs files still apply)',
+                  file=sys.stderr)
         for relative, source in mod_files(root, names):
             top = relative.name.casefold() if len(relative.parts) == 1 else None
             if top in merged:  # also into the Chinese archives, as before the slots
@@ -585,11 +755,19 @@ def build_overlay(game, out, mods, languages=None, text_language=None):
             if top in merged | slots:
                 count += 1
                 continue
+            if top in data_archive_names:
+                data_archives.append((name, source))
+                count += 1
+                continue
             if relative.parts[0].casefold() in folders:
                 # A translation's sheets; anything else there (a readme) stays out.
                 if len(relative.parts) == 2 and relative.suffix.casefold() in ('.json', '.fms'):
                     loose.append((name, relative.as_posix(), source))
                     count += 1
+                continue
+            if relative.parts[0].casefold() in data_folder_names:
+                data_loose.append((name, relative.as_posix(), source))
+                count += 1
                 continue
             key = relative.as_posix().casefold()
             if key in owners:
@@ -619,7 +797,7 @@ def build_overlay(game, out, mods, languages=None, text_language=None):
                 slot_sources.append((ENGLISH_PATCH, path, merge['slots']['english']))
                 TEXT_LANGUAGE = 'english'
                 break
-    if not replacements and not archives and not loose and not slot_sources:
+    if not replacements and not archives and not loose and not data_archives and not data_loose and not slot_sources:
         return game
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -658,10 +836,12 @@ def build_overlay(game, out, mods, languages=None, text_language=None):
             make_link(destination, source)
         print(f'Mods: {replaced} game files replaced, {added} added', file=sys.stderr)
         pictures = Pictures(overlay, merge, out / 'switch_textures')
+        if data_archives or data_loose:
+            merge_data_archive(overlay, merge, data_archives, data_loose, pictures, out / 'mod_cache')
         if archives or loose:
             merge_archives(overlay, merge, archives, loose, pictures)
         if slot_sources:
-            write_slots(overlay, merge, slot_sources, pictures)
+            write_slots(overlay, merge, slot_sources, pictures, loose)
         pictures.prune()
         return overlay
     except BaseException:
@@ -696,8 +876,19 @@ def main():
         if args.mods_dir.is_dir() and any(e.name.casefold() in names for e in args.mods_dir.iterdir()):
             layers.append((args.mods_dir.name, args.mods_dir))
         else:
-            for name in selected(args.mods_dir, args.config, names):
+            picked = selected(args.mods_dir, args.config, names)
+            picked_set = set(picked)
+            for name in picked:
                 layers.append((name, args.mods_dir / name))
+            # Report Switch exefs-only mods that had no romfs/ so they aren't silently ignored.
+            if args.mods_dir.is_dir():
+                for entry in sorted(args.mods_dir.iterdir(), key=lambda p: p.name.casefold()):
+                    if entry.is_dir() and entry.name not in picked_set:
+                        for patch in switch_mods.discover_exefs_patches(entry):
+                            print(f'Mods: {entry.name}: Switch ARM64 exefs-only patch {patch.path.name} '
+                                  f'({patch.fmt}, Build ID {patch.build_id}, {len(patch.entries)} writes) '
+                                  f'cannot run directly on the PS4 x86-64 executable',
+                                  file=sys.stderr)
     print(build_overlay(args.game, args.out, layers, args.languages_dir, args.text_language))
     print(TEXT_LANGUAGE)
 

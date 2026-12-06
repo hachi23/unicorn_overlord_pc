@@ -17,6 +17,8 @@ mods/
 These layouts are also accepted:
 
 - `Mod name/app0/...`
+- Switch emulator / Atmosphere layouts: `Mod name/romfs/...`,
+  `Mod name/atmosphere/contents/<TitleID>/romfs/...`, and `Mod name/<TitleID>/romfs/...`
 - One extra folder level, as left by extracting an archive into a folder of its own name:
   `Mod name/Mod name v1.2/...`. Readme files and images beside it are ignored.
 
@@ -48,6 +50,41 @@ enabled and go to the end of the list, in alphabetical order.
 | `VW_MODS_ENABLED=0` | Starts without any mod. |
 | `VW_MODS_CONFIG` | Another `mods.json`. |
 
+## Unicorn Overlord: Switch mods (emulator-style `romfs/` & converter)
+
+Switch mods packaged for Ryujinx, Yuzu, Eden, or Atmosphere (for example from GameBanana or
+`melisand.re`) can be extracted straight into `mods/`:
+
+```text
+mods/
+  My Switch Mod/
+    romfs/
+      UnicornPatch.CPK          (or Unicorn.CPK, Unicorn_US.CPK, or loose Script/, OTM/, ...)
+  Another Switch Mod/
+    atmosphere/contents/010069401ADB8000/romfs/
+      UnicornPatch.CPK
+```
+
+- **Data archives (`UnicornPatch.CPK`, `Unicorn.CPK`) and loose internal files** (`Script/*.asb`,
+  `OTM/*.otm`, `DbReg/*`, `GUI/*`, `Chara/*`, `CharaImg/*`, `NodeNetworkData/*`, `Sound/*`, etc.)
+  are merged in mod load order into the overlay's `UnicornPatch.CPK` (which the game mounts above
+  `Unicorn.CPK`). Untouched PS4 files stay intact, and multiple mods stack cleanly.
+- **Switch textures (`.ftx`, NVT)** inside a merged data archive or loose folder are automatically
+  converted to PS4 GNF `.ftx` (using the PS4 game's file of the same name as template, cached in
+  `out/switch_textures/`). Unconvertible Switch textures are skipped so the PS4 textures stay
+  intact.
+- **Merged archive caching:** the merged `UnicornPatch.CPK` is cached in `out/mod_cache/` and
+  reused on subsequent starts until a mod file or load order changes.
+- **Switch `exefs` code patches (`.ips` / `.pchtxt`)**: Nintendo Switch executable patches target
+  ARM64 instructions and cannot run directly on the PS4 x86-64 `eboot.bin`. When a mod contains
+  `exefs/` patches, the log reports them clearly while still converting and applying any `romfs/`
+  files in the same mod.
+- **Standalone converter:** to inspect or pre-convert a Switch mod folder or `.zip` archive into a
+  PS4-ready mod folder:
+  - From the source: `python3 scripts/switch_mods.py inspect <mod_or_zip>` and
+    `python3 scripts/switch_mods.py convert <mod_or_zip> <out_folder> --game <ps4_game_folder>`
+  - Packaged port: `"Unicorn Overlord.exe" --convert-switch-mod <mod_or_zip> [out_folder]`
+
 ## Unicorn Overlord: Switch text mods (experimental)
 
 For step-by-step instructions see [LANGUAGE_MODS.md](LANGUAGE_MODS.md). This support is
@@ -70,10 +107,10 @@ English interface). The log shows, for example,
 `Unicorn_FR/DE/IT/ES.CPK` are merged the same way. When several mods bring the same file, the
 later one in the order wins.
 
-- Switch textures (`.ftx`: NVT on the Switch, GNF on the PS4) are left out, so a mod's
-  translated help pictures keep the PS4 ones.
-- Mods that replace the Switch's `Unicorn.CPK` or other archives, and the Switch `exefs`, are
-  not supported.
+- Switch textures (`.ftx`: NVT on the Switch, GNF on the PS4) are converted when a PS4 template
+  matches, and otherwise left out so a mod's unconvertible pictures keep the PS4 ones.
+- Switch `exefs` code patches (`.ips`, `.pchtxt`) cannot run directly on the PS4 x86-64 executable
+  (they are detected and reported in the log).
 - The mod replaces the Traditional and Simplified Chinese text. With the text language
   `japanese` or `korean` neither is read, so the mod has no effect.
 - The Switch story text (`UcScriptMsgConv`) mostly has no line breaks, and the PS4 dialogue

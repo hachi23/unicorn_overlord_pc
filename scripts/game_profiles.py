@@ -42,6 +42,18 @@ PROFILES = {
             # Translations: loose MsgSheet/<Sheet>.json (entry number -> text) or .fms files in a
             # mod, merged into the same archives (docs/MODS.md, Translations).
             'folders': ('MsgSheet',),
+            # Switch/PC data mods: UnicornPatch.CPK, Unicorn.CPK, and loose internal CPK folders
+            # (Script/*.asb, OTM/*.otm, DbReg/*, GUI/*, Chara/*, ...) are merged into the overlay's
+            # UnicornPatch.CPK (mounted above Unicorn.CPK). Switch NVT .ftx textures are converted
+            # to PS4 GNF .ftx automatically (unconvertible ones are skipped so PS4 textures stay).
+            'data_archives': ('UnicornPatch.CPK', 'Unicorn.CPK'),
+            'data_into': 'UnicornPatch.CPK',
+            'data_folders': (
+                'BattleBG', 'Chara', 'CharaFace', 'CharaImg', 'CharaNpc', 'CharaOp',
+                'CoatOfArms', 'DbReg', 'Debug', 'Effect', 'FieldBG', 'Font_4K',
+                'GradientMap', 'GUI', 'Help', 'NodeNetworkData', 'OTM', 'Other',
+                'Script', 'Sound',
+            ),
         },
     },
 }

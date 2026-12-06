@@ -779,6 +779,48 @@ def restore_library_path():
         os.environ['LD_LIBRARY_PATH'] = original
 
 
+def convert_switch_mod_cli(game_info, data, rest):
+    """--convert-switch-mod <SOURCE> [DEST]: convert a Switch mod folder or .zip into a
+    PS4-ready mod in data/mods/<name> (or DEST), pre-converting Switch .ftx textures when the
+    PS4 game folder is configured."""
+    import switch_mods
+    from tkinter import filedialog, messagebox
+    settings = load_settings(data)
+    root = tk_root()
+    try:
+        source = Path(rest[0]) if rest else None
+        if not source:
+            picked = filedialog.askopenfilename(
+                title='Choose a Switch mod (.zip) or cancel to pick a folder',
+                filetypes=[('ZIP archives', '*.zip'), ('All files', '*.*')],
+                parent=root,
+            ) or filedialog.askdirectory(title='Choose a Switch mod folder', parent=root)
+            if not picked:
+                return 0
+            source = Path(picked)
+        dest = Path(rest[1]) if len(rest) >= 2 else data / 'mods' / source.stem
+        res = switch_mods.convert_mod(source, dest, game_dir=settings.get('game_dir') or None)
+        lines = [
+            f'Converted Switch mod to:\n{res["dest"]}',
+            f'Files copied: {res["files_copied"]}, CPKs converted: {res["cpks_converted"]}, '
+            f'Switch textures converted: {res["ftx_converted"]}'
+            + (f', skipped: {res["ftx_skipped"]}' if res['ftx_skipped'] else ''),
+        ]
+        if res['exefs_patches']:
+            names = ', '.join(p['file'] for p in res['exefs_patches'])
+            lines.append(
+                f'Note: Switch ARM64 exefs patch(es) found ({names}) cannot run directly on '
+                'the PS4 x86-64 executable; romfs files were still converted.'
+            )
+        messagebox.showinfo(game_info['name'], '\n\n'.join(lines), parent=root)
+        return 0
+    except (OSError, ValueError) as error:
+        messagebox.showerror(game_info['name'], f'Could not convert Switch mod:\n\n{error}', parent=root)
+        return 1
+    finally:
+        root.destroy()
+
+
 def export_text(game_info, data, out):
     """--export-text [FOLDER]: the game's text as JSON sheets in a new translation mod
     (scripts/fms.py; default data/mods/My translation), from the archive the text language binds."""
@@ -906,6 +948,8 @@ def main(key):
         sys.exit(import_switch_saves(data, args[0]))
     if '--export-text' in args:
         sys.exit(export_text(game_info, data, args[args.index('--export-text') + 1:][:1]))
+    if '--convert-switch-mod' in args:
+        sys.exit(convert_switch_mod_cli(game_info, data, args[args.index('--convert-switch-mod') + 1:][:2]))
     settings = load_settings(data)
     folder = settings.get('game_dir')
     if '--choose-game' in args or not check_game(game_info, folder)[0]:
