@@ -251,13 +251,17 @@ class SwitchModTests(unittest.TestCase):
             '@flag offset_shift 0x100\n'
             '@enabled\n'
             '000F2FB8 7F000714\n'
+            '000F08D4 4D55FC17\n'
             '@stop\n',
             encoding='utf-8',
         )
         atmo_exefs = bundle / 'modded-switch' / 'atmosphere' / 'exefs_patches' / 'imperfect_preview'
         atmo_exefs.mkdir(parents=True)
         (atmo_exefs / 'C841FFE2717FF03A13990480C51DA73F091C04FA.ips').write_bytes(
-            b'IPS32' + struct.pack('>IH', 0x000F30B8, 4) + b'\x7f\x00\x07\x14' + b'EEOF'
+            b'IPS32'
+            + struct.pack('>IH', 0x000F30B8, 4) + b'\x7f\x00\x07\x14'
+            + struct.pack('>IH', 0x000F09D4, 4) + b'\x4d\x55\xfc\x17'
+            + b'EEOF'
         )
         info = switch_mods.inspect_mod(bundle)
         self.assertTrue(info['is_switch_layout'])
@@ -265,6 +269,17 @@ class SwitchModTests(unittest.TestCase):
         self.assertEqual(info['loose_files'], [])
         self.assertEqual(len(info['exefs_patches']), 2)
         self.assertEqual({p['format'] for p in info['exefs_patches']}, {'pchtxt', 'ips32'})
+        for p in info['exefs_patches']:
+            self.assertIsNotNone(p['translated'])
+            self.assertEqual(p['translated']['id'], 'imperfect_battle_preview')
+            self.assertEqual(p['translated']['env'], {'VW_BATTLE_PREVIEW': '1'})
+
+        # Converting writes mod.json with native_env so the imported mod auto-enables the PS4 hook.
+        dest = self.root / 'converted_imperfect'
+        res = switch_mods.convert_mod(bundle, dest)
+        self.assertEqual(res['native_env'], {'VW_BATTLE_PREVIEW': '1'})
+        manifest = json.loads((dest / 'mod.json').read_text(encoding='utf-8'))
+        self.assertEqual(manifest['native_env'], {'VW_BATTLE_PREVIEW': '1'})
 
 
 if __name__ == '__main__':

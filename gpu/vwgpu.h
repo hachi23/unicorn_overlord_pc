@@ -45,6 +45,9 @@ int vwgpu_stick_dead_zone(void);
 /* Unlock True Zenoiran difficulty at the New Game prompt without a cleared save (#110). */
 int vwgpu_unlock_true_zenoiran(void);
 void vwgpu_register_true_zenoiran_slot(uint32_t *slot);
+/* Imperfect Battle Preview: 5-run averaged forecast (port of melisand.re, #128). */
+int vwgpu_imperfect_battle_preview(void);
+void vwgpu_register_battle_preview_slot(uint32_t *slot);
 /* The port's settings as rows of the game's own Options screen (src/unicorn_native_settings.h).
  * kind: 0 section heading, 1 list of choices, 2 off/on, 3 slider from min to max in steps.
  * Values are floats as the game keeps them: a choice index, 0 or 1, or the slider value.

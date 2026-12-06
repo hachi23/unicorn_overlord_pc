@@ -17,6 +17,7 @@ CLI:
 """
 import argparse
 from dataclasses import dataclass, field
+import json
 import os
 from pathlib import Path
 import re
@@ -326,6 +327,38 @@ def parse_pchtxt(text, path=Path('unknown.pchtxt')):
     )
 
 
+# Known Switch ARM64 exefs patches that have native PS4 x86-64 equivalents in this port.
+# Matched by Switch NSO Build ID and required (offset, bytes) signature entries.
+KNOWN_EXEFS_TRANSLATIONS = (
+    {
+        'id': 'imperfect_battle_preview',
+        'name': 'Imperfect Battle Preview (5-run average)',
+        'build_id': 'C841FFE2717FF03A13990480C51DA73F091C04FA',
+        'signatures': (
+            (0x000F30B8, bytes.fromhex('7F000714')),
+            (0x000F09D4, bytes.fromhex('4D55FC17')),
+        ),
+        'env': {'VW_BATTLE_PREVIEW': '1'},
+    },
+)
+
+
+def match_known_exefs(patch):
+    """If `patch` (SwitchCodePatch) matches a known Switch exefs mod with a native PS4 hook,
+    return its translation descriptor dict; otherwise None."""
+    entry_map = {off: data for off, data in patch.entries}
+    for spec in KNOWN_EXEFS_TRANSLATIONS:
+        if patch.build_id.upper() != spec['build_id']:
+            continue
+        if all(entry_map.get(off, b'').startswith(sig) for off, sig in spec['signatures']):
+            return {
+                'id': spec['id'],
+                'name': spec['name'],
+                'env': dict(spec['env']),
+            }
+    return None
+
+
 def discover_exefs_patches(folder):
     """Find and parse all Switch exefs patches (.ips, .pchtxt) inside `folder`."""
     layout = find_switch_layout(folder)
@@ -456,6 +489,7 @@ def inspect_mod(source):
                 'build_id': p.build_id,
                 'entries': len(p.entries),
                 'description': p.description,
+                'translated': match_known_exefs(p),
             }
             for p in exefs_patches
         ],
@@ -555,6 +589,30 @@ def convert_mod(source, dest, game_dir=None):
                     copied += 1
 
     exefs_patches = discover_exefs_patches(source)
+    native_env = {}
+    exefs_summary = []
+    for p in exefs_patches:
+        tr = match_known_exefs(p)
+        if tr:
+            native_env.update(tr['env'])
+        exefs_summary.append({
+            'file': p.path.name,
+            'format': p.fmt,
+            'build_id': p.build_id,
+            'entries': len(p.entries),
+            'translated': tr,
+        })
+    if native_env:
+        manifest_path = dest / 'mod.json'
+        manifest = {}
+        if manifest_path.is_file():
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+            except (OSError, json.JSONDecodeError):
+                manifest = {}
+        manifest.setdefault('name', dest.name)
+        manifest['native_env'] = {**manifest.get('native_env', {}), **native_env}
+        manifest_path.write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
     return {
         'dest': str(dest),
         'title_ids': layout.title_ids,
@@ -562,15 +620,8 @@ def convert_mod(source, dest, game_dir=None):
         'cpks_converted': cpks_converted,
         'ftx_converted': ftx_converted,
         'ftx_skipped': ftx_skipped,
-        'exefs_patches': [
-            {
-                'file': p.path.name,
-                'format': p.fmt,
-                'build_id': p.build_id,
-                'entries': len(p.entries),
-            }
-            for p in exefs_patches
-        ],
+        'exefs_patches': exefs_summary,
+        'native_env': native_env,
     }
 
 
@@ -592,10 +643,14 @@ def _print_inspect(info):
         if len(info['loose_files']) > 15:
             print(f'  ... and {len(info["loose_files"]) - 15} more')
     if info['exefs_patches']:
-        print('Switch exefs code patches (ARM64 — not directly runnable on PS4 x86-64):')
+        print('Switch exefs code patches:')
         for p in info['exefs_patches']:
             desc = f' ({p["description"]})' if p['description'] else ''
-            print(f'  - {p["file"]} [{p["format"]}, Build ID {p["build_id"]}, {p["entries"]} patches]{desc}')
+            tr = p.get('translated')
+            if tr:
+                print(f'  - {p["file"]} [{p["format"]}, {p["entries"]} patches] -> AUTO-TRANSLATED to PS4 native hook: {tr["name"]}')
+            else:
+                print(f'  - {p["file"]} [{p["format"]}, Build ID {p["build_id"]}, {p["entries"]} patches]{desc} (ARM64 — not directly runnable on PS4 x86-64)')
 
 
 def main():

@@ -500,6 +500,8 @@ def language_files(folder, slots):
 # The text language the game starts with (build_overlay: 'auto' becomes 'english' with the fan
 # English patch); main() prints it after the folder for run.py.
 TEXT_LANGUAGE = 'auto'
+# Native runtime env overrides translated from known Switch exefs mods (written to out/mod_env.json).
+TRANSLATED_ENV = {}
 
 ENGLISH_PATCH = 'the English patch'  # the label of its archive among the language sources
 
@@ -757,10 +759,26 @@ def build_overlay(game, out, mods, languages=None, text_language=None):
     for name, root in mods:
         count = 0
         for patch in switch_mods.discover_exefs_patches(root):
-            print(f'Mods: {name}: Switch ARM64 exefs patch {patch.path.name} '
-                  f'({patch.fmt}, Build ID {patch.build_id}, {len(patch.entries)} writes) '
-                  f'cannot run directly on the PS4 x86-64 executable (romfs files still apply)',
-                  file=sys.stderr)
+            tr = switch_mods.match_known_exefs(patch)
+            if tr:
+                TRANSLATED_ENV.update(tr['env'])
+                print(f'Mods: {name}: translated Switch exefs patch {patch.path.name} -> '
+                      f'{tr["name"]} (PS4 native hook)', file=sys.stderr)
+            else:
+                print(f'Mods: {name}: Switch ARM64 exefs patch {patch.path.name} '
+                      f'({patch.fmt}, Build ID {patch.build_id}, {len(patch.entries)} writes) '
+                      f'cannot run directly on the PS4 x86-64 executable (romfs files still apply)',
+                      file=sys.stderr)
+        manifest = Path(root) / 'mod.json'
+        if manifest.is_file():
+            try:
+                meta = json.loads(manifest.read_text(encoding='utf-8'))
+                if isinstance(meta.get('native_env'), dict):
+                    for k, v in meta['native_env'].items():
+                        if isinstance(k, str) and isinstance(v, str):
+                            TRANSLATED_ENV[k] = v
+            except (OSError, json.JSONDecodeError):
+                pass
         for relative, source in mod_files(root, names):
             top = relative.name.casefold() if len(relative.parts) == 1 else None
             if top in merged:  # also into the Chinese archives, as before the slots
@@ -882,8 +900,15 @@ def main():
     parser.add_argument('--languages-dir', type=Path,
                         help='Switch language archives (Unicorn_US/FR/ES/DE/IT.CPK) for the text languages')
     args = parser.parse_args()
+    TRANSLATED_ENV.clear()
     layers = []
     if args.enabled == '1':
+        disabled = set()
+        if args.config and args.config.is_file():
+            try:
+                disabled = set(json.loads(args.config.read_text()).get('disabled', []))
+            except (OSError, ValueError):
+                disabled = set()
         # shadPS4's loose overlay convention, beside the original game.
         legacy = Path(str(args.game.resolve()) + '-mods')
         if legacy.is_dir():
@@ -897,16 +922,45 @@ def main():
             picked_set = set(picked)
             for name in picked:
                 layers.append((name, args.mods_dir / name))
-            # Report Switch exefs-only mods that had no romfs/ so they aren't silently ignored.
+            # Check exefs-only or native_env-only mod folders (no romfs/ files).
             if args.mods_dir.is_dir():
                 for entry in sorted(args.mods_dir.iterdir(), key=lambda p: p.name.casefold()):
-                    if entry.is_dir() and entry.name not in picked_set:
-                        for patch in switch_mods.discover_exefs_patches(entry):
+                    if not entry.is_dir() or entry.name in picked_set or entry.name in disabled:
+                        continue
+                    manifest = entry / 'mod.json'
+                    if manifest.is_file():
+                        try:
+                            meta = json.loads(manifest.read_text(encoding='utf-8'))
+                            if isinstance(meta.get('native_env'), dict) and meta['native_env']:
+                                for k, v in meta['native_env'].items():
+                                    if isinstance(k, str) and isinstance(v, str):
+                                        TRANSLATED_ENV[k] = v
+                                print(f'Mods: {entry.name}: native hook enabled ({", ".join(f"{k}={v}" for k, v in meta["native_env"].items())})',
+                                      file=sys.stderr)
+                        except (OSError, json.JSONDecodeError):
+                            pass
+                    seen_ids = set()
+                    for patch in switch_mods.discover_exefs_patches(entry):
+                        tr = switch_mods.match_known_exefs(patch)
+                        if tr:
+                            if tr['id'] not in seen_ids:
+                                seen_ids.add(tr['id'])
+                                TRANSLATED_ENV.update(tr['env'])
+                                print(f'Mods: {entry.name}: translated Switch exefs patch {patch.path.name} -> '
+                                      f'{tr["name"]} (PS4 native hook)', file=sys.stderr)
+                        else:
                             print(f'Mods: {entry.name}: Switch ARM64 exefs-only patch {patch.path.name} '
                                   f'({patch.fmt}, Build ID {patch.build_id}, {len(patch.entries)} writes) '
                                   f'cannot run directly on the PS4 x86-64 executable',
                                   file=sys.stderr)
-    print(build_overlay(args.game, args.out, layers, args.languages_dir, args.text_language))
+    result_dir = build_overlay(args.game, args.out, layers, args.languages_dir, args.text_language)
+    env_file = Path(args.out) / 'mod_env.json'
+    if TRANSLATED_ENV:
+        Path(args.out).mkdir(parents=True, exist_ok=True)
+        env_file.write_text(json.dumps(TRANSLATED_ENV, indent=2) + '\n', encoding='utf-8')
+    elif env_file.is_file():
+        env_file.unlink(missing_ok=True)
+    print(result_dir)
     print(TEXT_LANGUAGE)
 
 

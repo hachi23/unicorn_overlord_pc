@@ -553,6 +553,10 @@ void OverlayTab() {
                  "Offer True Zenoiran in the New Game difficulty prompt (after Palevia Harbor) "
                  "without needing a cleared save (#110). Takes effect next time the prompt opens.");
         VwSettings::SyncTrueZenoiran();
+        CheckRow("Imperfect battle preview", s.imperfect_battle_preview,
+                 "Run 5 battle preview simulations with different RNG seeds and display the average "
+                 "(port of melisand.re, #128). Real battles still use the exact seed. Applies live.");
+        VwSettings::SyncBattlePreview();
         CheckRow("Check for updates at start", s.check_updates,
                  "The start program looks for a newer version of the port and asks before downloading.");
         ImGui::EndTable();

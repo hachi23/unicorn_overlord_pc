@@ -296,6 +296,16 @@ def main():
     if language == 'english' and not env.get('VW_TEXT_LANGUAGE'):
         env['VW_TEXT_LANGUAGE'] = language  # Game Default with the English patch (mods.py)
         derived.append('VW_TEXT_LANGUAGE')
+    mod_env_path = out / 'mod_env.json'
+    if mod_env_path.is_file():
+        import json as _json
+        try:
+            for key, value in _json.loads(mod_env_path.read_text(encoding='utf-8')).items():
+                if key not in env:
+                    env[key] = str(value)
+                    derived.append(key)
+        except (OSError, ValueError):
+            pass
     mod_view = game if game.resolve() != original_game else None
     try:
         sku = env.get('VW_CONTENT_SKU', 'full')

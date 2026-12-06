@@ -9,6 +9,7 @@
 #include "runtime.h"
 #include "unicorn_build.h"
 #include "unicorn_true_zenoiran.h"
+#include "unicorn_battle_preview.h"
 #include "unicorn_render_scale.h"
 #include "unicorn_ultrawide.h"
 #include "unicorn_button_icons.h"
@@ -779,6 +780,21 @@ static void install_unicorn_text_language(const char *app0) {
     if (language >= 1 && language <= 5) text_fit_disable();
 }
 
+/* Imperfect Battle Preview: 5-run averaged forecast (port of melisand.re, #128). */
+static void install_unicorn_battle_preview(const char *app0, uint64_t image_size) {
+    if (!unicorn_known_build(app0)) return;
+    const uint32_t finish_off = unicorn_address(UNICORN_BATTLE_PREVIEW_FINISH_OFFSET);
+    const uint32_t seed_off = unicorn_address(UNICORN_BATTLE_PREVIEW_SEED_OFFSET);
+    if (!finish_off || !seed_off) return;
+    unsigned char *stub = allocate(page_size);
+    const int enabled = vwgpu_imperfect_battle_preview();
+    if (unicorn_battle_preview_patch(image, image_size, finish_off, seed_off, stub, (uint32_t)enabled)) {
+        protect(stub, page_size, 5);
+        vwgpu_register_battle_preview_slot(&unicorn_battle_preview_mode);
+        if (enabled) printf("Battle preview: imperfect (5-run average, #128)\n");
+    }
+}
+
 /* Unlock True Zenoiran difficulty at the New Game prompt without a cleared save (#110). */
 static void install_unicorn_true_zenoiran(const char *app0, uint64_t image_size) {
     if (!unicorn_known_build(app0)) return;
@@ -1131,6 +1147,7 @@ int main(int argc, char **argv) {
     }
     install_unicorn_text_language(app0);
     if (gpu_enabled) install_unicorn_true_zenoiran(app0, size);
+    if (gpu_enabled) install_unicorn_battle_preview(app0, size);
     re_watch_start(image);
     if (unicorn_known_build(app0)) install_unicorn_mouse(image, size);
 #ifdef _WIN32
