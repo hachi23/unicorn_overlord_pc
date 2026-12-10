@@ -329,7 +329,7 @@ out/vwport out/boot-linked.bin --app0 <game folder> --check-imports
 | Graphics platform | `gpu/platform/` | Window, Vulkan device, presenter (FSR 1, CAS, Anime4K), and the PS4 libraries around drawing: GnmDriver, VideoOut, event queues |
 | In-game menu | `gpu/platform/vw_overlay.cpp` | The Dear ImGui menu and FPS overlay; settings in `gpu/platform/vw_settings.cpp` |
 | Per-game settings | `scripts/game_profiles.py` | Launch defaults and GPU workarounds for each title |
-| Mods and patches | `scripts/mods.py`, `scripts/patches.py` | Loose-file mods and XML code patches ([docs](docs/MODS.md)) |
+| Mods and patches | `scripts/mods.py`, `scripts/mod_manager.py`, `scripts/mod_tools.py`, `scripts/patches.py` | GUI Mod Manager, Switch mod support, texture/authoring CLI, and XML patches ([Beginner's Modding Guide](docs/MODDING_GUIDE.md), [reference](docs/MODS.md)) |
 | Start program | `launcher/` | One-time setup (check and install the dump), then starts the game |
 | Game hooks | `src/unicorn_*.h` | Render size, button icon layouts |
 
