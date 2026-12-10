@@ -52,6 +52,9 @@ int main() {
     assert(G::ParseFpsLimit(240) == 0 && G::ParseFpsLimit(-5) == 0 && G::ParseFpsLimit(35) == 0);
     assert(G::ParseScreenFit("fit") == G::ScreenFitFit &&
            G::ParseScreenFit("stretch") == G::ScreenFitStretch && G::ParseScreenFit("bogus") == G::ScreenFitFit);
+    assert(G::ParseAspectRatio("16:9") == 0 && G::ParseAspectRatio("21:9") == 1 &&
+           G::ParseAspectRatio("32:9") == 2 && G::ParseAspectRatio("16:10") == 3 &&
+           G::ParseAspectRatio("bogus") == 0);
     {
         const G::Size fit = G::FrameSize(1920, 1200, 16.0f / 9.0f, G::ScreenFitFit);
         const G::Size stretch = G::FrameSize(1920, 1200, 16.0f / 9.0f, G::ScreenFitStretch);

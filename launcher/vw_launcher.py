@@ -854,7 +854,7 @@ def convert_switch_mod_cli(game_info, data, rest):
     PS4 game folder is configured."""
     import switch_mods
     from tkinter import filedialog, messagebox
-    settings = load_settings(data)
+    settings = load_settings(data, game_info)
     root = tk_root()
     try:
         source = Path(rest[0]) if rest else None

@@ -138,6 +138,10 @@ if [[ ${1:-} == --test ]]; then
     out/exit-game-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_ultrawide.c -o out/ultrawide-test
     out/ultrawide-test
+    "$CC" -std=c11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Werror -Isrc tests/test_battle_preview.c -o out/battle-preview-test
+    out/battle-preview-test
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_battle_timer.c -o out/battle-timer-test
+    out/battle-timer-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_build.c -o out/build-test
     out/build-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_native_shader.c src/native_shader.c src/native_shader_spirv.c -o out/native-shader-test

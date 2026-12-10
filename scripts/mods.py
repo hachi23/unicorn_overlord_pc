@@ -825,12 +825,15 @@ def build_overlay(game, out, mods, languages=None, text_language=None):
             print(f'Mods: {name}: Switch Atmosphere cheat file {cf.name} '
                   f'(ARM64 memory codes — not supported on PS4)', file=sys.stderr)
         exefs_patches = switch_mods.discover_exefs_patches(root)
+        seen_exefs_ids = set()
         for patch in exefs_patches:
             tr = switch_mods.match_known_exefs(patch)
             if tr:
-                TRANSLATED_ENV.update(tr['env'])
-                print(f'Mods: {name}: translated Switch exefs patch {patch.path.name} -> '
-                      f'{tr["name"]} (PS4 native hook)', file=sys.stderr)
+                if tr['id'] not in seen_exefs_ids:
+                    seen_exefs_ids.add(tr['id'])
+                    TRANSLATED_ENV.update(tr['env'])
+                    print(f'Mods: {name}: translated Switch exefs patch {patch.path.name} -> '
+                          f'{tr["name"]} (PS4 native hook)', file=sys.stderr)
             else:
                 print(f'Mods: {name}: Switch ARM64 exefs patch {patch.path.name} '
                       f'({patch.fmt}, Build ID {patch.build_id}, {len(patch.entries)} writes) '
@@ -991,41 +994,8 @@ def main():
         if args.mods_dir.is_dir() and any(e.name.casefold() in names for e in args.mods_dir.iterdir()):
             layers.append((args.mods_dir.name, args.mods_dir))
         else:
-            picked = selected(args.mods_dir, args.config, names)
-            picked_set = set(picked)
-            for name in picked:
+            for name in selected(args.mods_dir, args.config, names):
                 layers.append((name, args.mods_dir / name))
-            # Check exefs-only or native_env-only mod folders (no romfs/ files).
-            if args.mods_dir.is_dir():
-                for entry in sorted(args.mods_dir.iterdir(), key=lambda p: p.name.casefold()):
-                    if not entry.is_dir() or entry.name in picked_set or entry.name in disabled:
-                        continue
-                    manifest = entry / 'mod.json'
-                    if manifest.is_file():
-                        try:
-                            meta = json.loads(manifest.read_text(encoding='utf-8'))
-                            if isinstance(meta.get('native_env'), dict) and meta['native_env']:
-                                for k, v in meta['native_env'].items():
-                                    if isinstance(k, str) and isinstance(v, str):
-                                        TRANSLATED_ENV[k] = v
-                                print(f'Mods: {entry.name}: native hook enabled ({", ".join(f"{k}={v}" for k, v in meta["native_env"].items())})',
-                                      file=sys.stderr)
-                        except (OSError, json.JSONDecodeError):
-                            pass
-                    seen_ids = set()
-                    for patch in switch_mods.discover_exefs_patches(entry):
-                        tr = switch_mods.match_known_exefs(patch)
-                        if tr:
-                            if tr['id'] not in seen_ids:
-                                seen_ids.add(tr['id'])
-                                TRANSLATED_ENV.update(tr['env'])
-                                print(f'Mods: {entry.name}: translated Switch exefs patch {patch.path.name} -> '
-                                      f'{tr["name"]} (PS4 native hook)', file=sys.stderr)
-                        else:
-                            print(f'Mods: {entry.name}: Switch ARM64 exefs-only patch {patch.path.name} '
-                                  f'({patch.fmt}, Build ID {patch.build_id}, {len(patch.entries)} writes) '
-                                  f'cannot run directly on the PS4 x86-64 executable',
-                                  file=sys.stderr)
     result_dir = build_overlay(args.game, args.out, layers, args.languages_dir, args.text_language)
     env_file = Path(args.out) / 'mod_env.json'
     if TRANSLATED_ENV:

@@ -224,6 +224,8 @@ def dds_to_ps4(dds_data, template):
     if not is_ps4(template) or len(template) < FTEX_HEADER + GNF_HEADER:
         raise ValueError('template is not a PS4 FTEX')
     height, width = struct.unpack_from('<II', dds_data, 12)
+    if width == 0 or height == 0 or width > 16384 or height > 16384:
+        raise ValueError(f'invalid DDS dimensions {width}x{height}')
     fourcc = dds_data[84:88]
     if fourcc == b'DX10':
         if len(dds_data) < 148:
