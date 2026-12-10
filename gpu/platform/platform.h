@@ -15,7 +15,11 @@
 #include <string>
 #include <vulkan/vulkan.h>
 
+#if defined(__x86_64__) || defined(_M_X64)
 #define PS4_ABI __attribute__((sysv_abi))
+#else
+#define PS4_ABI
+#endif
 
 namespace Frontend {
 class WindowSDL;
@@ -47,6 +51,7 @@ struct Vulkan {
     u32 api_version{};
     VkSurfaceKHR surface{};
     bool memory_budget{};   // VK_EXT_memory_budget
+    bool push_descriptor{}; // VK_KHR_push_descriptor (optional; presenter falls back to descriptor pool)
     std::string gpu_name;
 };
 extern Vulkan vk;

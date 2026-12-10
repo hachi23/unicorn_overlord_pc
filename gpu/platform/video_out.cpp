@@ -155,7 +155,7 @@ void Flip(const Request& r) {
         s.current_buffer = r.index;
         if (r.eop) --s.gc_queue_num;
         --s.flip_pending_num;
-        if (port.shown >= 0) std::atomic_ref<u64>(port.labels[port.shown]).store(0, std::memory_order_release);
+        if (port.shown >= 0) __atomic_store_n(&port.labels[port.shown], u64(0), __ATOMIC_RELEASE);
         port.shown = r.index;
     }
     Equeue::Trigger(FlipEventId, Equeue::VideoOut, FlipEventId | u64(r.arg) << 16);

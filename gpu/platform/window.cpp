@@ -34,18 +34,24 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, const char* title) : width{width_}
     // vw: the windowed size is the Window size setting (WindowedSizeFor), not the render
     // resolution; Borderless and Fullscreen return to it when switched to Windowed.
     window_size = VwSettings::Get().window_size;
+#ifndef __ANDROID__
     {
         const VwGraphics::Size size = WindowedSizeFor(SDL_GetPrimaryDisplay(), window_size);
         width_ = size.w;
         height_ = size.h;
     }
+#endif
     SDL_PropertiesID props = SDL_CreateProperties();
     SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, title);
+#ifdef __ANDROID__
+    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN, true);
+#else
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, SDL_WINDOWPOS_CENTERED);
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, SDL_WINDOWPOS_CENTERED);
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, width_);
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, height_);
     SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, true);
+#endif
     SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_VULKAN_BOOLEAN, true);
     base_title = title;
     window = SDL_CreateWindowWithProperties(props);
@@ -80,6 +86,10 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, const char* title) : width{width_}
 // mode. Window thread only (SDL). The swapchain follows the size events.
 void WindowSDL::ApplyDisplayMode(int mode) {
     display_mode = mode;
+#ifdef __ANDROID__
+    SDL_SetWindowFullscreen(window, true);
+    return;
+#else
     if (mode == VwGraphics::Windowed) {
         SDL_SetWindowFullscreen(window, false);
     } else {
@@ -92,6 +102,7 @@ void WindowSDL::ApplyDisplayMode(int mode) {
     }
     SDL_SyncWindow(window);
     std::printf("Window: %s\n", VwGraphics::DisplayModeNames[mode]);
+#endif
 }
 
 WindowSDL::~WindowSDL() {

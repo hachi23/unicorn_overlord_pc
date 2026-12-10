@@ -4,7 +4,9 @@
 #include "runtime.h"
 #include <stdlib.h>
 #include <string.h>
+#ifndef VW_NO_FFMPEG
 #include <libavcodec/avcodec.h>
+#endif
 
 /* [version][index]: version 0=MPEG 2.5, 1 reserved, 2=MPEG 2, 3=MPEG 1. */
 static const int32_t sample_rates[4][4]={{11025,12000,8000,0},{0,0,0,0},{22050,24000,16000,0},{44100,48000,32000,0}};
@@ -94,6 +96,17 @@ int runtime_mp3_parse(const unsigned char *data, uint32_t size, int parse_ofl, i
     return 0;
 }
 
+#ifdef VW_NO_FFMPEG
+struct Mp3Decoder { int unused; };
+Mp3Decoder *runtime_mp3_open(void) { return calloc(1, sizeof(Mp3Decoder)); }
+void runtime_mp3_close(Mp3Decoder *d) { free(d); }
+void runtime_mp3_reset(Mp3Decoder *d) { (void)d; }
+int runtime_mp3_decode(Mp3Decoder *d, const unsigned char *data, int size, float *pcm, int max_samples, int *channels) {
+    (void)d; (void)data; (void)size; (void)pcm; (void)max_samples;
+    if (channels) *channels = 2;
+    return 0;
+}
+#else
 struct Mp3Decoder { AVCodecContext *codec; AVPacket *packet; AVFrame *frame; };
 
 Mp3Decoder *runtime_mp3_open(void) {
@@ -143,3 +156,4 @@ int runtime_mp3_decode(Mp3Decoder *d, const unsigned char *data, int size, float
     }
     return written;
 }
+#endif

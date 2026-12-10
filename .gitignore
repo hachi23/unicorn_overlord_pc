@@ -1,4 +1,8 @@
 out/
+android/.gradle/
+android/build/
+android/app/build/
+android/app/src/main/jniLibs/
 __pycache__/
 user/
 *.mp4

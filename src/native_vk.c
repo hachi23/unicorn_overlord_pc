@@ -24,6 +24,7 @@
 #include "native_gfx.h"
 #include "native_gnm.h"
 #include "native_shader.h"
+#include "bc_decode.h"
 #include "runtime.h"
 
 /* A game shader converted for this renderer: <shader dir>/<hash>.spv, written from the player's
@@ -69,6 +70,8 @@ enum { MAX_TARGETS = 1024, MAX_TEXTURES = 2048, MAX_PIPELINES = 4096, MAX_SAMPLE
        FRAMES = 2, MAX_IMAGES = MAX_TARGETS + MAX_TEXTURES + 16 };
 static int has_mirror_clamp_to_edge = 1;
 static int has_dual_src_blend = 1;
+static int has_bc_compression = 1;
+static int is_uma_gpu = 0;
 static uint32_t max_image_dim = 16384;
 static uint32_t max_draw_indirect = 0;
 
@@ -88,6 +91,11 @@ static int features_present(VkPhysicalDevice gpu) {
     max_draw_indirect = p.properties.limits.maxDrawIndirectCount ? p.properties.limits.maxDrawIndirectCount : 1;
     has_mirror_clamp_to_edge = f12.samplerMirrorClampToEdge != 0;
     has_dual_src_blend = f.features.dualSrcBlend != 0;
+    has_bc_compression = f.features.textureCompressionBC != 0;
+    if (getenv("VW_VK_NO_BC") && getenv("VW_VK_NO_BC")[0] == '1') has_bc_compression = 0;
+    is_uma_gpu = (p.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
+    if (!has_bc_compression)
+        printf("Native: %s has no textureCompressionBC; using software BC1-BC7 -> RGBA8 fallback\n", p.properties.deviceName);
     const VkShaderStageFlags stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     const struct { int present; const char *name; } needed[] = {
         {p.properties.apiVersion >= VK_API_VERSION_1_3, "Vulkan 1.3"},
@@ -95,7 +103,6 @@ static int features_present(VkPhysicalDevice gpu) {
         {f.features.multiDrawIndirect, "multiDrawIndirect"},
         {f.features.drawIndirectFirstInstance, "drawIndirectFirstInstance"},
         {f.features.shaderSampledImageArrayDynamicIndexing, "shaderSampledImageArrayDynamicIndexing"},
-        {f.features.textureCompressionBC, "textureCompressionBC"},
         {f12.bufferDeviceAddress, "bufferDeviceAddress"},
         {f12.runtimeDescriptorArray, "runtimeDescriptorArray"},
         {f12.shaderSampledImageArrayNonUniformIndexing, "shaderSampledImageArrayNonUniformIndexing"},
@@ -318,10 +325,16 @@ static uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags flags) {
     fprintf(stderr, "Native: no memory type for %x\n", (unsigned)flags);
     abort();
 }
-/* Host-written streaming/staging rings: avoid DEVICE_LOCAL|HOST_VISIBLE (256 MiB BAR on non-ReBAR
- * AMD/NVIDIA GPUs) so 300+ MiB of host rings land in system RAM instead of exhausting the BAR. */
+/* Host-written streaming/staging rings: on discrete GPUs avoid DEVICE_LOCAL|HOST_VISIBLE
+ * (256 MiB BAR on non-ReBAR AMD/NVIDIA) so host rings stay in system RAM. On UMA/Adreno GPUs
+ * prefer cached coherent UMA memory directly. */
 static uint32_t memory_type_host(uint32_t bits) {
     const VkMemoryPropertyFlags hc = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    if (is_uma_gpu) {
+        const uint32_t cached = memory_type_find(bits, hc | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0);
+        if (cached != UINT32_MAX) return cached;
+        return memory_type(bits, hc);
+    }
     const uint32_t sys = memory_type_find(bits, hc, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     return sys != UINT32_MAX ? sys : memory_type(bits, hc);
 }
@@ -705,12 +718,12 @@ static uint32_t texture_format(uint32_t format, uint32_t number, VkFormat *out, 
     switch (format) {
     case GNM_FMT_8_8_8_8: *out = srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM; return 4;
     case GNM_FMT_8: *out = VK_FORMAT_R8_UNORM; return 1;
-    case GNM_FMT_BC1: *block = 1; *out = srgb ? VK_FORMAT_BC1_RGBA_SRGB_BLOCK : VK_FORMAT_BC1_RGBA_UNORM_BLOCK; return 8;
-    case GNM_FMT_BC2: *block = 1; *out = srgb ? VK_FORMAT_BC2_SRGB_BLOCK : VK_FORMAT_BC2_UNORM_BLOCK; return 16;
-    case GNM_FMT_BC3: *block = 1; *out = srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK; return 16;
-    case GNM_FMT_BC4: *block = 1; *out = VK_FORMAT_BC4_UNORM_BLOCK; return 8;
-    case GNM_FMT_BC5: *block = 1; *out = VK_FORMAT_BC5_UNORM_BLOCK; return 16;
-    case GNM_FMT_BC7: *block = 1; *out = srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK; return 16;
+    case GNM_FMT_BC1: *block = 1; *out = has_bc_compression ? (srgb ? VK_FORMAT_BC1_RGBA_SRGB_BLOCK : VK_FORMAT_BC1_RGBA_UNORM_BLOCK) : (srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM); return 8;
+    case GNM_FMT_BC2: *block = 1; *out = has_bc_compression ? (srgb ? VK_FORMAT_BC2_SRGB_BLOCK : VK_FORMAT_BC2_UNORM_BLOCK) : (srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM); return 16;
+    case GNM_FMT_BC3: *block = 1; *out = has_bc_compression ? (srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK) : (srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM); return 16;
+    case GNM_FMT_BC4: *block = 1; *out = has_bc_compression ? VK_FORMAT_BC4_UNORM_BLOCK : VK_FORMAT_R8G8B8A8_UNORM; return 8;
+    case GNM_FMT_BC5: *block = 1; *out = has_bc_compression ? VK_FORMAT_BC5_UNORM_BLOCK : VK_FORMAT_R8G8B8A8_UNORM; return 16;
+    case GNM_FMT_BC7: *block = 1; *out = has_bc_compression ? (srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK) : (srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM); return 16;
     default: return 0;
     }
 }
@@ -814,7 +827,9 @@ static void texture_fill(Texture *x) {
     const uint32_t bytes = texture_format(t->format, t->number, &format, &block);
     const uint32_t width = block ? (t->width + 3) / 4 : t->width, height = block ? (t->height + 3) / 4 : t->height;
     const uint32_t pitch = block ? (t->pitch + 3) / 4 : t->pitch;
-    const VkDeviceSize size = (VkDeviceSize)width * height * bytes;
+    const int sw_bc = block && !has_bc_compression;
+    const VkDeviceSize bc_size = (VkDeviceSize)width * height * bytes;
+    const VkDeviceSize size = sw_bc ? (VkDeviceSize)t->width * t->height * 4u : bc_size;
     slow_upload_bytes += size;
     const uint8_t *source = (const uint8_t *)(uintptr_t)t->address;
     x->hash = memory_sample_hash(source, x->span);
@@ -836,7 +851,23 @@ static void texture_fill(Texture *x) {
         from = frame->staging[frame->staging_count++].buffer;
     }
     const uint64_t t1 = clock_ns();
-    if (t->tiling == 13) {
+    if (sw_bc) {
+        static uint8_t *bc_scratch;
+        static size_t bc_scratch_cap;
+        if (bc_size > bc_scratch_cap) {
+            uint8_t *grown = realloc(bc_scratch, (size_t)bc_size);
+            if (!grown) abort();
+            bc_scratch = grown;
+            bc_scratch_cap = (size_t)bc_size;
+        }
+        if (t->tiling == 13) {
+            untile(source, bc_scratch, width, height, pitch, bytes);
+        } else {
+            for (uint32_t y = 0; y < height; ++y)
+                memcpy(bc_scratch + (size_t)y * width * bytes, source + (size_t)y * pitch * bytes, (size_t)width * bytes);
+        }
+        vw_bc_decode_image(t->format, bc_scratch, mapped, t->width, t->height);
+    } else if (t->tiling == 13) {
         untile(source, mapped, width, height, pitch, bytes);
     } else {
         for (uint32_t y = 0; y < height; ++y)

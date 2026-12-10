@@ -125,6 +125,10 @@ extern "C" int vwgpu_init(const VwGpuConfig* config) {
     return 0;
 }
 
+extern "C" void vwgpu_present_frame(void) {
+    Platform::PresentAgain();
+}
+
 extern "C" void vwgpu_register_kernel(void) {
     Platform::RegisterEqueue();
     Platform::RegisterAvPlayer();

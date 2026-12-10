@@ -42,7 +42,12 @@ void runtime_memory_add_direct(uint64_t bytes) { pool_extra_bytes += bytes; }
 #define FLEXIBLE_SIZE (UINT64_C(448) * 1024 * 1024)
 #define PAGE UINT64_C(16384)
 #define USER_MIN UINT64_C(0x1000000000)
+#ifdef __ANDROID__
+/* Many Snapdragon ARM64 Android kernels use a 39-bit VA space (512 GiB). Keep guest mappings below 448 GiB. */
+#define USER_MAX UINT64_C(0x7000000000)
+#else
 #define USER_MAX UINT64_C(0xfc00000000)
+#endif
 #define LIMIT 4096
 #define INVALID ((int32_t)UINT32_C(0x80020016))
 #define NO_MEMORY ((int32_t)UINT32_C(0x8002000c))

@@ -6,6 +6,21 @@
 #include <stdlib.h>
 #include <stddef.h>
 #include <string.h>
+#ifdef VW_NO_FFMPEG
+static ABI int32_t videodec_stub_ok(void) { return 0; }
+static const RuntimeExport exports[] = {
+    {"sceVideodecQueryResourceInfo", videodec_stub_ok}, {"sceVideodecCreateDecoder", videodec_stub_ok},
+    {"sceVideodecDecode", videodec_stub_ok}, {"sceVideodecFlush", videodec_stub_ok},
+    {"sceVideodecReset", videodec_stub_ok}, {"sceVideodecDeleteDecoder", videodec_stub_ok},
+    {"sceVideodec2QueryComputeMemoryInfo", videodec_stub_ok}, {"sceVideodec2AllocateComputeQueue", videodec_stub_ok},
+    {"sceVideodec2ReleaseComputeQueue", videodec_stub_ok}, {"sceVideodec2QueryDecoderMemoryInfo", videodec_stub_ok},
+    {"sceVideodec2CreateDecoder", videodec_stub_ok}, {"sceVideodec2DeleteDecoder", videodec_stub_ok},
+    {"sceVideodec2Decode", videodec_stub_ok}, {"sceVideodec2Flush", videodec_stub_ok},
+    {"sceVideodec2Reset", videodec_stub_ok}, {"sceVideodec2GetPictureInfo", videodec_stub_ok},
+    {"sceVideodec2GetAvcPictureInfo", videodec_stub_ok},
+};
+uintptr_t runtime_videodec_resolve(const char *name) { return RUNTIME_LOOKUP(exports, name); }
+#else
 #include <libavcodec/avcodec.h>
 #include <libswscale/swscale.h>
 
@@ -403,3 +418,4 @@ static const RuntimeExport exports[]={
     {"sceVideodec2GetPictureInfo",videodec2_picture_info}, {"sceVideodec2GetAvcPictureInfo",videodec2_picture_info},
 };
 uintptr_t runtime_videodec_resolve(const char *name) { return RUNTIME_LOOKUP(exports,name); }
+#endif

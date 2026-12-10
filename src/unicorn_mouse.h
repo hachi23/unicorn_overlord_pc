@@ -154,6 +154,7 @@ __attribute__((used)) void ABI unicorn_cursor_after(unsigned char *object) {
 
 /* Entry: rsp = 8 (mod 16). Keeps rdi (the object), calls the game's method, then the C side
  * with the object, keeping the method's rax and xmm0. */
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__ANDROID__)
 __asm__(".text\n.globl unicorn_cursor_stub\nunicorn_cursor_stub:\n"
         "push %rdi\n"
         "call *unicorn_cursor_original(%rip)\n"
@@ -187,3 +188,8 @@ static void install_unicorn_mouse(unsigned char *image, uint64_t image_bytes) {
     }
     printf("Mouse: the battle map cursor is not where known builds have it: the mouse only clicks\n");
 }
+#else
+static inline void install_unicorn_mouse(unsigned char *image, uint64_t image_bytes) {
+    (void)image; (void)image_bytes;
+}
+#endif

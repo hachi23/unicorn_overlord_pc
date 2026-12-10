@@ -95,7 +95,15 @@ if ! ninja -C out/gpu vwgpu > out/gpu-build.log 2>&1; then
 fi
 # $ORIGIN/gpu: packaged copies keep the library next to the binary without patching it.
 gpu=(-Lout/gpu -lvwgpu -Wl,-rpath,'$ORIGIN/gpu' -Wl,-rpath,"$PWD/out/gpu" -rdynamic)
-runtime=(src/runtime*.c src/native*.c)
+cpu_libs=()
+pie_flags=(-no-pie)
+if [[ "$(uname -m)" == "aarch64" || "$(uname -m)" == "arm64" ]]; then
+    pie_flags=()
+    cmake -S cpu -B out/cpu -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo >/dev/null
+    ninja -C out/cpu vwcpu > out/cpu-build.log 2>&1
+    cpu_libs=(-Lout/cpu -lvwcpu -Wl,-rpath,'$ORIGIN/cpu' -Wl,-rpath,"$PWD/out/cpu")
+fi
+runtime=(src/runtime*.c src/native*.c src/bc_decode.c)
 # Third-party decoders: compiled once, without this project's -Werror policy.
 atrac9=(third_party/LibAtrac9/C/src/*.c)
 if [[ ! -f out/libatrac9.a || -n $(find third_party/LibAtrac9/C/src -newer out/libatrac9.a -name '*.c') ]]; then
@@ -103,7 +111,7 @@ if [[ ! -f out/libatrac9.a || -n $(find third_party/LibAtrac9/C/src -newer out/l
     for source in "${atrac9[@]}"; do "$CC" -std=c99 -O2 -g -w -c "$source" -o "out/atrac9/$(basename "${source%.c}").o"; done
     ar rcs out/libatrac9.a out/atrac9/*.o
 fi
-"$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -no-pie "${includes[@]}" -I. -Isrc src/probe.c "${runtime[@]}" src/vulkan_smoke.c src/gpu_device.c out/libatrac9.a -lm "${gpu[@]}" "${libraries[@]}" -o out/vwport
+"$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread "${pie_flags[@]}" "${includes[@]}" -I. -Isrc src/probe.c "${runtime[@]}" src/vulkan_smoke.c src/gpu_device.c out/libatrac9.a -lm "${cpu_libs[@]}" "${gpu[@]}" "${libraries[@]}" -o out/vwport
 echo "Built $PWD/out/vwport"
 if [[ ${1:-} == --test ]]; then
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread "${includes[@]}" -I. -Isrc tests/test_pad.c "${libraries[@]}" -o out/pad-test
@@ -154,4 +162,8 @@ if [[ ${1:-} == --test ]]; then
     out/native-rec-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_text_wrap.c -o out/text-wrap-test
     out/text-wrap-test
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_bc_decode.c src/bc_decode.c -o out/bc-decode-test
+    out/bc-decode-test
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_guest_cpu.c src/runtime_cpu.c -o out/guest-cpu-test
+    out/guest-cpu-test
 fi

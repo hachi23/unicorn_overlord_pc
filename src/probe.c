@@ -7,6 +7,7 @@
 #include <inttypes.h>
 #include <time.h>
 #include "runtime.h"
+#include "guest_cpu.h"
 #include "unicorn_build.h"
 #include "unicorn_true_zenoiran.h"
 #include "unicorn_battle_preview.h"
@@ -20,20 +21,22 @@
 #include "re_watch.h"
 #include "unicorn_mouse.h"
 #include "gpu/vwgpu.h"
-#if !defined(__x86_64__) || !defined(__GNUC__)
-#error This prototype requires x86-64 GCC or Clang (including MinGW).
+#if (!defined(__x86_64__) && !defined(__aarch64__)) || !defined(__GNUC__)
+#error This port requires x86-64 or ARM64 GCC or Clang.
 #endif
 #ifdef _WIN32
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#ifndef __ANDROID__
 #include <malloc.h>
+#include <execinfo.h>
+#endif
 #include <unistd.h>
 #include <signal.h>
 #include <ucontext.h>
 #include <fcntl.h>
 #include <dlfcn.h>
-#include <execinfo.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #endif
@@ -102,7 +105,7 @@ static ABI __attribute__((noreturn)) void unresolved(uint32_t id, uintptr_t argu
     fflush(NULL);
     _exit(20); /* no destructors: GPU, audio and guest threads are still running */
 }
-#ifndef _WIN32
+#if !defined(_WIN32) && defined(GUEST_CPU_NATIVE)
 /* enter_on_stack(entry, arg0, arg1, stack_top): call entry(arg0,arg1) on a new stack. */
 void enter_on_stack(void *entry, void *arg0, void *arg1, void *top);
 __asm__(".text\n.globl enter_on_stack\nenter_on_stack:\n"
@@ -225,8 +228,10 @@ static void fault(int sig, siginfo_t *info, void *context) {
         siglongjmp(*recover, 1);
     }
     /* The process is terminating: dladdr/snprintf are acceptable here. */
-    ucontext_t *uc = context;
-    uintptr_t rip = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
+    if (guest_cpu_handle_fault(sig, info, context)) return;
+    GuestRegs gregs;
+    int in_guest = guest_cpu_signal_regs(context, &gregs);
+    uintptr_t rip = in_guest ? (uintptr_t)gregs.rip : guest_cpu_host_pc(context);
     char line[512];
     Dl_info where;
     if (rip - (uintptr_t)image < 0x10000000)
@@ -236,9 +241,10 @@ static void fault(int sig, siginfo_t *info, void *context) {
         snprintf(line, sizeof(line), "Host fault (signal %d) in %s+0x%lx (%s), address %p\n", sig, where.dli_fname,
                  (unsigned long)(rip - (uintptr_t)where.dli_fbase), where.dli_sname ? where.dli_sname : "?", info->si_addr);
     else
-        snprintf(line, sizeof(line), "Fault (signal %d) at RIP %p, address %p\n", sig, (void *)rip, info->si_addr);
+        snprintf(line, sizeof(line), "Fault (signal %d) at PC %p, address %p\n", sig, (void *)rip, info->si_addr);
     { ssize_t written_=write(2, line, strlen(line)); (void)written_; }
     if (gpu_enabled) vwgpu_dump_guest_writes(context);
+#ifndef __ANDROID__
     /* Host call chain (frames with unwind info; guest frames end it). */
     void *frames[32];
     int depth = backtrace(frames, 32);
@@ -250,6 +256,7 @@ static void fault(int sig, siginfo_t *info, void *context) {
             snprintf(line, sizeof(line), "  #%d %p\n", i, frames[i]);
         ssize_t written_=write(2, line, strlen(line)); (void)written_;
     }
+#endif
     _exit(128 + sig);
 }
 #endif
@@ -263,11 +270,14 @@ static void write_hex(char *out, uint64_t v) {
 }
 static void dump_frames(ucontext_t *uc) {
     char line[] = "  tid=0000000000000000 rip=0000000000000000 image-relative=0000000000000000 host-relative=0000000000000000\n";
-    uintptr_t rip=(uintptr_t)uc->uc_mcontext.gregs[REG_RIP], rbp=(uintptr_t)uc->uc_mcontext.gregs[REG_RBP];
+    GuestRegs gregs;
+    int in_guest = guest_cpu_signal_regs(uc, &gregs);
+    uintptr_t rip = in_guest ? (uintptr_t)gregs.rip : guest_cpu_host_pc(uc);
+    uintptr_t rbp = (uintptr_t)gregs.gpr[GUEST_RBP];
     uint64_t tid=(uint64_t)gettid();
     /* First argument register: the lock address when a thread waits on a futex. */
     char arg[]="  tid=0000000000000000 rdi=0000000000000000\n";
-    write_hex(arg+6,tid); write_hex(arg+27,(uint64_t)uc->uc_mcontext.gregs[REG_RDI]);
+    write_hex(arg+6,tid); write_hex(arg+27,gregs.gpr[GUEST_RDI]);
     { ssize_t written_=write(2,arg,sizeof(arg)-1); (void)written_; }
     for (int depth=0; depth<24; ++depth) {
         write_hex(line+6,tid); write_hex(line+27,rip); write_hex(line+59,rip-(uintptr_t)image); write_hex(line+90,rip-exe_base);
@@ -920,7 +930,9 @@ void runtime_restart_with(const char *name) {
     printf("Runtime: restarting through %s\n",name);
     if (!command || !*command) { fprintf(stderr,"runtime_restart: %s is not set\n",name); _exit(1); }
     /* CLOSE_RANGE_CLOEXEC (Linux 5.11); older kernels close them here as before. */
+#ifdef SYS_close_range
     if (syscall(SYS_close_range, 3u, ~0u, 4u) != 0) syscall(SYS_close_range, 3u, ~0u, 0u);
+#endif
     execl("/bin/sh", "sh", "-c", command, (char *)NULL);
     perror("runtime_restart: exec");
     _exit(1);
@@ -930,9 +942,13 @@ void runtime_restart_with(const char *name) {
 /* run.py sets VW_RESTART_COMMAND: the launch command line, started again (new patches). */
 void runtime_restart(void) { runtime_restart_with("VW_RESTART_COMMAND"); }
 
+#ifdef __ANDROID__
+int vwport_main(int argc, char **argv) {
+#else
 int main(int argc, char **argv) {
+#endif
     setvbuf(stdout, NULL, _IONBF, 0);
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__ANDROID__)
     /* Keep host heap objects handed to the guest (thread handles, TLS) in the
        non-PIE brk heap, i.e. below 1 TiB: the guest packs pointers into 40 bits. */
     mallopt(M_ARENA_MAX,1);
@@ -1006,7 +1022,7 @@ int main(int argc, char **argv) {
     sigemptyset(&sa.sa_mask);
     sigaction(SIGSEGV, &sa, NULL); sigaction(SIGILL, &sa, NULL); sigaction(SIGBUS, &sa, NULL);
     Dl_info self_info;
-    if (dladdr((void *)main,&self_info)) exe_base=(uintptr_t)self_info.dli_fbase;
+    if (dladdr((void *)fail,&self_info)) exe_base=(uintptr_t)self_info.dli_fbase;
     struct sigaction dump = {0}; dump.sa_sigaction = thread_dump; dump.sa_flags = SA_SIGINFO|SA_RESTART;
     sigemptyset(&dump.sa_mask); sigaction(SIGUSR2, &dump, NULL);
     struct sigaction alarm_action = {0}; alarm_action.sa_sigaction = watchdog; alarm_action.sa_flags = SA_SIGINFO;
@@ -1114,6 +1130,21 @@ int main(int argc, char **argv) {
     image = allocate(round_page(size));
     if (fread(image, 1, size, f) != size || fgetc(f) != EOF) fail("incorrect memory image size");
     fclose(f);
+    guest_cpu_init(runtime_low_map);
+    guest_cpu_code((uintptr_t)image, round_page(size));
+    if (!guest_cpu_is_native()) {
+        char aot_path[1024] = "";
+        const char *env_aot = getenv("VW_AOT_LIB");
+        if (env_aot && *env_aot) {
+            snprintf(aot_path, sizeof(aot_path), "%s", env_aot);
+        } else if (app0) {
+            snprintf(aot_path, sizeof(aot_path), "%s/aot/libuoaot.so", app0);
+        }
+        if (!guest_cpu_load_aot(aot_path) && user_dir) {
+            snprintf(aot_path, sizeof(aot_path), "%s/aot/libuoaot.so", user_dir);
+            guest_cpu_load_aot(aot_path);
+        }
+    }
     if (!cpu_only) {
         char title[128]="Unknown", serial[16]="UNKNOWN", sfo[4096];
         uint32_t attributes=0;
@@ -1148,8 +1179,9 @@ int main(int argc, char **argv) {
                         : (uintptr_t)image + relocs[i].value;
         if (relocs[i].kind) {
             uintptr_t resolved = runtime_resolve(names[relocs[i].value], relocs[i].kind == 2);
-            if (resolved) value = resolved + relocs[i].addend;
-            else if (native_libc && bindings[relocs[i].value]) {
+            if (resolved) {
+                value = (relocs[i].kind == 1 ? guest_cpu_host_function((void *)resolved) : resolved) + relocs[i].addend;
+            } else if (native_libc && bindings[relocs[i].value]) {
                 uint64_t address=bindings[relocs[i].value];
                 if (binding_kinds[relocs[i].value]!=relocs[i].kind || !mapped(segments,ns,address,relocs[i].addend+1)) fail("native export kind/range mismatch");
                 value=(uintptr_t)image+address+relocs[i].addend;
@@ -1177,9 +1209,11 @@ int main(int argc, char **argv) {
     }
     if (patch_file) apply_patches(patch_file, segments, ns, relocs, nr);
     if (gpu_enabled) install_unicorn_render_scale();
+#if defined(GUEST_CPU_NATIVE)
     install_unicorn_cri_hook(app0, segments, ns);
     install_unicorn_bubble_text(app0, segments, ns);
     if (gpu_enabled) install_unicorn_native_settings(app0);
+#endif
     /* The renderer (src/native_gfx.h) hooks the game's graphics library: v01.04 only for now. */
     if (gpu_enabled) {
         if (!unicorn_known_build(app0))
@@ -1191,8 +1225,10 @@ int main(int argc, char **argv) {
     }
     install_unicorn_text_language(app0);
     if (gpu_enabled) install_unicorn_true_zenoiran(app0, size);
+#if defined(GUEST_CPU_NATIVE)
     if (gpu_enabled) install_unicorn_battle_preview(app0, size);
     if (gpu_enabled) install_unicorn_battle_timer(app0, size);
+#endif
     re_watch_start(image);
     if (unicorn_known_build(app0)) install_unicorn_mouse(image, size);
 #ifdef _WIN32
@@ -1223,24 +1259,32 @@ int main(int argc, char **argv) {
         /* Dependencies start in link order (libc first), as the PS4 dynamic linker does. */
         for (uint64_t m=0;m<module_count;++m) {
             printf("Starting linked module %" PRIu64 " at image offset 0x%" PRIx64 "; native bindings=%" PRIu64 "\n",m,modules[m].init,nb);
-            typedef int (ABI *ModuleInit)(uint64_t,void *,void *);
-            int result=((ModuleInit)(image+modules[m].init))(0,NULL,NULL);
+            uint64_t init_args[3] = {0, 0, 0};
+            int result = (int)guest_cpu_call((uintptr_t)(image + modules[m].init), 3, init_args);
             printf("Module %" PRIu64 " initializer returned %d\n",m,result);
             if (result) fail("module initializer failed");
         }
     }
-    printf("Entering original x86-64 code at guest offset 0x%" PRIx64 "\n", entry);
+    printf("Entering guest code at guest offset 0x%" PRIx64 " (%s)\n", entry, guest_cpu_aot_status());
     entered_game=1;
     struct { uint64_t argc; const char *argv[2]; } params = {1, {"/app0/eboot.bin", NULL}};
 #ifdef _WIN32
     typedef void (ABI *Entry)(void *, void (ABI *)(void));
     ((Entry)(image + entry))(&params, guest_exit);
-#else
+#elif defined(GUEST_CPU_NATIVE)
     /* The guest main thread runs on a stack below 1 TiB like PS4 stacks. */
     enum { MAIN_STACK=8*1024*1024 };
     unsigned char *stack=runtime_low_map(MAIN_STACK,PROT_READ|PROT_WRITE);
     if (!stack) fail("cannot allocate guest main stack");
     enter_on_stack(image+entry,&params,(void *)guest_exit,stack+MAIN_STACK-64);
+#else
+    enum { MAIN_STACK=8*1024*1024 };
+    unsigned char *stack=runtime_low_map(MAIN_STACK,PROT_READ|PROT_WRITE);
+    if (!stack) fail("cannot allocate guest main stack");
+    guest_cpu_thread_stack(stack+MAIN_STACK-64, MAIN_STACK);
+    uint64_t entry_args[2] = {(uint64_t)(uintptr_t)&params, guest_cpu_host_function((void *)guest_exit)};
+    guest_cpu_call((uintptr_t)(image + entry), 2, entry_args);
 #endif
     fail("entry unexpectedly returned");
+    return 1;
 }

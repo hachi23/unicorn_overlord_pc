@@ -225,7 +225,7 @@ void Run(const u32* cmd, u32 dwords, int depth) {
 void RunFlip(const Flip& f) {
     if (f.index >= 0 && f.index < VideoOut::Buffers) {
         u64* labels = VideoOut::BufferLabels();
-        std::atomic_ref<u64>(labels[f.index]).store(1, std::memory_order_release);
+        __atomic_store_n(&labels[f.index], u64(1), __ATOMIC_RELEASE);
     }
     VideoOut::SubmitEopFlip(f.handle, f.index, f.arg);
     const u32 type = f.payload[0];
@@ -259,7 +259,7 @@ void CommandThread() {
             }
         }
         if (work.call) work.call();
-        if (work.read_pointer) std::atomic_ref<u32>(*work.read_pointer).store(work.read_value, std::memory_order_release);
+        if (work.read_pointer) __atomic_store_n(work.read_pointer, work.read_value, __ATOMIC_RELEASE);
         {
             std::scoped_lock lock{mutex};
             busy = false;

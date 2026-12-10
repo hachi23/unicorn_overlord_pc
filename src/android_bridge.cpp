@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Android entry point (SDL_main), Snapdragon Adreno Turnip driver loader (libadrenotools),
+// logcat redirection, storage path discovery, and first-run Vulkan/UI setup loop.
+#if defined(__ANDROID__)
+
+#include <android/log.h>
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h>
+#include <vulkan/vulkan.h>
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <string>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+#include "../gpu/vwgpu.h"
+#include "guest_cpu.h"
+
+#if defined(VW_HAS_ADRENOTOOLS) && defined(__aarch64__)
+#include <adrenotools/driver.h>
+#endif
+
+extern "C" int vwport_main(int argc, char** argv);
+
+namespace {
+
+constexpr const char* kLogTag = "UnicornOverlord";
+
+void StartLogcatRedirect() {
+    int pipe_fd[2];
+    if (pipe(pipe_fd) != 0) return;
+    dup2(pipe_fd[1], STDOUT_FILENO);
+    dup2(pipe_fd[1], STDERR_FILENO);
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+    setvbuf(stderr, nullptr, _IONBF, 0);
+    std::thread([fd = pipe_fd[0]]() {
+        char buf[1024];
+        std::string line;
+        for (;;) {
+            ssize_t n = read(fd, buf, sizeof(buf));
+            if (n <= 0) break;
+            for (ssize_t i = 0; i < n; ++i) {
+                if (buf[i] == '\n') {
+                    __android_log_write(ANDROID_LOG_INFO, kLogTag, line.c_str());
+                    line.clear();
+                } else {
+                    line.push_back(buf[i]);
+                }
+            }
+        }
+        if (!line.empty()) __android_log_write(ANDROID_LOG_INFO, kLogTag, line.c_str());
+        close(fd);
+    }).detach();
+}
+
+bool FileExists(const std::string& path) {
+    struct stat st{};
+    return stat(path.c_str(), &st) == 0;
+}
+
+void EnsureDir(const std::string& path) {
+    mkdir(path.c_str(), 0755);
+}
+
+PFN_vkGetInstanceProcAddr g_custom_vk_get_instance_proc_addr = nullptr;
+std::string g_driver_status = "System Vulkan driver";
+
+void TryLoadCustomAdrenoDriver(const std::string& base_dir) {
+#if defined(VW_HAS_ADRENOTOOLS) && defined(__aarch64__)
+    std::string driver_path;
+    if (const char* env = std::getenv("VW_TURNIP_DRIVER"); env && *env && FileExists(env)) {
+        driver_path = env;
+    } else {
+        const std::string candidate = base_dir + "/drivers/libvulkan_freedreno.so";
+        if (FileExists(candidate)) driver_path = candidate;
+    }
+    if (driver_path.empty()) {
+        g_driver_status = "System Adreno Vulkan driver (place Turnip in drivers/libvulkan_freedreno.so to override)";
+        return;
+    }
+    const size_t slash = driver_path.find_last_of('/');
+    const std::string driver_dir = slash != std::string::npos ? driver_path.substr(0, slash + 1) : (base_dir + "/drivers/");
+    const std::string driver_name = slash != std::string::npos ? driver_path.substr(slash + 1) : driver_path;
+    const std::string tmp_dir = base_dir + "/adreno_tmp/";
+    EnsureDir(tmp_dir);
+
+    // Locate native library directory where libadrenotools hook libs live.
+    Dl_info dl{};
+    std::string hook_dir;
+    if (dladdr(reinterpret_cast<void*>(&TryLoadCustomAdrenoDriver), &dl) && dl.dli_fname) {
+        std::string self_path(dl.dli_fname);
+        size_t s = self_path.find_last_of('/');
+        if (s != std::string::npos) hook_dir = self_path.substr(0, s + 1);
+    }
+
+    void* handle = adrenotools_open_libvulkan(
+        RTLD_NOW,
+        ADRENOTOOLS_DRIVER_CUSTOM,
+        tmp_dir.c_str(),
+        hook_dir.c_str(),
+        driver_dir.c_str(),
+        driver_name.c_str(),
+        nullptr,
+        nullptr);
+    if (!handle) {
+        __android_log_print(ANDROID_LOG_WARN, kLogTag,
+                            "adrenotools_open_libvulkan failed for %s; falling back to system driver",
+                            driver_path.c_str());
+        g_driver_status = "Turnip load failed; using system driver";
+        return;
+    }
+    auto proc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(handle, "vkGetInstanceProcAddr"));
+    if (proc) {
+        g_custom_vk_get_instance_proc_addr = proc;
+        g_driver_status = "Custom Adreno Turnip driver loaded: " + driver_name;
+        __android_log_print(ANDROID_LOG_INFO, kLogTag, "%s", g_driver_status.c_str());
+    }
+#else
+    (void)base_dir;
+    g_driver_status = "System Vulkan driver (non-arm64 or adrenotools disabled)";
+#endif
+}
+
+// First-run / setup mode when boot.bin has not been copied to the device yet:
+// initializes the real Vulkan window, presenter, and ImGui overlay so GPU compatibility,
+// Adreno/Turnip driver status, and swapchain presentation are verified live.
+int RunSetupMode(const std::string& base_dir, const std::string& game_dir, const std::string& user_dir) {
+    __android_log_print(ANDROID_LOG_INFO, kLogTag,
+                        "Setup mode: no %s/boot.bin found; starting Vulkan presenter diagnostics",
+                        game_dir.c_str());
+    VwGpuConfig cfg{};
+    cfg.title = "Unicorn Overlord (Android)";
+    cfg.serial = "CUSA36381";
+    cfg.user_dir = user_dir.c_str();
+    cfg.sdk_version = 0x09000000u;
+    cfg.psf_attributes = 0;
+    cfg.width = 1920;
+    cfg.height = 1080;
+
+    if (vwgpu_init(&cfg) != 0) {
+        __android_log_print(ANDROID_LOG_ERROR, kLogTag, "vwgpu_init failed in Android setup mode");
+        return 1;
+    }
+
+    __android_log_print(ANDROID_LOG_INFO, kLogTag,
+                        "Vulkan presenter initialized cleanly! Driver: %s | CPU: %s | BaseDir: %s",
+                        g_driver_status.c_str(), guest_cpu_aot_status(), base_dir.c_str());
+
+    const std::string item0 = "Place PS4 dump (boot.bin + eboot.bin) in: " + game_dir;
+    const std::string item1 = "Driver: " + g_driver_status;
+    const std::string item2 = std::string("CPU: ") + guest_cpu_aot_status();
+    const char* items[3] = {item0.c_str(), item1.c_str(), item2.c_str()};
+    vwgpu_choice_begin("Unicorn Overlord (Android / Adreno)", items, nullptr, 3, 0);
+
+    // Keep presenting the Vulkan swapchain + ImGui setup dialog at 60 Hz until the activity ends.
+    int frames = 0;
+    for (;;) {
+        vwgpu_present_frame();
+        ++frames;
+        if (frames == 1 || frames == 60) {
+            __android_log_print(ANDROID_LOG_INFO, kLogTag,
+                                "Android Vulkan presenter heartbeat: frame %d presented", frames);
+        }
+        if (vwgpu_choice_poll() >= 0) {
+            // Re-open info dialog if tapped.
+            vwgpu_choice_begin("Unicorn Overlord (Android / Adreno)", items, nullptr, 3, 0);
+        }
+        SDL_Delay(16);
+    }
+}
+
+} // namespace
+
+extern "C" PFN_vkGetInstanceProcAddr vw_android_custom_vk_proc_addr(void) {
+    return g_custom_vk_get_instance_proc_addr;
+}
+
+int SDL_main(int argc, char* argv[]) {
+    (void)argc;
+    (void)argv;
+    StartLogcatRedirect();
+
+    const char* ext = SDL_GetAndroidExternalStoragePath();
+    const char* intr = SDL_GetAndroidInternalStoragePath();
+    const std::string base_dir = (ext && *ext) ? ext : ((intr && *intr) ? intr : "/data/local/tmp/unicorn_overlord");
+    const std::string game_dir = base_dir + "/game";
+    const std::string user_dir = base_dir + "/user";
+    EnsureDir(base_dir);
+    EnsureDir(game_dir);
+    EnsureDir(user_dir);
+    EnsureDir(base_dir + "/drivers");
+
+    __android_log_print(ANDROID_LOG_INFO, kLogTag,
+                        "Unicorn Overlord Android starting (arch=%s, base=%s)",
+#if defined(__aarch64__)
+                        "arm64-v8a",
+#elif defined(__x86_64__)
+                        "x86_64",
+#else
+                        "unknown",
+#endif
+                        base_dir.c_str());
+
+    TryLoadCustomAdrenoDriver(base_dir);
+
+    const std::string boot_bin = game_dir + "/boot.bin";
+    if (!FileExists(boot_bin)) {
+        return RunSetupMode(base_dir, game_dir, user_dir);
+    }
+
+    std::vector<std::string> arg_storage = {
+        "vwport",
+        boot_bin,
+        "--app0", game_dir,
+        "--user", user_dir,
+        "--timeout", "0"
+    };
+    std::vector<char*> c_argv;
+    c_argv.reserve(arg_storage.size() + 1);
+    for (auto& s : arg_storage) c_argv.push_back(s.data());
+    c_argv.push_back(nullptr);
+
+    return vwport_main(static_cast<int>(arg_storage.size()), c_argv.data());
+}
+
+#endif /* __ANDROID__ */

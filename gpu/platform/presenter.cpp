@@ -37,8 +37,13 @@ namespace Platform {
 namespace {
 
 constexpr u32 InFlight = 2;
-// The frame image is BGRA whatever the swapchain uses: frame dumps (tools/uo_raw2png.py) read BGRA.
+// On desktop the frame image is BGRA so frame dumps (tools/uo_raw2png.py) read BGRA.
+// On Android/Adreno RGBA8 is universally supported for color attachment + transfer src + blit.
+#ifdef __ANDROID__
+constexpr VkFormat FrameFormat = VK_FORMAT_R8G8B8A8_UNORM;
+#else
 constexpr VkFormat FrameFormat = VK_FORMAT_B8G8R8A8_UNORM;
+#endif
 constexpr VkFormat PassFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr VkImageSubresourceRange Color{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
@@ -55,6 +60,25 @@ void Check(VkResult r, const char* what) {
 }
 
 PFN_vkCmdPushDescriptorSetKHR PushDescriptorSet;
+VkDescriptorPool current_desc_pool{};
+
+void BindPassDescriptors(VkCommandBuffer cmd, VkPipelineBindPoint bind_point, VkPipelineLayout layout,
+                         VkDescriptorSetLayout set_layout, u32 count, const VkWriteDescriptorSet* writes) {
+    if (vk.push_descriptor && PushDescriptorSet) {
+        PushDescriptorSet(cmd, bind_point, layout, 0, count, writes);
+        return;
+    }
+    const VkDescriptorSetAllocateInfo alloc{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                            .descriptorPool = current_desc_pool,
+                                            .descriptorSetCount = 1,
+                                            .pSetLayouts = &set_layout};
+    VkDescriptorSet set{};
+    Check(vkAllocateDescriptorSets(vk.device, &alloc, &set), "presenter descriptor set");
+    std::vector<VkWriteDescriptorSet> patched(writes, writes + count);
+    for (auto& w : patched) w.dstSet = set;
+    vkUpdateDescriptorSets(vk.device, count, patched.data(), 0, nullptr);
+    vkCmdBindDescriptorSets(cmd, bind_point, layout, 0, 1, &set, 0, nullptr);
+}
 
 struct Image {
     VkImage image{};
@@ -194,7 +218,7 @@ public:
                                         VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         const VkDescriptorSetLayoutCreateInfo set_info{
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-            .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+            .flags = vk.push_descriptor ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0u,
             .bindingCount = u32(bindings.size()),
             .pBindings = bindings.data()};
         Check(vkCreateDescriptorSetLayout(vk.device, &set_info, nullptr, &set_layout), "anime4k set layout");
@@ -261,7 +285,7 @@ private:
                 ++n;
             }
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, model.pipelines[i]);
-            PushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, n, writes.data());
+            BindPassDescriptors(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, set_layout, n, writes.data());
             vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(linear_io), &linear_io);
             vkCmdDispatch(cmd, (width + 7) / 8, (height + 7) / 8, 1);
             MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
@@ -315,7 +339,7 @@ public:
         }};
         const VkDescriptorSetLayoutCreateInfo set_info{
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-            .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+            .flags = vk.push_descriptor ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0u,
             .bindingCount = u32(bindings.size()),
             .pBindings = bindings.data()};
         Check(vkCreateDescriptorSetLayout(vk.device, &set_info, nullptr, &set_layout), "fsr set layout");
@@ -384,7 +408,7 @@ private:
                                                 Write(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &infos[1]),
                                                 Write(2, VK_DESCRIPTOR_TYPE_SAMPLER, &infos[2])};
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-        PushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 3, writes);
+        BindPassDescriptors(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, set_layout, 3, writes);
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(c), &c);
         vkCmdDispatch(cmd, x, y, 1);
     }
@@ -410,7 +434,7 @@ public:
                                                    VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
         const VkDescriptorSetLayoutCreateInfo set_info{
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-            .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+            .flags = vk.push_descriptor ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0u,
             .bindingCount = 1,
             .pBindings = &binding};
         Check(vkCreateDescriptorSetLayout(vk.device, &set_info, nullptr, &set_layout), "present set layout");
@@ -497,7 +521,7 @@ public:
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
         vkCmdSetViewport(cmd, 0, 1, &viewport);
         vkCmdSetScissor(cmd, 0, 1, &scissor);
-        PushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &write);
+        BindPassDescriptors(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, set_layout, 1, &write);
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(settings), &settings);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRendering(cmd);
@@ -649,6 +673,7 @@ struct Slot {
     VkCommandBuffer cmd;
     VkFence done;
     VkSemaphore acquired;
+    VkDescriptorPool desc_pool;
 };
 std::array<Slot, InFlight> slots;
 u32 slot_index;
@@ -821,6 +846,10 @@ void Show(VkImage image, u32 width, u32 height, DisplayFormat format, bool draw,
 
     const VkCommandBuffer cmd = slot.cmd;
     vkResetCommandBuffer(cmd, 0);
+    if (slot.desc_pool) {
+        vkResetDescriptorPool(vk.device, slot.desc_pool, 0);
+        current_desc_pool = slot.desc_pool;
+    }
     const VkCommandBufferBeginInfo begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                          .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     vkBeginCommandBuffer(cmd, &begin);
@@ -922,8 +951,10 @@ void Show(VkImage image, u32 width, u32 height, DisplayFormat format, bool draw,
 } // namespace
 
 void PresenterInit() {
-    PushDescriptorSet = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(
-        vkGetDeviceProcAddr(vk.device, "vkCmdPushDescriptorSetKHR"));
+    if (vk.push_descriptor) {
+        PushDescriptorSet = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(
+            vkGetDeviceProcAddr(vk.device, "vkCmdPushDescriptorSetKHR"));
+    }
     swapchain.ChooseFormat();
     swapchain.ChooseMode();
     swapchain.Create(u32(std::max(window->GetWidth(), 1)), u32(std::max(window->GetHeight(), 1)));
@@ -942,6 +973,18 @@ void PresenterInit() {
         Check(vkCreateFence(vk.device, &fence_info, nullptr, &slot.done), "fence");
         const VkSemaphoreCreateInfo semaphore_info{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         Check(vkCreateSemaphore(vk.device, &semaphore_info, nullptr, &slot.acquired), "semaphore");
+        if (!vk.push_descriptor) {
+            const VkDescriptorPoolSize sizes[] = {
+                {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 128},
+                {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 64},
+                {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32},
+            };
+            const VkDescriptorPoolCreateInfo dp_info{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                                                     .maxSets = 64,
+                                                     .poolSizeCount = 3,
+                                                     .pPoolSizes = sizes};
+            Check(vkCreateDescriptorPool(vk.device, &dp_info, nullptr, &slot.desc_pool), "presenter descriptor pool");
+        }
     }
     anime4k.Create();
     fsr.Create();

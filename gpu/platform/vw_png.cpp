@@ -4,10 +4,12 @@
 #include <cstdio>
 #include <cstring>
 
+#ifndef VW_NO_FFMPEG
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libswscale/swscale.h>
 }
+#endif
 
 namespace VwPng {
 
@@ -17,6 +19,10 @@ constexpr int kMaxSide = 4096; // save icons are 228x128; anything far larger is
 
 bool DecodeRgba(const unsigned char* data, size_t size, Image& out) {
     out = {};
+#ifdef VW_NO_FFMPEG
+    (void)data; (void)size;
+    return false;
+#else
     if (!data || !size || size > 64u << 20) {
         return false;
     }
@@ -55,6 +61,7 @@ bool DecodeRgba(const unsigned char* data, size_t size, Image& out) {
         out = {};
     }
     return ok;
+#endif
 }
 
 bool LoadRgba(const char* path, Image& out) {

@@ -14,6 +14,7 @@
 #include "native_gfx.h"
 #include "native_gnm.h"
 #include "runtime.h"
+#include "guest_cpu.h"
 
 /* The native renderer owns the frame: the hooks record and do not run the game's own graphics
  * code, so the command buffers it submits keep only what the hooks do not cover
@@ -127,9 +128,11 @@ static void emit_words(NativeList *list, uint32_t op, const uint32_t *words, uns
     X(0x3ede0,  fill,          void, (uint64_t unused, void *c, uint64_t address, int words, const uint32_t *value, int values), (unused, c, address, words, value, values)) \
     X(0x20df20, detile,        int,  (void *out, const void *in, const void *tiling, const uint32_t *region, uint32_t pitch, uint32_t slice_pitch), (out, in, tiling, region, pitch, slice_pitch))
 
+#if defined(GUEST_CPU_NATIVE)
 #define X(at, name, ret, params, args) static ret (ABI *game_##name) params;
 GFX_FUNCTIONS(X)
 #undef X
+#endif
 
 static NativeList *of_lcue(void *lcue) { return list_of((uint64_t)(uintptr_t)lcue - LCUE_OFFSET); }
 static NativeList *of_context(void *context) { return list_of((uint64_t)(uintptr_t)context); }
@@ -571,6 +574,7 @@ static void submit_list(void *c, int flip) {
     }
     native_render_frame(lists);
 }
+#if defined(GUEST_CPU_NATIVE)
 static ABI int hook_submit(void *c, uint64_t workload) {
     submit_list(c, 0);
     return game_submit(c, workload);
@@ -589,8 +593,10 @@ static ABI int hook_submit_flip(uint64_t workload, uint32_t handle, uint32_t buf
     submit_list(c, 1);
     return game_submit_flip(workload, handle, buffer, flip, arg, c);
 }
+#endif
 
 /* ---- Installation ---- */
+#if defined(GUEST_CPU_NATIVE)
 /* Every hooked function starts with push rbp; mov rbp, rsp; push <register>. */
 static unsigned prologue_bytes(const unsigned char *code) {
     static const unsigned char frame[4] = {0x55, 0x48, 0x89, 0xe5};
@@ -641,3 +647,101 @@ int native_gfx_install(unsigned char *image, unsigned char *stubs, size_t stub_b
     printf("Native: renderer (experimental), %d graphics library entries hooked\n", COUNT);
     return 1;
 }
+#else
+/* ARM64 AOT hook-slot dispatch: no x86-64 code patching required. */
+static uint32_t arm64_hook_ret(GuestRegsEx *r) {
+    uint64_t ret_addr = 0;
+    memcpy(&ret_addr, (const void *)(uintptr_t)r->gpr[GUEST_RSP], sizeof(ret_addr));
+    r->gpr[GUEST_RSP] += 8;
+    r->rip = ret_addr;
+    return GUEST_HOOK_RETURN;
+}
+static float arm64_xmm_f32(const GuestRegsEx *r, int idx) {
+    float v = 0.0f;
+    memcpy(&v, r->ymm[idx], sizeof(v));
+    return v;
+}
+enum {
+    H_TARGET_MASK, H_BLEND, H_CB_CONTROL, H_DEPTH_CONTROL, H_DEPTH_CLEAR, H_DB_RENDER,
+    H_DEPTH_TARGET, H_TARGET, H_PRIM_TYPE, H_INDEX_SIZE, H_DRAW_INDEX, H_DISPATCH,
+    H_SCISSOR, H_CLIP, H_PRIM_SETUP, H_VIEWPORT, H_TEXTURES, H_BUFFERS, H_SAMPLERS,
+    H_CONSTANTS, H_RW_BUFFERS, H_VERTEX_BUFFERS, H_VS, H_PS, H_CS, H_SUBMIT,
+    H_SUBMIT_FLIP, H_FILL, H_DETILE
+};
+static uint32_t arm64_gfx_hook(void *ctx, GuestRegsEx *r) {
+    const int id = (int)(intptr_t)ctx;
+    void *a0 = (void *)(uintptr_t)r->gpr[GUEST_RDI];
+    uint64_t a1 = r->gpr[GUEST_RSI], a2 = r->gpr[GUEST_RDX], a3 = r->gpr[GUEST_RCX];
+    uint64_t a4 = r->gpr[GUEST_R8], a5 = r->gpr[GUEST_R9];
+    switch (id) {
+    case H_TARGET_MASK:    hook_target_mask(a0, (uint32_t)a1); return arm64_hook_ret(r);
+    case H_BLEND:          hook_blend(a0, (int)a1, (uint32_t)a2); return arm64_hook_ret(r);
+    case H_CB_CONTROL:     hook_cb_control(a0, (uint32_t)a1, (uint32_t)a2); return arm64_hook_ret(r);
+    case H_DEPTH_CONTROL:  hook_depth_control(a0, (uint32_t)a1); return arm64_hook_ret(r);
+    case H_DEPTH_CLEAR:    hook_depth_clear(a0, arm64_xmm_f32(r, 0)); return arm64_hook_ret(r);
+    case H_DB_RENDER:      hook_db_render(a0, (uint32_t)a1); return arm64_hook_ret(r);
+    case H_DEPTH_TARGET:   hook_depth_target(a0, (const void *)(uintptr_t)a1); return arm64_hook_ret(r);
+    case H_TARGET:         hook_target(a0, (uint32_t)a1, (const void *)(uintptr_t)a2); return arm64_hook_ret(r);
+    case H_PRIM_TYPE:      hook_prim_type(a0, (uint32_t)a1); return arm64_hook_ret(r);
+    case H_INDEX_SIZE:     hook_index_size(a0, (uint32_t)a1, (uint32_t)a2); return arm64_hook_ret(r);
+    case H_DRAW_INDEX:     hook_draw_index(a0, (uint32_t)a1, (const void *)(uintptr_t)a2, (int)a3); return arm64_hook_ret(r);
+    case H_DISPATCH:       hook_dispatch(a0, (uint32_t)a1, (uint32_t)a2, (uint32_t)a3, (int)a4); return arm64_hook_ret(r);
+    case H_SCISSOR:        hook_scissor(a0, (uint32_t)a1, (int)a2, (uint32_t)a3, (int)a4); return arm64_hook_ret(r);
+    case H_CLIP:           hook_clip(a0, (uint32_t)a1); return arm64_hook_ret(r);
+    case H_PRIM_SETUP:     hook_prim_setup(a0, (uint32_t)a1); return arm64_hook_ret(r);
+    case H_VIEWPORT:       hook_viewport(a0, (uint32_t)a1, (uint32_t)a2, (int)a3, (int)a4, arm64_xmm_f32(r, 0), arm64_xmm_f32(r, 1)); return arm64_hook_ret(r);
+    case H_TEXTURES:       hook_textures(a0, (uint32_t)a1, (uint32_t)a2, (const void *)(uintptr_t)a3); return arm64_hook_ret(r);
+    case H_BUFFERS:        hook_buffers(a0, (uint32_t)a1, (uint32_t)a2, (const void *)(uintptr_t)a3); return arm64_hook_ret(r);
+    case H_SAMPLERS:       hook_samplers(a0, a1, (uint32_t)a2, (const void *)(uintptr_t)a3); return arm64_hook_ret(r);
+    case H_CONSTANTS:      hook_constants(a0, (uint32_t)a1, (uint32_t)a2, (const void *)(uintptr_t)a3); return arm64_hook_ret(r);
+    case H_RW_BUFFERS:     hook_rw_buffers(a0, a1, (uint32_t)a2, (const void *)(uintptr_t)a3); return arm64_hook_ret(r);
+    case H_VERTEX_BUFFERS: hook_vertex_buffers(a0, (uint32_t)a1, (uint32_t)a2, (int)a3, (const void *)(uintptr_t)a4); return arm64_hook_ret(r);
+    case H_VS:             hook_vs(a0, (const void *)(uintptr_t)a1, a2, a3, (void *)(uintptr_t)a4); return arm64_hook_ret(r);
+    case H_PS:             hook_ps(a0, (const void *)(uintptr_t)a1, (void *)(uintptr_t)a2); return arm64_hook_ret(r);
+    case H_CS:             hook_cs(a0, (const void *)(uintptr_t)a1, (void *)(uintptr_t)a2); return arm64_hook_ret(r);
+    case H_SUBMIT:         submit_list(a0, 0); return GUEST_HOOK_CONTINUE;
+    case H_SUBMIT_FLIP:    submit_list((void *)(uintptr_t)a5, 1); return GUEST_HOOK_CONTINUE;
+    case H_FILL:           hook_fill((uint64_t)(uintptr_t)a0, (void *)(uintptr_t)a1, a2, (int)a3, (const uint32_t *)(uintptr_t)a4, (int)a5); return arm64_hook_ret(r);
+    case H_DETILE: {
+        const uint32_t *region = (const uint32_t *)(uintptr_t)a3;
+        if (region && region[2] == 0 && region[5] == 1 &&
+            native_target_read(a1, a0, region[0], region[1], region[3], region[4], (uint32_t)a4)) {
+            r->gpr[GUEST_RAX] = 0;
+            return arm64_hook_ret(r);
+        }
+        return GUEST_HOOK_CONTINUE;
+    }
+    default: return GUEST_HOOK_CONTINUE;
+    }
+}
+
+int native_gfx_install(unsigned char *image, unsigned char *stubs, size_t stub_bytes, uint32_t (*address)(uint32_t)) {
+    (void)stubs; (void)stub_bytes;
+    static const struct { uint32_t at; int id; } table[] = {
+        {0x2146d0, H_TARGET_MASK}, {0x214730, H_BLEND}, {0x2147a0, H_CB_CONTROL},
+        {0x214810, H_DEPTH_CONTROL}, {0x214870, H_DEPTH_CLEAR}, {0x215a50, H_DB_RENDER},
+        {0x214ac0, H_DEPTH_TARGET}, {0x218ae0, H_TARGET}, {0x214de0, H_PRIM_TYPE},
+        {0x2150b0, H_INDEX_SIZE}, {0x214e50, H_DRAW_INDEX}, {0x214ed0, H_DISPATCH},
+        {0x215960, H_SCISSOR}, {0x215ab0, H_CLIP}, {0x215b10, H_PRIM_SETUP},
+        {0x21c1f0, H_VIEWPORT}, {0x218bf0, H_TEXTURES}, {0x218df0, H_BUFFERS},
+        {0x218fe0, H_SAMPLERS}, {0x2191b0, H_CONSTANTS}, {0x2193a0, H_RW_BUFFERS},
+        {0x219580, H_VERTEX_BUFFERS}, {0x2199b0, H_VS}, {0x219b50, H_PS},
+        {0x219d00, H_CS}, {0x21be90, H_SUBMIT}, {0x21c050, H_SUBMIT_FLIP},
+        {0x3ede0, H_FILL}, {0x20df20, H_DETILE}
+    };
+    enum { COUNT = sizeof(table) / sizeof(*table) };
+    if (!native_render_init()) {
+        printf("Native: the renderer did not start\n");
+        return 0;
+    }
+    for (int i = 0; i < COUNT; ++i) {
+        const uint32_t off = address(table[i].at);
+        if (!off || !guest_cpu_hook_slot((uintptr_t)(image + off), 1, arm64_gfx_hook, (void *)(intptr_t)table[i].id)) {
+            printf("Native: failed to register ARM64 hook slot for 0x%x (mapped 0x%x)\n", table[i].at, off);
+            return 0;
+        }
+    }
+    printf("Native: renderer (ARM64 AOT hook slots), %d graphics library entries hooked\n", COUNT);
+    return 1;
+}
+#endif

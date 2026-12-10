@@ -89,6 +89,8 @@ int native_present_image(uint64_t address, void **image, uint32_t *width, uint32
 /* Destroys any cached VkImageViews the presenter holds for a native present image before the
  * native renderer destroys that VkImage (e.g. on display resolution change). */
 void vwgpu_presenter_drop_image(uint64_t vk_image);
+/* Presents the current overlay / last frame (used by Android setup mode before VideoOut opens). */
+void vwgpu_present_frame(void);
 #ifdef __cplusplus
 }
 #endif

@@ -13,6 +13,27 @@
 #include "platform.h"
 #include "sdl_window.h"
 
+#ifdef __ANDROID__
+#include <cctype>
+extern "C" PFN_vkGetInstanceProcAddr vw_android_custom_vk_proc_addr(void) __attribute__((weak));
+
+static PFN_vkCmdBeginRendering pfn_vkCmdBeginRendering = nullptr;
+static PFN_vkCmdEndRendering pfn_vkCmdEndRendering = nullptr;
+static PFN_vkCmdPipelineBarrier2 pfn_vkCmdPipelineBarrier2 = nullptr;
+
+extern "C" {
+VKAPI_ATTR void VKAPI_CALL vkCmdBeginRendering(VkCommandBuffer cmd, const VkRenderingInfo* info) {
+    pfn_vkCmdBeginRendering(cmd, info);
+}
+VKAPI_ATTR void VKAPI_CALL vkCmdEndRendering(VkCommandBuffer cmd) {
+    pfn_vkCmdEndRendering(cmd);
+}
+VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier2(VkCommandBuffer cmd, const VkDependencyInfo* info) {
+    pfn_vkCmdPipelineBarrier2(cmd, info);
+}
+} // extern "C"
+#endif
+
 namespace Platform {
 
 Vulkan vk;
@@ -21,6 +42,48 @@ Frontend::WindowSDL* window;
 
 namespace {
 VkPhysicalDeviceMemoryProperties memory_properties;
+
+#ifdef __ANDROID__
+bool ContainsCaseInsensitive(const char* haystack, const char* needle) {
+    if (!haystack || !needle) return false;
+    const size_t nlen = std::strlen(needle);
+    for (; *haystack; ++haystack) {
+        size_t i = 0;
+        while (i < nlen && haystack[i] &&
+               std::tolower(static_cast<unsigned char>(haystack[i])) ==
+                   std::tolower(static_cast<unsigned char>(needle[i]))) {
+            ++i;
+        }
+        if (i == nlen) return true;
+    }
+    return false;
+}
+
+bool IsSupportedAndroidGpu(const VkPhysicalDeviceProperties& p) {
+    // Snapdragon Adreno GPUs (Qualcomm vendorID 0x5143, or Mesa Turnip / Freedreno driver).
+    if (p.vendorID == 0x5143u || ContainsCaseInsensitive(p.deviceName, "adreno") ||
+        ContainsCaseInsensitive(p.deviceName, "turnip") || ContainsCaseInsensitive(p.deviceName, "freedreno")) {
+        return true;
+    }
+    // Allow Android Emulator GPUs (SwiftShader / ANGLE / Lavapipe / Goldfish) for PC testing.
+    const char* allow_emu = std::getenv("VW_ANDROID_ALLOW_EMULATOR");
+    const bool emu_allowed = (!allow_emu || allow_emu[0] != '0');
+    if (emu_allowed && (ContainsCaseInsensitive(p.deviceName, "swiftshader") ||
+                        ContainsCaseInsensitive(p.deviceName, "llvmpipe") ||
+                        ContainsCaseInsensitive(p.deviceName, "lavapipe") ||
+                        ContainsCaseInsensitive(p.deviceName, "emulator") ||
+                        ContainsCaseInsensitive(p.deviceName, "goldfish") ||
+                        ContainsCaseInsensitive(p.deviceName, "angle") ||
+                        ContainsCaseInsensitive(p.deviceName, "radeon") ||
+                        ContainsCaseInsensitive(p.deviceName, "geforce") ||
+                        ContainsCaseInsensitive(p.deviceName, "virtio"))) {
+        std::printf("Vulkan: allowing Android Emulator GPU '%s' (vendor 0x%04x) for testing\n",
+                    p.deviceName, p.vendorID);
+        return true;
+    }
+    return false;
+}
+#endif
 
 bool HasExtension(VkPhysicalDevice gpu, const char* name) {
     u32 count = 0;
@@ -110,26 +173,79 @@ bool CreateVulkan(Frontend::WindowSDL& w) {
     vk.physical = gpus[chosen];
     VkPhysicalDeviceProperties properties;
     vkGetPhysicalDeviceProperties(vk.physical, &properties);
+#ifdef __ANDROID__
+    if (!IsSupportedAndroidGpu(properties)) {
+        std::printf("Vulkan: %s (vendor 0x%04x) is not a Snapdragon Adreno GPU; Mali/PowerVR GPUs are not supported\n",
+                    properties.deviceName, properties.vendorID);
+        return false;
+    }
+#endif
     vk.api_version = std::min<u32>(properties.apiVersion, VK_API_VERSION_1_3);
     vk.gpu_name = properties.deviceName;
     vkGetPhysicalDeviceMemoryProperties(vk.physical, &memory_properties);
 
-    // Every feature the GPU has, except robust buffer access.
+    // Query supported features and explicitly enable ONLY what vwport / native_vk.c actually use.
+    // Blindly echoing every queried feature back into vkCreateDevice triggers slow paths and
+    // driver validation issues on mobile Adreno/Turnip drivers.
+    VkPhysicalDeviceVulkan13Features avail13{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    VkPhysicalDeviceVulkan12Features avail12{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &avail13};
+    VkPhysicalDeviceVulkan11Features avail11{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &avail12};
+    VkPhysicalDeviceFeatures2 avail{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &avail11};
+    vkGetPhysicalDeviceFeatures2(vk.physical, &avail);
+
     VkPhysicalDeviceVulkan13Features f13{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    f13.synchronization2 = avail13.synchronization2;
+    f13.dynamicRendering = avail13.dynamicRendering;
+    f13.shaderDemoteToHelperInvocation = avail13.shaderDemoteToHelperInvocation;
+    f13.maintenance4 = avail13.maintenance4;
+
     VkPhysicalDeviceVulkan12Features f12{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &f13};
+    f12.bufferDeviceAddress = avail12.bufferDeviceAddress;
+    f12.runtimeDescriptorArray = avail12.runtimeDescriptorArray;
+    f12.shaderSampledImageArrayNonUniformIndexing = avail12.shaderSampledImageArrayNonUniformIndexing;
+    f12.descriptorBindingPartiallyBound = avail12.descriptorBindingPartiallyBound;
+    f12.descriptorBindingSampledImageUpdateAfterBind = avail12.descriptorBindingSampledImageUpdateAfterBind;
+    f12.descriptorBindingUpdateUnusedWhilePending = avail12.descriptorBindingUpdateUnusedWhilePending;
+    f12.descriptorIndexing = avail12.descriptorIndexing;
+    f12.samplerMirrorClampToEdge = avail12.samplerMirrorClampToEdge;
+    f12.scalarBlockLayout = avail12.scalarBlockLayout;
+    f12.timelineSemaphore = avail12.timelineSemaphore;
+    f12.hostQueryReset = avail12.hostQueryReset;
+    f12.shaderFloat16 = avail12.shaderFloat16;
+    f12.shaderInt8 = avail12.shaderInt8;
+    f12.storageBuffer8BitAccess = avail12.storageBuffer8BitAccess;
+    f12.uniformAndStorageBuffer8BitAccess = avail12.uniformAndStorageBuffer8BitAccess;
+
     VkPhysicalDeviceVulkan11Features f11{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &f12};
+    f11.storageBuffer16BitAccess = avail11.storageBuffer16BitAccess;
+    f11.uniformAndStorageBuffer16BitAccess = avail11.uniformAndStorageBuffer16BitAccess;
+
     VkPhysicalDeviceFeatures2 features{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f11};
-    vkGetPhysicalDeviceFeatures2(vk.physical, &features);
-    features.features.robustBufferAccess = VK_FALSE;
-    f12.bufferDeviceAddressCaptureReplay = VK_FALSE;
-    f13.robustImageAccess = VK_FALSE;
+    features.features.shaderInt64 = avail.features.shaderInt64;
+    features.features.shaderInt16 = avail.features.shaderInt16;
+    features.features.multiDrawIndirect = avail.features.multiDrawIndirect;
+    features.features.drawIndirectFirstInstance = avail.features.drawIndirectFirstInstance;
+    features.features.shaderSampledImageArrayDynamicIndexing = avail.features.shaderSampledImageArrayDynamicIndexing;
+    features.features.textureCompressionBC = avail.features.textureCompressionBC;
+    features.features.dualSrcBlend = avail.features.dualSrcBlend;
+    features.features.independentBlend = avail.features.independentBlend;
+    features.features.samplerAnisotropy = avail.features.samplerAnisotropy;
+    features.features.fragmentStoresAndAtomics = avail.features.fragmentStoresAndAtomics;
+    features.features.vertexPipelineStoresAndAtomics = avail.features.vertexPipelineStoresAndAtomics;
+    features.features.shaderStorageImageExtendedFormats = avail.features.shaderStorageImageExtendedFormats;
+    features.features.shaderClipDistance = avail.features.shaderClipDistance;
+    features.features.depthClamp = avail.features.depthClamp;
+    features.features.fillModeNonSolid = avail.features.fillModeNonSolid;
+    features.features.logicOp = avail.features.logicOp;
 
     std::vector<const char*> device_extensions{VK_KHR_SWAPCHAIN_EXTENSION_NAME};
-    if (!HasExtension(vk.physical, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) {
-        std::printf("Vulkan: %s has no %s\n", properties.deviceName, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
-        return false;
+    vk.push_descriptor = HasExtension(vk.physical, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+    if (vk.push_descriptor) {
+        device_extensions.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+    } else {
+        std::printf("Vulkan: %s has no %s; presenter using descriptor pool fallback\n",
+                    properties.deviceName, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
     }
-    device_extensions.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
     vk.memory_budget = HasExtension(vk.physical, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     if (vk.memory_budget) device_extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 
@@ -149,6 +265,27 @@ bool CreateVulkan(Frontend::WindowSDL& w) {
         return false;
     }
     vkGetDeviceQueue(vk.device, vk.family, 0, &vk.queue);
+#ifdef __ANDROID__
+    pfn_vkCmdBeginRendering = reinterpret_cast<PFN_vkCmdBeginRendering>(
+        vkGetDeviceProcAddr(vk.device, "vkCmdBeginRendering"));
+    if (!pfn_vkCmdBeginRendering)
+        pfn_vkCmdBeginRendering = reinterpret_cast<PFN_vkCmdBeginRendering>(
+            vkGetDeviceProcAddr(vk.device, "vkCmdBeginRenderingKHR"));
+    pfn_vkCmdEndRendering = reinterpret_cast<PFN_vkCmdEndRendering>(
+        vkGetDeviceProcAddr(vk.device, "vkCmdEndRendering"));
+    if (!pfn_vkCmdEndRendering)
+        pfn_vkCmdEndRendering = reinterpret_cast<PFN_vkCmdEndRendering>(
+            vkGetDeviceProcAddr(vk.device, "vkCmdEndRenderingKHR"));
+    pfn_vkCmdPipelineBarrier2 = reinterpret_cast<PFN_vkCmdPipelineBarrier2>(
+        vkGetDeviceProcAddr(vk.device, "vkCmdPipelineBarrier2"));
+    if (!pfn_vkCmdPipelineBarrier2)
+        pfn_vkCmdPipelineBarrier2 = reinterpret_cast<PFN_vkCmdPipelineBarrier2>(
+            vkGetDeviceProcAddr(vk.device, "vkCmdPipelineBarrier2KHR"));
+    if (!pfn_vkCmdBeginRendering || !pfn_vkCmdEndRendering || !pfn_vkCmdPipelineBarrier2) {
+        std::printf("Vulkan: driver lacks Vulkan 1.3 dynamic rendering / synchronization2 procs\n");
+        return false;
+    }
+#endif
     std::printf("Vulkan: %s, Vulkan %u.%u.%u\n", properties.deviceName, VK_API_VERSION_MAJOR(properties.apiVersion),
                 VK_API_VERSION_MINOR(properties.apiVersion), VK_API_VERSION_PATCH(properties.apiVersion));
     return true;
