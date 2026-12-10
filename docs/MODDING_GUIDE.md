@@ -73,6 +73,19 @@ python3 scripts/mod_tools.py inspect path/to/switch_mod.zip
 
 ### Managing Load Order & Toggling Mods
 
+**GUI Mod Manager (Windows & Linux):**
+
+```sh
+# From source:
+python3 scripts/mod_manager.py --mods-dir data/mods --config data/mods.json --game path/to/CUSA36381
+
+# Packaged builds:
+"Unicorn Overlord.exe" --mods
+./Unicorn-Overlord-x86_64.AppImage --mods
+```
+
+**CLI:**
+
 ```sh
 python3 scripts/mod_tools.py status  --mods-dir data/mods --config data/mods.json
 python3 scripts/mod_tools.py disable "Mod Name" --config data/mods.json
@@ -153,11 +166,23 @@ Edit the extracted `.asb`, `.otm`, `.mbs`, `.nnd`, etc. files in place inside yo
 You do **not** need to repack them into a `.CPK`—leaving them as loose files inside your mod
 folder makes your mod tiny, easy to inspect, and automatically compatible with other mods!
 
-#### Textures (`.ftx`)
+#### Textures (`.ftx` ↔ `.dds`)
 Inspect any `.ftx` file to check its platform, dimensions, and block format:
 
 ```sh
 python3 scripts/mod_tools.py ftx-info path/to/CharaImgADL.ftx
+```
+
+To edit a PS4 `.ftx` texture (BC1–BC7, including portraits, UI, and fonts) in GIMP, Paint.NET,
+Photoshop, or Krita, detile it losslessly to a DX10 `.dds` and retile it back using the vanilla
+PS4 `.ftx` as template:
+
+```sh
+# 1. Export vanilla PS4 .ftx -> lossless DX10 .dds
+python3 scripts/mod_tools.py ftx-to-dds CharaImgADL.ftx CharaImgADL.dds
+
+# 2. Edit CharaImgADL.dds and save as BC7/BC4 DDS, then pack back to PS4 .ftx
+python3 scripts/mod_tools.py dds-to-ftx CharaImgADL.dds vanilla/CharaImgADL.ftx "data/mods/My Mod/CharaImg/CharaImgADL.ftx"
 ```
 
 If you are converting a Switch `.ftx` texture manually against a PS4 template:
@@ -166,9 +191,20 @@ If you are converting a Switch `.ftx` texture manually against a PS4 template:
 python3 scripts/ftx.py switch_texture.ftx ps4_template.ftx out_ps4.ftx
 ```
 
-#### Code Patches (`patches/*.xml` — PS4 x86-64 `eboot.bin`)
-To modify executable behavior (where Switch mods use `exefs/*.ips` or `.pchtxt`), create a
-shadPS4/GoldHEN XML patch file in `data/patches/`:
+#### Code Patches (`patches/*.xml`) & Built-In Native Gameplay Hooks
+To scaffold a shadPS4/GoldHEN XML code patch for PS4 x86-64 `eboot.bin`:
+
+```sh
+python3 scripts/mod_tools.py new-patch "My Code Mod" --patches-dir data/patches --author "YourName"
+```
+
+To see built-in PS4 native gameplay hooks (such as *Imperfect Battle Preview*, *Hide Battle
+Forecast*, *Battle Timer Freeze*, and *Unlock True Zenoiran*) that a mod can activate via
+`mod.json` `native_env`:
+
+```sh
+python3 scripts/mod_tools.py hooks
+```
 
 ```xml
 <?xml version="1.0" encoding="utf-8"?>

@@ -23,6 +23,18 @@ GNF_HEADER = 0x100
 # GNF data formats: bytes per 4x4 block.
 BLOCK_BYTES = {35: 8, 36: 16, 37: 16, 38: 8, 39: 16, 40: 16, 41: 16}
 FORMAT_NAMES = {35: 'BC1', 36: 'BC2', 37: 'BC3', 38: 'BC4', 39: 'BC5', 40: 'BC6H', 41: 'BC7'}
+# GNF data format -> DXGI_FORMAT for DDS DX10 header (UNORM / UF16).
+GNF_TO_DXGI = {35: 71, 36: 74, 37: 77, 38: 80, 39: 83, 40: 95, 41: 98}
+DXGI_TO_GNF = {
+    71: 35, 72: 35,  # BC1_UNORM / BC1_UNORM_SRGB
+    74: 36, 75: 36,  # BC2_UNORM / BC2_UNORM_SRGB
+    77: 37, 78: 37,  # BC3_UNORM / BC3_UNORM_SRGB
+    80: 38, 81: 38,  # BC4_UNORM / BC4_SNORM
+    83: 39, 84: 39,  # BC5_UNORM / BC5_SNORM
+    95: 40, 96: 40,  # BC6H_UF16 / BC6H_SF16
+    98: 41, 99: 41,  # BC7_UNORM / BC7_UNORM_SRGB
+}
+FOURCC_TO_GNF = {b'DXT1': 35, b'DXT3': 36, b'DXT5': 37, b'ATI1': 38, b'BC4U': 38, b'ATI2': 39, b'BC5U': 39}
 
 
 def is_switch(data):
@@ -148,6 +160,120 @@ def convert(switch, template):
         value = struct.unpack_from('<I', header, at)[0]
         if value >= old:
             struct.pack_into('<I', header, at, value - old + size)
+    return bytes(header) + bytes(out) + template[gnf + GNF_HEADER + old:]
+
+
+def ps4_to_dds(ps4_data):
+    """Detile a PS4 GNF FTEX texture (tile mode 13, BC1-BC7) into a standard DX10 DDS file
+    for lossless editing in GIMP, Paint.NET, Photoshop, or Krita."""
+    if not is_ps4(ps4_data) or len(ps4_data) < FTEX_HEADER + GNF_HEADER:
+        raise ValueError('not a PS4 FTEX')
+    gnf = FTEX_HEADER
+    words = struct.unpack_from('<8I', ps4_data, gnf + 0x10)
+    data_format = (words[1] >> 20) & 0x3F
+    bpe = BLOCK_BYTES.get(data_format)
+    dxgi = GNF_TO_DXGI.get(data_format)
+    if not bpe or not dxgi:
+        raise ValueError(f'GNF data format {data_format} is not a supported BCn block format')
+    tile_mode = (words[3] >> 20) & 0x1F
+    if tile_mode != 13:
+        raise ValueError(f'unsupported GNF tile mode {tile_mode} (expected 13)')
+    width = (words[2] & 0x3FFF) + 1
+    height = ((words[2] >> 14) & 0x3FFF) + 1
+    bw, bh = (width + 3) // 4, (height + 3) // 4
+    padded_bw = (bw + 7) & ~7
+    padded_bh = (bh + 7) & ~7
+    tiled_size = padded_bw * padded_bh * bpe
+    src_off = gnf + GNF_HEADER
+    if src_off + tiled_size > len(ps4_data):
+        raise ValueError(f'PS4 FTEX payload too small for {width}x{height} ({tiled_size} bytes)')
+    src = memoryview(ps4_data)[src_off:src_off + tiled_size]
+
+    linear = bytearray(bw * bh * bpe)
+    micro_row = padded_bw >> 3
+    for y in range(bh):
+        row_dst = y * bw * bpe
+        for x in range(bw):
+            s = (((y >> 3) * micro_row + (x >> 3)) * 64 + _morton(x & 7, y & 7)) * bpe
+            d = row_dst + x * bpe
+            linear[d:d + bpe] = src[s:s + bpe]
+
+    # Build 128-byte DDS header + 20-byte DX10 extended header.
+    dds_hdr = bytearray(128)
+    dds_hdr[0:4] = b'DDS '
+    struct.pack_into('<IIIIIII', dds_hdr, 4,
+                     124,           # dwSize
+                     0x00081007,    # DDSD_CAPS|HEIGHT|WIDTH|PIXELFORMAT|LINEARSIZE
+                     height,
+                     width,
+                     len(linear),   # dwPitchOrLinearSize
+                     0,             # dwDepth
+                     1)             # dwMipMapCount
+    # DDS_PIXELFORMAT at offset 76 (32 bytes): DX10 fourCC
+    struct.pack_into('<II4s', dds_hdr, 76, 32, 0x4, b'DX10')
+    struct.pack_into('<I', dds_hdr, 108, 0x1000)  # DDSCAPS_TEXTURE
+    dx10_hdr = struct.pack('<IIIII', dxgi, 3, 0, 1, 0)  # D3D10_RESOURCE_DIMENSION_TEXTURE2D
+    return bytes(dds_hdr) + dx10_hdr + bytes(linear)
+
+
+def dds_to_ps4(dds_data, template):
+    """Retile a linear BC1-BC7 DDS file (DX10 or legacy FourCC) into a PS4 GNF FTEX texture
+    (tile mode 13) using `template` (the vanilla PS4 `.ftx`) for FTEX/GNF metadata."""
+    if dds_data[:4] != b'DDS ' or len(dds_data) < 128:
+        raise ValueError('not a DDS file')
+    if not is_ps4(template) or len(template) < FTEX_HEADER + GNF_HEADER:
+        raise ValueError('template is not a PS4 FTEX')
+    height, width = struct.unpack_from('<II', dds_data, 12)
+    fourcc = dds_data[84:88]
+    if fourcc == b'DX10':
+        if len(dds_data) < 148:
+            raise ValueError('truncated DDS DX10 header')
+        dxgi = struct.unpack_from('<I', dds_data, 128)[0]
+        data_format = DXGI_TO_GNF.get(dxgi)
+        if not data_format:
+            raise ValueError(f'unsupported DXGI format {dxgi}')
+        pixel_off = 148
+    else:
+        data_format = FOURCC_TO_GNF.get(fourcc)
+        if not data_format:
+            raise ValueError(f'unsupported DDS FourCC {fourcc!r}')
+        pixel_off = 128
+
+    bpe = BLOCK_BYTES[data_format]
+    bw, bh = (width + 3) // 4, (height + 3) // 4
+    linear_size = bw * bh * bpe
+    if pixel_off + linear_size > len(dds_data):
+        raise ValueError(f'DDS payload too small for {width}x{height} ({linear_size} bytes)')
+    src = memoryview(dds_data)[pixel_off:pixel_off + linear_size]
+
+    gnf = FTEX_HEADER
+    words = list(struct.unpack_from('<8I', template, gnf + 0x10))
+    if (words[3] >> 20) & 0x1F != 13:
+        raise ValueError('template is not in tile mode 13')
+
+    padded_bw = (bw + 7) & ~7
+    padded_bh = (bh + 7) & ~7
+    tiled_size = padded_bw * padded_bh * bpe
+    out = bytearray(tiled_size)
+    micro_row = padded_bw >> 3
+    for y in range(bh):
+        row_src = y * bw * bpe
+        for x in range(bw):
+            s = row_src + x * bpe
+            d = (((y >> 3) * micro_row + (x >> 3)) * 64 + _morton(x & 7, y & 7)) * bpe
+            out[d:d + bpe] = src[s:s + bpe]
+
+    old = words[7]
+    words[1] = (words[1] & ~(0x3F << 20)) | (data_format << 20)
+    words[2] = (words[2] & ~0xFFFFFFF) | (width - 1) | ((height - 1) << 14)
+    words[4] = (words[4] & ~(0x3FFF << 13)) | ((padded_bw * 4 - 1) << 13)  # pitch
+    words[7] = tiled_size
+    header = bytearray(template[:gnf + GNF_HEADER])
+    struct.pack_into('<8I', header, gnf + 0x10, *words)
+    for at in (0x04, 0x44, 0x84, gnf + 0x0C):
+        value = struct.unpack_from('<I', header, at)[0]
+        if value >= old:
+            struct.pack_into('<I', header, at, value - old + tiled_size)
     return bytes(header) + bytes(out) + template[gnf + GNF_HEADER + old:]
 
 

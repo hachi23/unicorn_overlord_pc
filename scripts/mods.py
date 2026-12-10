@@ -49,36 +49,65 @@ def game_names(game):
                                           *merge.get('data_folders', ()))})
 
 
-def content_root(folder, names):
-    """Where a mod's files are: the folder (or its app0/, or a Switch romfs/ /
-    atmosphere/contents/<TitleID>/romfs/ layout) when it holds some of the game's top-level
-    `names`, else the same inside its only subfolder (an archive extracted into a folder of its
-    name); None when there is no such layout."""
+def content_roots(folder, names):
+    """All content root directories inside `folder` (usually 1, or multiple when a Switch
+    emulator bundle ships multiple `<TitleID>/<mod>/romfs/` sub-mods)."""
     folder = Path(folder)
     if not folder.is_dir():
-        return None
+        return []
     for base in (folder, child(folder, 'app0')):
         if base.is_dir() and any(e.name.casefold() in names for e in base.iterdir()):
-            return base
+            return [base]
     layout = switch_mods.find_switch_layout(folder)
-    if layout.romfs and layout.romfs.is_dir():
-        if any(e.name.casefold() in names for e in layout.romfs.iterdir()):
-            return layout.romfs
+    matched = [r for r in layout.romfs_dirs
+               if r.is_dir() and any(e.name.casefold() in names for e in r.iterdir())]
+    if matched:
+        return matched
     entries = [e for e in folder.iterdir() if not e.name.startswith('.')]
     folders = [e for e in entries if e.is_dir()]
     if len(folders) == 1 and not [e for e in entries if e.is_file() and
                                   e.suffix.casefold() not in ('.txt', '.md', '.jpg', '.jpeg', '.png',
                                                               '.ini', '.json', '.url', '.pdf')]:
-        return content_root(folders[0], names)
-    return None
+        return content_roots(folders[0], names)
+    return []
+
+
+def content_root(folder, names):
+    """Where a mod's files are: the folder (or its app0/, or a Switch romfs/ /
+    atmosphere/contents/<TitleID>/romfs/ layout) when it holds some of the game's top-level
+    `names`, else the same inside its only subfolder (an archive extracted into a folder of its
+    name); None when there is no such layout."""
+    roots = content_roots(folder, names)
+    return roots[0] if roots else None
+
+
+def _has_native_env_manifest(folder):
+    manifest = Path(folder) / 'mod.json'
+    if not manifest.is_file():
+        return False
+    try:
+        meta = json.loads(manifest.read_text(encoding='utf-8'))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return isinstance(meta.get('native_env'), dict) and bool(meta['native_env'])
+
+
+def is_mod_folder(folder, names):
+    """True if `folder` has game files, Switch exefs patches, or a `mod.json` with `native_env`."""
+    if content_roots(folder, names):
+        return True
+    if switch_mods.find_switch_layout(folder).exefs_dirs:
+        return True
+    return _has_native_env_manifest(folder)
 
 
 def discover(root, names):
-    """Named mods: folders of `root` with an accepted layout (content_root)."""
+    """Named mods: folders of `root` with an accepted layout (content_root, Switch exefs, or
+    `mod.json` with `native_env`)."""
     root = Path(root)
     if not root.is_dir():
         return []
-    return sorted((p.name for p in root.iterdir() if p.is_dir() and content_root(p, names)),
+    return sorted((p.name for p in root.iterdir() if p.is_dir() and is_mod_folder(p, names)),
                   key=lambda name: (name.casefold(), name))
 
 
@@ -102,28 +131,29 @@ def selected(root, config, names):
 def mod_files(folder, names):
     """(game path, source) of every file a mod replaces or adds under the game's top-level
     `names`."""
-    root = content_root(folder, names)
-    if not root:
+    roots = content_roots(folder, names)
+    if not roots:
         raise ValueError(f'{folder}: expected some of the game folder\'s files or folders inside the mod')
-    root = root.resolve()
-    for directory, folders, files in os.walk(root, followlinks=False):
-        directory = Path(directory)
-        for name in [*folders, *files]:
-            if (directory / name).is_symlink():
-                raise ValueError(f'Mod symlinks are unsupported: {directory / name}')
-        for name in sorted(files):
-            source = directory / name
-            relative = source.relative_to(root)
-            # Readme/metadata stay outside the mounted game. Executable patches use the patch
-            # compiler (patches.py), with address validation.
-            top = relative.parts[0].casefold()
-            if top in SYSTEM:
-                raise ValueError(f'Executable/system replacement is unsupported: {source}')
-            if top not in names:
-                continue
-            if not source.is_file():
-                raise ValueError(f'Not a regular mod file: {source}')
-            yield relative, source
+    for root in roots:
+        root = root.resolve()
+        for directory, folders, files in os.walk(root, followlinks=False):
+            directory = Path(directory)
+            for name in [*folders, *files]:
+                if (directory / name).is_symlink():
+                    raise ValueError(f'Mod symlinks are unsupported: {directory / name}')
+            for name in sorted(files):
+                source = directory / name
+                relative = source.relative_to(root)
+                # Readme/metadata stay outside the mounted game. Executable patches use the patch
+                # compiler (patches.py), with address validation.
+                top = relative.parts[0].casefold()
+                if top in SYSTEM:
+                    raise ValueError(f'Executable/system replacement is unsupported: {source}')
+                if top not in names:
+                    continue
+                if not source.is_file():
+                    raise ValueError(f'Not a regular mod file: {source}')
+                yield relative, source
 
 
 # Windows without the symlink privilege (Developer Mode off): directories become junctions
@@ -524,13 +554,15 @@ def english_text(path):
     return latin > sum(1 for b in text if 0xe0 <= b <= 0xef)
 
 
-def _data_cache_key(base_path, data_archives, data_loose):
+def _data_cache_key(base_path, data_archives, data_loose, mod_order=None):
     """Cache key for a merged UnicornPatch.CPK: base archive + all mod inputs in order."""
-    h = hashlib.sha256(b'vw-data-merge-v1\0')
+    h = hashlib.sha256(b'vw-data-merge-v2\0')
     def add_file(tag, path):
         st = Path(path).stat()
         h.update(f'{tag}\0{Path(path).resolve()}\0{st.st_size}\0{st.st_mtime_ns}\0'.encode())
     add_file('base', base_path)
+    if mod_order:
+        h.update(('order\0' + '\0'.join(mod_order) + '\0').encode())
     for mod, path in data_archives:
         add_file(f'arc:{mod}', path)
     for mod, rel, path in data_loose:
@@ -538,11 +570,13 @@ def _data_cache_key(base_path, data_archives, data_loose):
     return h.hexdigest()[:16]
 
 
-def merge_data_archive(overlay, merge, data_archives, data_loose, pictures=None, cache_dir=None):
+def merge_data_archive(overlay, merge, data_archives, data_loose, pictures=None, cache_dir=None, mod_order=None):
     """Merges Switch/PC data archives (UnicornPatch.CPK, Unicorn.CPK) and loose internal CPK
     files (Script/*.asb, OTM/*.otm, Chara/*, ...) into the overlay's merge['data_into'] archive
     (UnicornPatch.CPK, which the game mounts above Unicorn.CPK).
 
+    Applies mods strictly in `mod_order` (within a single mod: Unicorn.CPK, then UnicornPatch.CPK,
+    then loose files), so a later mod always overrides an earlier mod regardless of packaging.
     Switch NVT .ftx textures are automatically converted to PS4 GNF .ftx using `pictures`
     (unconvertible ones are skipped so the PS4 textures stay intact); PS4 GNF .ftx textures pass
     through unchanged. The merged archive is cached in `cache_dir` when provided."""
@@ -553,25 +587,32 @@ def merge_data_archive(overlay, merge, data_archives, data_loose, pictures=None,
     if not is_link(destination):
         return False
     base_path = link_target(destination)
-    mods = list(dict.fromkeys([m for m, _ in data_archives] + [m for m, _, _ in data_loose]))
+    if mod_order is not None:
+        active = {m for m, _ in data_archives} | {m for m, _, _ in data_loose}
+        mods = [m for m in dict.fromkeys(mod_order) if m in active]
+        for m in list(dict.fromkeys([m for m, _ in data_archives] + [m for m, _, _ in data_loose])):
+            if m not in mods:
+                mods.append(m)
+    else:
+        mods = list(dict.fromkeys([m for m, _ in data_archives] + [m for m, _, _ in data_loose]))
 
     # Within the same mod, merge Unicorn.CPK before UnicornPatch.CPK so patch always wins.
-    ordered_archives = []
-    i = 0
-    while i < len(data_archives):
-        mod_name = data_archives[i][0]
-        group = []
-        while i < len(data_archives) and data_archives[i][0] == mod_name:
-            group.append(data_archives[i])
-            i += 1
-        group.sort(key=lambda item: (1 if item[1].name.casefold() == target.casefold() else 0))
-        ordered_archives.extend(group)
-    data_archives = ordered_archives
+    archives_by_mod = {m: [] for m in mods}
+    for mod_name, path in data_archives:
+        archives_by_mod.setdefault(mod_name, []).append(path)
+    for mod_name in archives_by_mod:
+        archives_by_mod[mod_name].sort(
+            key=lambda p: (1 if p.name.casefold() == target.casefold() else 0))
+    loose_by_mod = {m: [] for m in mods}
+    for mod_name, rel, source in data_loose:
+        loose_by_mod.setdefault(mod_name, []).append((rel, source))
+    ordered_archives = [(m, p) for m in mods for p in archives_by_mod.get(m, ())]
+    ordered_loose = [(m, rel, src) for m in mods for rel, src in loose_by_mod.get(m, ())]
 
     cached_path = None
     if cache_dir is not None:
         cache_dir = Path(cache_dir)
-        key = _data_cache_key(base_path, data_archives, data_loose)
+        key = _data_cache_key(base_path, ordered_archives, ordered_loose, mods)
         cached_path = cache_dir / f'data-{key}.cpk'
         if cached_path.is_file():
             remove_link(destination)
@@ -587,49 +628,50 @@ def merge_data_archive(overlay, merge, data_archives, data_loose, pictures=None,
     memory = cpk.Memory()
     taken, converted, skipped = set(), 0, 0
 
-    for mod, path in data_archives:
-        archive = cpk.Archive(path)
-        for name in archive.files:
-            key = name.casefold()
-            spelling = files.get(key, (name,))[0]
+    for mod in mods:
+        for path in archives_by_mod.get(mod, ()):
+            archive = cpk.Archive(path)
+            for name in archive.files:
+                key = name.casefold()
+                spelling = files.get(key, (name,))[0]
+                if key.endswith(skip_exts):
+                    raw_stored = archive.read(name)
+                    try:
+                        is_sw = ftx.is_switch(cpk.crilayla(raw_stored))
+                    except ValueError:
+                        is_sw = False
+                    if is_sw:
+                        data = pictures(archive, name)
+                        if data is None:
+                            skipped += 1
+                            continue
+                        memory.add(spelling, data)
+                        files[key] = (spelling, memory, spelling)
+                        taken.add(key)
+                        converted += 1
+                        continue
+                files[key] = (spelling, archive, name)
+                taken.add(key)
+
+        for rel, source in loose_by_mod.get(mod, ()):
+            key = rel.casefold()
+            spelling = files.get(key, (rel,))[0]
+            raw_bytes = source.read_bytes()
             if key.endswith(skip_exts):
-                raw_stored = archive.read(name)
                 try:
-                    is_sw = ftx.is_switch(cpk.crilayla(raw_stored))
+                    is_sw = ftx.is_switch(cpk.crilayla(raw_bytes))
                 except ValueError:
                     is_sw = False
                 if is_sw:
-                    data = pictures(archive, name)
+                    data = pictures.convert_loose(spelling, raw_bytes)
                     if data is None:
                         skipped += 1
                         continue
-                    memory.add(spelling, data)
-                    files[key] = (spelling, memory, spelling)
-                    taken.add(key)
+                    raw_bytes = data
                     converted += 1
-                    continue
-            files[key] = (spelling, archive, name)
+            memory.add(spelling, raw_bytes)
+            files[key] = (spelling, memory, spelling)
             taken.add(key)
-
-    for mod, rel, source in data_loose:
-        key = rel.casefold()
-        spelling = files.get(key, (rel,))[0]
-        raw_bytes = source.read_bytes()
-        if key.endswith(skip_exts):
-            try:
-                is_sw = ftx.is_switch(cpk.crilayla(raw_bytes))
-            except ValueError:
-                is_sw = False
-            if is_sw:
-                data = pictures.convert_loose(spelling, raw_bytes)
-                if data is None:
-                    skipped += 1
-                    continue
-                raw_bytes = data
-                converted += 1
-        memory.add(spelling, raw_bytes)
-        files[key] = (spelling, memory, spelling)
-        taken.add(key)
 
     remove_link(destination)
     entries = {name: (archive, original) for name, archive, original in files.values()}
@@ -774,9 +816,16 @@ def build_overlay(game, out, mods, languages=None, text_language=None):
     data_loose = []
     owners = {}
     slot_sources = language_files(languages, merge.get('slots', {}).values())
+    TRANSLATED_ENV.clear()
+    mod_order = [name for name, _ in mods]
     for name, root in mods:
         count = 0
-        for patch in switch_mods.discover_exefs_patches(root):
+        layout = switch_mods.find_switch_layout(root)
+        for cf in layout.cheat_files:
+            print(f'Mods: {name}: Switch Atmosphere cheat file {cf.name} '
+                  f'(ARM64 memory codes — not supported on PS4)', file=sys.stderr)
+        exefs_patches = switch_mods.discover_exefs_patches(root)
+        for patch in exefs_patches:
             tr = switch_mods.match_known_exefs(patch)
             if tr:
                 TRANSLATED_ENV.update(tr['env'])
@@ -787,6 +836,7 @@ def build_overlay(game, out, mods, languages=None, text_language=None):
                       f'({patch.fmt}, Build ID {patch.build_id}, {len(patch.entries)} writes) '
                       f'cannot run directly on the PS4 x86-64 executable (romfs files still apply)',
                       file=sys.stderr)
+        has_native_env = False
         manifest = Path(root) / 'mod.json'
         if manifest.is_file():
             try:
@@ -795,8 +845,12 @@ def build_overlay(game, out, mods, languages=None, text_language=None):
                     for k, v in meta['native_env'].items():
                         if isinstance(k, str) and isinstance(v, str):
                             TRANSLATED_ENV[k] = v
+                            has_native_env = True
             except (OSError, json.JSONDecodeError):
                 pass
+        if not content_roots(root, names) and (exefs_patches or has_native_env):
+            print(f'Mods: {name}: 0 files', file=sys.stderr)
+            continue
         for relative, source in mod_files(root, names):
             top = relative.name.casefold() if len(relative.parts) == 1 else None
             if top in merged:  # also into the Chinese archives, as before the slots
@@ -889,7 +943,8 @@ def build_overlay(game, out, mods, languages=None, text_language=None):
         pictures = Pictures(overlay, merge, out / 'switch_textures')
         data_cache_hit = False
         if data_archives or data_loose:
-            data_cache_hit = merge_data_archive(overlay, merge, data_archives, data_loose, pictures, out / 'mod_cache')
+            data_cache_hit = merge_data_archive(
+                overlay, merge, data_archives, data_loose, pictures, out / 'mod_cache', mod_order=mod_order)
         if archives or loose:
             merge_archives(overlay, merge, archives, loose, pictures)
         if slot_sources:

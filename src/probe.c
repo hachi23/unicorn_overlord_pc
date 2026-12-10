@@ -10,6 +10,7 @@
 #include "unicorn_build.h"
 #include "unicorn_true_zenoiran.h"
 #include "unicorn_battle_preview.h"
+#include "unicorn_battle_timer.h"
 #include "unicorn_render_scale.h"
 #include "unicorn_ultrawide.h"
 #include "unicorn_button_icons.h"
@@ -397,8 +398,8 @@ static float render_scale_setting(void) {
 }
 
 /* VW_ASPECT_RATIO, else aspect_ratio= in vw.ini (the menu's "Aspect ratio", applied on
- * restart): "16:9" (the default), "21:9" (64:27, 2560x1080), "32:9" or any "W:H". Never
- * below 16:9. */
+ * restart): "16:9" (the default), "16:10" (Steam Deck / WUXGA, Vert+), "21:9" (64:27, 2560x1080),
+ * "32:9" or any "W:H" between 4:3 and 4:1. */
 static float aspect_ratio_setting(void) {
     char value[64];
     startup_setting("VW_ASPECT_RATIO", "aspect_ratio", value, sizeof(value));
@@ -406,7 +407,12 @@ static float aspect_ratio_setting(void) {
     if (!strcmp(value, "21:9")) w = 64.0f, h = 27.0f;
     else if (sscanf(value, "%f:%f", &w, &h) != 2) w = 16.0f, h = 9.0f;
     const float ratio = w > 0.0f && h > 0.0f ? w / h : 0.0f;
-    return ratio > 16.0f / 9.0f + 0.001f && ratio <= 4.0f ? ratio : 16.0f / 9.0f;
+    if (ratio >= 1.25f && ratio <= 4.0f) {
+        if (ratio > 16.0f / 9.0f - 0.001f && ratio < 16.0f / 9.0f + 0.001f)
+            return 16.0f / 9.0f;
+        return ratio;
+    }
+    return 16.0f / 9.0f;
 }
 
 /* Unicorn Overlord: the CUSA36381 builds the code changes know (src/unicorn_build.h), from
@@ -437,8 +443,14 @@ static int unicorn_render_size(const char *app0, uint32_t *width, uint32_t *heig
     if (scale > 2.0f) scale = 2.0f;
     const float aspect = aspect_ratio_setting();
     if (scale > 0.999f && scale < 1.001f && aspect == 16.0f / 9.0f) return 0;
-    *height = (uint32_t)(1080.0f * scale + 0.5f) & ~1u;
-    *width = (uint32_t)((float)*height * aspect + 0.5f) & ~1u;
+    if (aspect < 16.0f / 9.0f - 0.001f) {
+        /* Vert+ (e.g. 16:10): keep 1920*scale width (720p -> 1280x800, native -> 1920x1200). */
+        *width = (uint32_t)(1920.0f * scale + 0.5f) & ~1u;
+        *height = (uint32_t)((float)*width / aspect + 0.5f) & ~1u;
+    } else {
+        *height = (uint32_t)(1080.0f * scale + 0.5f) & ~1u;
+        *width = (uint32_t)((float)*height * aspect + 0.5f) & ~1u;
+    }
     return 1;
 }
 
@@ -492,6 +504,10 @@ static void prepare_unicorn_render_scale(const char *app0, uint64_t size) {
         width = (height * 16 / 9) & ~1u;
         printf("Aspect ratio: unavailable (code signature); the game renders at 16:9\n");
         if (width == 1920 && height == 1080) return;
+    } else if (width * 9 < height * 16 && !unicorn_vertplus_signature_match(image, size)) {
+        height = (width * 9 / 16) & ~1u;
+        printf("Aspect ratio: unavailable (code signature); the game renders at 16:9\n");
+        if (width == 1920 && height == 1080) return;
     }
     render_width = width;
     render_height = height;
@@ -536,7 +552,14 @@ static void install_unicorn_render_scale(void) {
         if (!unicorn_ultrawide_apply(image, width, height, values))
             printf("Aspect ratio: unavailable (no memory in reach); the image is stretched\n");
         else
-            printf("Aspect ratio: %.3f (%ux%u), experimental\n", (double)width / height, width, height);
+            printf("Aspect ratio: %.3f (%ux%u, Hor+), experimental\n", (double)width / height, width, height);
+        protect(values, page_size, 4);
+    } else if (width * 9 < height * 16) {
+        float *values = allocate(page_size);
+        if (!unicorn_vertplus_apply(image, width, height, values))
+            printf("Aspect ratio: unavailable (no memory in reach); the image is stretched\n");
+        else
+            printf("Aspect ratio: %.3f (%ux%u, Vert+), experimental\n", (double)width / height, width, height);
         protect(values, page_size, 4);
     }
     if (map_limit_ready && (width > 2880 || height > 1620)) {
@@ -780,18 +803,39 @@ static void install_unicorn_text_language(const char *app0) {
     if (language >= 1 && language <= 5) text_fit_disable();
 }
 
-/* Imperfect Battle Preview: 5-run averaged forecast (port of melisand.re, #128). */
+/* Battle Preview: Exact / Imperfect (5-run average) / Hidden (ports of melisand.re, #128). */
 static void install_unicorn_battle_preview(const char *app0, uint64_t image_size) {
     if (!unicorn_known_build(app0)) return;
     const uint32_t finish_off = unicorn_address(UNICORN_BATTLE_PREVIEW_FINISH_OFFSET);
     const uint32_t seed_off = unicorn_address(UNICORN_BATTLE_PREVIEW_SEED_OFFSET);
     if (!finish_off || !seed_off) return;
     unsigned char *stub = allocate(page_size);
-    const int enabled = vwgpu_imperfect_battle_preview();
-    if (unicorn_battle_preview_patch(image, image_size, finish_off, seed_off, stub, (uint32_t)enabled)) {
+    const int mode = vwgpu_imperfect_battle_preview();
+    if (unicorn_battle_preview_patch(image, image_size, finish_off, seed_off, stub, (uint32_t)mode)) {
+        const int hidden_sites = unicorn_battle_preview_patch_hide(
+            image, image_size,
+            unicorn_address(UNICORN_BATTLE_FORECAST_ST_OFFSET),
+            unicorn_address(UNICORN_BATTLE_FORECAST_FL_OFFSET),
+            unicorn_address(UNICORN_BATTLE_FORECAST_ST2_OFFSET),
+            stub + 256);
         protect(stub, page_size, 5);
         vwgpu_register_battle_preview_slot(&unicorn_battle_preview_mode);
-        if (enabled) printf("Battle preview: imperfect (5-run average, #128)\n");
+        if (mode == 1) printf("Battle preview: imperfect (5-run average, #128)\n");
+        else if (mode == 2 && hidden_sites > 0) printf("Battle preview: hidden (%d UI sites, #128)\n", hidden_sites);
+    }
+}
+
+/* Battle Timer Freeze: pause in-stage countdown clock (port of melisand.re, #128). */
+static void install_unicorn_battle_timer(const char *app0, uint64_t image_size) {
+    if (!unicorn_known_build(app0)) return;
+    const uint32_t check_off = unicorn_address(UNICORN_BATTLE_TIMER_CHECK_OFFSET);
+    if (!check_off) return;
+    unsigned char *stub = allocate(page_size);
+    const int freeze = vwgpu_battle_timer_freeze();
+    if (unicorn_battle_timer_patch(image, image_size, check_off, stub, (uint32_t)freeze)) {
+        protect(stub, page_size, 5);
+        vwgpu_register_battle_timer_slot(&unicorn_battle_timer_freeze);
+        if (freeze) printf("Battle timer: frozen (#128)\n");
     }
 }
 
@@ -1148,6 +1192,7 @@ int main(int argc, char **argv) {
     install_unicorn_text_language(app0);
     if (gpu_enabled) install_unicorn_true_zenoiran(app0, size);
     if (gpu_enabled) install_unicorn_battle_preview(app0, size);
+    if (gpu_enabled) install_unicorn_battle_timer(app0, size);
     re_watch_start(image);
     if (unicorn_known_build(app0)) install_unicorn_mouse(image, size);
 #ifdef _WIN32

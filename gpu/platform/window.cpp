@@ -16,9 +16,9 @@ namespace Frontend {
 // The Window size setting on this display at the game's aspect ratio, fitted to the display's
 // usable area with a margin for the title bar and frame.
 static VwGraphics::Size WindowedSizeFor(SDL_DisplayID display, int window_size) {
-    static constexpr int aspects[][2] = {{16, 9}, {64, 27}, {32, 9}};
+    static constexpr int aspects[][2] = {{16, 9}, {64, 27}, {32, 9}, {16, 10}};
     const VwSettings::Values& s = VwSettings::Get();
-    const int a = s.startup_aspect_ratio >= 0 && s.startup_aspect_ratio < 3 ? s.startup_aspect_ratio : 0;
+    const int a = s.startup_aspect_ratio >= 0 && s.startup_aspect_ratio < 4 ? s.startup_aspect_ratio : 0;
     SDL_Rect usable{};
     if (!display || !SDL_GetDisplayUsableBounds(display, &usable)) usable = {};
     return VwGraphics::WindowedSize(window_size, aspects[a][0], aspects[a][1], usable.w * 95 / 100,

@@ -65,6 +65,45 @@ int main(void) {
     }
     assert(!unicorn_ultrawide_signature_match(image, SIZE)); /* patched once only */
     free(image);
+
+    /* Vert+ (16:10 Steam Deck 1280x800 / WUXGA 1920x1200, #130): 1920x1080 -> 1920x1200. */
+    unsigned char *vimg = calloc(1, SIZE + 64);
+    assert(vimg);
+    float *vvals = (float *)(vimg + SIZE);
+    static const unsigned char ortho_y_op[7] = {0xc7, 0x84, 0x24, 0x94, 0x01, 0x00, 0x00};
+    memcpy(vimg + UNICORN_VERTPLUS_ORTHO_Y_IMM - 7, ortho_y_op, 7);
+    const uint32_t ortho_1080 = UNICORN_VERTPLUS_ORTHO_1080;
+    memcpy(vimg + UNICORN_VERTPLUS_ORTHO_Y_IMM, &ortho_1080, 4);
+    put_float(vimg, unicorn_ultrawide_aspect, 9.0f / 16.0f);
+    for (unsigned i = 0; i < 8; ++i) put_float(vimg, unicorn_ultrawide_quad + 4 * i, quad[i]);
+    for (unsigned i = 0; i < 4; ++i) put_float(vimg, unicorn_ultrawide_rect + 4 * i, rect[i]);
+    for (unsigned i = 0; i < 2; ++i) {
+        put_float(vimg, unicorn_ultrawide_fill[i], i ? 960.0f : -960.0f);
+        put_float(vimg, unicorn_ultrawide_fill[i] + 4, i ? 540.0f : -540.0f);
+    }
+    for (unsigned i = 0; i < UNICORN_VERTPLUS_LOADS; ++i) {
+        const uint32_t at = unicorn_vertplus_loads[i].at;
+        const unsigned char op[4] = {0xc5, 0xfa, 0x10, 0x05};
+        memcpy(vimg + at, op, 4);
+        const int32_t disp = (int32_t)(unicorn_vertplus_loads[i].target - (at + 8));
+        memcpy(vimg + at + 4, &disp, 4);
+    }
+    assert(unicorn_vertplus_signature_match(vimg, SIZE));
+    assert(unicorn_vertplus_apply(vimg, 1280, 800, vvals));
+    assert(get_float(vimg, UNICORN_VERTPLUS_ORTHO_Y_IMM) == -2.0f / 1200.0f);
+    assert(get_float(vimg, unicorn_ultrawide_aspect) == 800.0f / 1280.0f);
+    assert(get_float(vimg, unicorn_ultrawide_quad) == -960.0f && get_float(vimg, unicorn_ultrawide_quad + 4) == -600.0f);
+    assert(get_float(vimg, unicorn_ultrawide_quad + 20) == 600.0f && get_float(vimg, unicorn_ultrawide_quad + 28) == 600.0f);
+    assert(get_float(vimg, unicorn_ultrawide_rect + 4) == -600.0f && get_float(vimg, unicorn_ultrawide_rect + 12) == 600.0f);
+    assert(get_float(vimg, unicorn_ultrawide_fill[0] + 4) == -600.0f && get_float(vimg, unicorn_ultrawide_fill[1] + 4) == 600.0f);
+    for (unsigned i = 0; i < UNICORN_VERTPLUS_LOADS; ++i) {
+        const uint32_t at = unicorn_vertplus_loads[i].at;
+        const float *read = (const float *)(vimg + at + 8 + unicorn_ultrawide_disp(vimg, at));
+        assert(*read == 1200.0f);
+    }
+    assert(!unicorn_vertplus_signature_match(vimg, SIZE));
+    free(vimg);
+
     puts("ultrawide: ok");
     return 0;
 }

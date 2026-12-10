@@ -100,8 +100,10 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.fps_limit = VwGraphics::ParseFpsLimit(i);
     } else if (key == "unlock_true_zenoiran") {
         v.unlock_true_zenoiran = i != 0;
-    } else if (key == "imperfect_battle_preview") {
-        v.imperfect_battle_preview = i != 0;
+    } else if (key == "imperfect_battle_preview" || key == "battle_preview") {
+        v.battle_preview = std::clamp(i, 0, 2);
+    } else if (key == "battle_timer_freeze") {
+        v.battle_timer_freeze = i != 0;
     } else {
         std::scoped_lock lock{text_mutex};
         extras[key] = value;
@@ -150,8 +152,10 @@ void Load() {
     const std::pair<const char*, const char*> env_keys[] = {
         {"VW_FSR1", "fsr1"}, {"VW_ANIME4K", "anime4k"}, {"VW_RCAS", "rcas"},
         {"VW_STICK_DEAD_ZONE", "stick_dead_zone"}, {"VW_VSYNC", "vsync"},
+        {"VW_ASPECT_RATIO", "aspect_ratio"},
         {"VW_UNLOCK_TRUE_ZENOIRAN", "unlock_true_zenoiran"},
-        {"VW_BATTLE_PREVIEW", "imperfect_battle_preview"},
+        {"VW_BATTLE_PREVIEW", "battle_preview"},
+        {"VW_BATTLE_TIMER_FREEZE", "battle_timer_freeze"},
     };
     for (const auto& [env, key] : env_keys) {
         if (const char* value = std::getenv(env); value && value[0]) {
@@ -160,6 +164,7 @@ void Load() {
     }
     SyncTrueZenoiran();
     SyncBattlePreview();
+    SyncBattleTimer();
     v.startup_render_resolution = v.render_resolution;
     v.startup_aspect_ratio = v.aspect_ratio;
     v.startup_text_language = v.text_language;
@@ -215,12 +220,14 @@ void Save() {
                                                         int(VwGraphics::TextLanguages.size()) - 1)]
                      .data(),
                  int(v.restart_unconfirmed.load()), v.stick_dead_zone.load());
-    std::fprintf(file, "renderer=%s\nunlock_true_zenoiran=%d\nimperfect_battle_preview=%d\n",
+    std::fprintf(file, "renderer=%s\nunlock_true_zenoiran=%d\nbattle_preview=%d\nbattle_timer_freeze=%d\n",
                  v.renderer.load() == 1 ? "shadps4" : "native",
                  int(v.unlock_true_zenoiran.load()),
-                 int(v.imperfect_battle_preview.load()));
+                 v.battle_preview.load(),
+                 int(v.battle_timer_freeze.load()));
     SyncTrueZenoiran();
     SyncBattlePreview();
+    SyncBattleTimer();
     {
         std::scoped_lock lock{text_mutex};
         for (const char* key : TextKeys) {
@@ -263,7 +270,7 @@ constexpr const char* ResolutionNames[] = {"1080p (native)", "720p", "900p", "18
                                            "4K (supersampling)"};
 constexpr const char* IconKeys[] = {"auto", "playstation", "xbox", "nintendo"};
 constexpr const char* IconNames[] = {"Auto", "PlayStation", "Xbox", "Nintendo"};
-constexpr const char* AspectNames[] = {"16:9", "21:9 (ultrawide)", "32:9 (super ultrawide)"};
+constexpr const char* AspectNames[] = {"16:9", "21:9 (ultrawide)", "32:9 (super ultrawide)", "16:10 (Steam Deck)"};
 static_assert(std::size(ResolutionNames) == G::Resolutions.size());
 static_assert(std::size(AspectNames) == G::AspectRatios.size());
 
@@ -310,6 +317,7 @@ int IconIndex() {
 
 static std::atomic<uint32_t*> true_zenoiran_slot{nullptr};
 static std::atomic<uint32_t*> battle_preview_slot{nullptr};
+static std::atomic<uint32_t*> battle_timer_slot{nullptr};
 
 namespace VwSettings {
 void SyncTrueZenoiran() {
@@ -320,7 +328,14 @@ void SyncTrueZenoiran() {
 }
 void SyncBattlePreview() {
     if (uint32_t* slot = battle_preview_slot.load(std::memory_order_acquire)) {
-        const uint32_t val = Get().imperfect_battle_preview.load(std::memory_order_relaxed) ? 1u : 0u;
+        const int mode = Get().battle_preview.load(std::memory_order_relaxed);
+        const uint32_t val = (mode >= 0 && mode <= 2) ? uint32_t(mode) : 0u;
+        __atomic_store_n(slot, val, __ATOMIC_RELEASE);
+    }
+}
+void SyncBattleTimer() {
+    if (uint32_t* slot = battle_timer_slot.load(std::memory_order_acquire)) {
+        const uint32_t val = Get().battle_timer_freeze.load(std::memory_order_relaxed) ? 1u : 0u;
         __atomic_store_n(slot, val, __ATOMIC_RELEASE);
     }
 }
@@ -340,12 +355,21 @@ extern "C" void vwgpu_register_true_zenoiran_slot(uint32_t* slot) {
 }
 
 extern "C" int vwgpu_imperfect_battle_preview(void) {
-    return VwSettings::Get().imperfect_battle_preview.load() ? 1 : 0;
+    return VwSettings::Get().battle_preview.load();
 }
 
 extern "C" void vwgpu_register_battle_preview_slot(uint32_t* slot) {
     battle_preview_slot.store(slot, std::memory_order_release);
     VwSettings::SyncBattlePreview();
+}
+
+extern "C" int vwgpu_battle_timer_freeze(void) {
+    return VwSettings::Get().battle_timer_freeze.load() ? 1 : 0;
+}
+
+extern "C" void vwgpu_register_battle_timer_slot(uint32_t* slot) {
+    battle_timer_slot.store(slot, std::memory_order_release);
+    VwSettings::SyncBattleTimer();
 }
 
 extern "C" int vwgpu_setting_rows(const VwgpuSettingRow** rows) {

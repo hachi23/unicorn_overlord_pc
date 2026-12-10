@@ -102,9 +102,77 @@ static void test_patch_signature_and_trampoline_emission(void) {
     munmap(mem, total);
 }
 
+typedef int (*hide_check_fn)(unsigned char *battle);
+
+static void test_hide_battle_forecast_execution(void) {
+    const size_t total = 0x2000;
+    unsigned char *mem = mmap(NULL, total, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(mem != MAP_FAILED);
+
+    /* Wrapper 1 (rax-based, like UcUI_StBattleForecast @ 0x98bc8d):
+     *   mov rax, rdi                         (48 89 f8)
+     *   test byte ptr [rax + 0x1a424], 8     (f6 80 24 a4 01 00 08) <- patched
+     *   setne al; movzx eax, al; ret         (0f 95 c0 0f b6 c0 c3)
+     */
+    const uint32_t fn1_off = 0x100;
+    const uint32_t site1 = fn1_off + 3;
+    static const unsigned char w1[] = {
+        0x48, 0x89, 0xf8,
+        0xf6, 0x80, 0x24, 0xa4, 0x01, 0x00, 0x08,
+        0x0f, 0x95, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3,
+    };
+    memcpy(mem + fn1_off, w1, sizeof(w1));
+
+    /* Wrapper 2 (rbx-based, like UcUI_FlBattleForecast @ 0x98f1a1):
+     *   push rbx; mov rbx, rdi               (53 48 89 fb)
+     *   test byte ptr [rbx + 0x1a424], 8     (f6 83 24 a4 01 00 08) <- patched
+     *   setne al; movzx eax, al; pop rbx; ret(0f 95 c0 0f b6 c0 5b c3)
+     */
+    const uint32_t fn2_off = 0x180;
+    const uint32_t site2 = fn2_off + 4;
+    static const unsigned char w2[] = {
+        0x53, 0x48, 0x89, 0xfb,
+        0xf6, 0x83, 0x24, 0xa4, 0x01, 0x00, 0x08,
+        0x0f, 0x95, 0xc0, 0x0f, 0xb6, 0xc0, 0x5b, 0xc3,
+    };
+    memcpy(mem + fn2_off, w2, sizeof(w2));
+
+    unsigned char *stub = mem + 0x1000;
+    int patched = unicorn_battle_preview_patch_hide(mem, 0x1000, site1, site2, 0, stub);
+    assert(patched == 2);
+    assert(mprotect(mem, total, PROT_READ | PROT_EXEC) == 0);
+
+    unsigned char *battle = calloc(1, 0x1a500);
+    assert(battle != NULL);
+    battle[UNICORN_BATTLE_FLAGS_DONE_BYTE] = UNICORN_BATTLE_FLAGS_DONE_BIT;
+
+    hide_check_fn check_rax = (hide_check_fn)(uintptr_t)(mem + fn1_off);
+    hide_check_fn check_rbx = (hide_check_fn)(uintptr_t)(mem + fn2_off);
+
+    /* Mode 0 (Exact) & Mode 1 (Imperfect): DONE bit visible (returns 1). */
+    __atomic_store_n(&unicorn_battle_preview_mode, 0u, __ATOMIC_RELEASE);
+    assert(check_rax(battle) == 1 && check_rbx(battle) == 1);
+    __atomic_store_n(&unicorn_battle_preview_mode, 1u, __ATOMIC_RELEASE);
+    assert(check_rax(battle) == 1 && check_rbx(battle) == 1);
+
+    /* Mode 2 (Hidden): forecast suppressed (returns 0 even when DONE bit is set). */
+    __atomic_store_n(&unicorn_battle_preview_mode, 2u, __ATOMIC_RELEASE);
+    assert(check_rax(battle) == 0 && check_rbx(battle) == 0);
+
+    /* Mode 0 with DONE bit clear: returns 0. */
+    battle[UNICORN_BATTLE_FLAGS_DONE_BYTE] = 0;
+    __atomic_store_n(&unicorn_battle_preview_mode, 0u, __ATOMIC_RELEASE);
+    assert(check_rax(battle) == 0 && check_rbx(battle) == 0);
+
+    free(battle);
+    munmap(mem, total);
+}
+
 int main(void) {
     test_five_run_average_and_seed_xor();
     test_patch_signature_and_trampoline_emission();
+    test_hide_battle_forecast_execution();
     printf("test_battle_preview: OK\n");
     return 0;
 }

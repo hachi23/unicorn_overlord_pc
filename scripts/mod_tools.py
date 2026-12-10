@@ -8,6 +8,10 @@ Commands:
   extract      Extract vanilla files from game CPKs into a mod folder (CRILAYLA-decompressed)
   export-text  Export the game's text sheets as editable UTF-8 JSON into MsgSheet/
   ftx-info     Inspect a .ftx texture (Switch NVT vs PS4 GNF, dimensions, format)
+  ftx-to-dds   Detile a PS4 GNF .ftx texture to a lossless DX10 .dds for editing
+  dds-to-ftx   Retile an edited .dds texture back to PS4 GNF .ftx using a template
+  new-patch    Scaffold a shadPS4/GoldHEN XML code patch for PS4 eboot.bin
+  hooks        List built-in PS4 native gameplay hooks usable via mod.json native_env
   inspect      Inspect a Switch or PC mod folder or .zip archive
   import       Import and convert a Switch or PC mod (folder or .zip) into mods/
   validate     Lint a mod folder (layout, JSON sheets, CPKs, Switch .ftx, exefs)
@@ -70,6 +74,78 @@ def _open_game_archives(game_dir, archive_name=None):
     if not ordered:
         raise ValueError(f'No UnicornPatch.CPK or Unicorn.CPK found in {game_dir}')
     return ordered
+
+
+# Built-in PS4 native gameplay hooks that mods can activate via `mod.json` `native_env`.
+NATIVE_HOOKS = (
+    {
+        'env': 'VW_UNLOCK_TRUE_ZENOIRAN',
+        'values': '1',
+        'name': 'Unlock True Zenoiran difficulty',
+        'description': 'Offer True Zenoiran at the New Game difficulty prompt without a cleared save.',
+    },
+    {
+        'env': 'VW_BATTLE_PREVIEW',
+        'values': '1 (Imperfect 5-run avg) | 2 (Hidden / blind)',
+        'name': 'Battle Preview mode (melisand.re port)',
+        'description': '1 = average 5 preview simulations with different RNG seeds; 2 = hide battle forecast.',
+    },
+    {
+        'env': 'VW_BATTLE_TIMER_FREEZE',
+        'values': '1',
+        'name': 'Battle Timer Freeze (melisand.re port)',
+        'description': 'Freeze the in-stage battle countdown clock while keeping other game timers intact.',
+    },
+)
+
+
+def cmd_new_patch(name, patches_dir, author='', app_ver='01.04', title_id='CUSA36381'):
+    """Scaffold a shadPS4/GoldHEN XML code patch template in `patches_dir`."""
+    if not name or '/' in name or '\\' in name or name in ('.', '..'):
+        raise ValueError(f'Invalid patch name: {name!r}')
+    patches_dir = Path(patches_dir)
+    patches_dir.mkdir(parents=True, exist_ok=True)
+    slug = ''.join(c if c.isalnum() or c in ('-', '_') else '_' for c in name).strip('_') or 'patch'
+    dest = patches_dir / f'{slug}.xml'
+    if dest.exists():
+        raise ValueError(f'Patch file already exists: {dest}')
+    xml = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<Patch>\n'
+        f'  <TitleID><ID>{title_id}</ID></TitleID>\n'
+        f'  <Metadata Title="Unicorn Overlord" Name="{name}" Author="{author or "YourName"}"\n'
+        f'            AppVer="{app_ver}" AppElf="eboot.bin" isEnabled="true">\n'
+        '    <!-- Addresses are PS4 virtual addresses (eboot base 0x400000 + file/vaddr offset).\n'
+        '         Supported Line Type values: bytes, bytes16, bytes32, bytes64, float32, float64, utf8, utf16. -->\n'
+        '    <PatchList>\n'
+        '      <!-- Example: <Line Type="bytes" Address="0x009ADEDF" Value="05"/> -->\n'
+        '    </PatchList>\n'
+        '  </Metadata>\n'
+        '</Patch>\n'
+    )
+    dest.write_text(xml, encoding='utf-8')
+    return dest
+
+
+def cmd_ftx_to_dds(src_ftx, out_dds):
+    """Detile a PS4 GNF .ftx (raw or CRILAYLA-compressed) to a lossless DX10 .dds file."""
+    raw = cpk.crilayla(Path(src_ftx).read_bytes())
+    dds = ftx.ps4_to_dds(raw)
+    out_dds = Path(out_dds)
+    out_dds.parent.mkdir(parents=True, exist_ok=True)
+    out_dds.write_bytes(dds)
+    return out_dds, ftx.info(raw)
+
+
+def cmd_dds_to_ftx(src_dds, template_ftx, out_ftx):
+    """Retile a linear BC1-BC7 .dds file into a PS4 GNF .ftx using `template_ftx`."""
+    dds = Path(src_dds).read_bytes()
+    tpl = cpk.crilayla(Path(template_ftx).read_bytes())
+    ps4 = ftx.dds_to_ps4(dds, tpl)
+    out_ftx = Path(out_ftx)
+    out_ftx.parent.mkdir(parents=True, exist_ok=True)
+    out_ftx.write_bytes(ps4)
+    return out_ftx, ftx.info(ps4)
 
 
 def cmd_new(name, mods_dir, author='', description='', version='0.1.0', template='basic'):
@@ -206,30 +282,46 @@ def cmd_validate(mod_dir, game_dir=None):
                 'warnings': [], 'stats': stats}
 
     # Check manifest if present
+    has_native_env = False
     manifest_path = mod_dir / 'mod.json'
     if manifest_path.is_file():
         try:
             meta = json.loads(manifest_path.read_text(encoding='utf-8'))
             if not isinstance(meta, dict):
                 errors.append('mod.json must be a JSON object')
+            elif 'native_env' in meta:
+                if not isinstance(meta['native_env'], dict) or not all(
+                    isinstance(k, str) and isinstance(v, str) for k, v in meta['native_env'].items()
+                ):
+                    errors.append('mod.json: native_env must map string env vars to string values')
+                elif meta['native_env']:
+                    has_native_env = True
         except json.JSONDecodeError as exc:
             errors.append(f'mod.json: invalid JSON ({exc})')
 
     sw_layout = switch_mods.find_switch_layout(mod_dir)
+    for cf in sw_layout.cheat_files:
+        warnings.append(f'Switch Atmosphere cheat file {cf.name} (ARM64 memory codes — not supported on PS4)')
     exefs = switch_mods.discover_exefs_patches(mod_dir)
     stats['exefs_patches'] = len(exefs)
     for patch in exefs:
-        warnings.append(
-            f'Switch ARM64 exefs patch {patch.path.name} ({patch.fmt}, Build ID {patch.build_id}, '
-            f'{len(patch.entries)} writes) cannot run directly on PS4 x86-64'
-        )
+        tr = switch_mods.match_known_exefs(patch)
+        if not tr:
+            warnings.append(
+                f'Switch ARM64 exefs patch {patch.path.name} ({patch.fmt}, Build ID {patch.build_id}, '
+                f'{len(patch.entries)} writes) cannot run directly on PS4 x86-64'
+            )
 
     names = _names_for(game_dir)
     root = mods.content_root(mod_dir, names)
-    layout_kind = 'switch' if sw_layout.is_switch_layout else ('pc' if root else 'unknown')
+    layout_kind = 'switch' if sw_layout.is_switch_layout else ('pc' if (root or has_native_env) else 'unknown')
     if not root:
+        if has_native_env:
+            return {'ok': not errors, 'layout': layout_kind, 'errors': errors,
+                    'warnings': warnings, 'stats': stats}
         if exefs:
-            warnings.append('Mod has only Switch exefs patches and no romfs/ data files')
+            if not any(switch_mods.match_known_exefs(p) for p in exefs):
+                warnings.append('Mod has only untranslated Switch exefs patches and no romfs/ data files')
         else:
             errors.append('No recognized game files, CPK archives, or romfs/ folders found')
         return {'ok': not errors, 'layout': layout_kind, 'errors': errors,
@@ -432,8 +524,6 @@ def cmd_status(mods_dir, config_path=None, game_dir=None):
 
 def cmd_set_enabled(config_path, mod_name, enabled):
     order, disabled = _load_mods_config(config_path)
-    if mod_name not in order:
-        order.append(mod_name)
     if enabled:
         disabled = [n for n in disabled if n != mod_name]
     elif mod_name not in disabled:
@@ -478,6 +568,24 @@ def main():
 
     p = sub.add_parser('ftx-info', help='Inspect a .ftx texture file')
     p.add_argument('file', type=Path)
+
+    p = sub.add_parser('ftx-to-dds', help='Detile a PS4 GNF .ftx texture to a lossless DX10 .dds')
+    p.add_argument('src', type=Path)
+    p.add_argument('out', type=Path)
+
+    p = sub.add_parser('dds-to-ftx', help='Retile a .dds texture into a PS4 GNF .ftx using a template')
+    p.add_argument('dds', type=Path)
+    p.add_argument('template', type=Path)
+    p.add_argument('out', type=Path)
+
+    p = sub.add_parser('new-patch', help='Scaffold a shadPS4/GoldHEN XML code patch for eboot.bin')
+    p.add_argument('name')
+    p.add_argument('--patches-dir', type=Path, default=Path('patches'))
+    p.add_argument('--author', default='')
+    p.add_argument('--app-ver', default='01.04')
+    p.add_argument('--title-id', default='CUSA36381')
+
+    sub.add_parser('hooks', help='List built-in PS4 native gameplay hooks usable via mod.json native_env')
 
     p = sub.add_parser('inspect', help='Inspect a Switch or PC mod folder or .zip')
     p.add_argument('source', type=Path)
@@ -544,6 +652,19 @@ def main():
     elif args.command == 'ftx-info':
         raw = cpk.crilayla(args.file.read_bytes())
         print(json.dumps(ftx.info(raw), indent=2))
+    elif args.command == 'ftx-to-dds':
+        out_path, inf = cmd_ftx_to_dds(args.src, args.out)
+        print(f'Exported {out_path} ({inf["width"]}x{inf["height"]} {inf["format_name"]})')
+    elif args.command == 'dds-to-ftx':
+        out_path, inf = cmd_dds_to_ftx(args.dds, args.template, args.out)
+        print(f'Imported {out_path} ({inf["width"]}x{inf["height"]} {inf["format_name"]}, tile mode {inf["tile_mode"]})')
+    elif args.command == 'new-patch':
+        dest = cmd_new_patch(args.name, args.patches_dir, args.author, args.app_ver, args.title_id)
+        print(f'Created XML patch template at {dest}')
+    elif args.command == 'hooks':
+        for h in NATIVE_HOOKS:
+            print(f'{h["env"]}={h["values"]}  —  {h["name"]}')
+            print(f'    {h["description"]}')
     elif args.command == 'inspect':
         switch_mods._print_inspect(switch_mods.inspect_mod(args.source))
     elif args.command == 'import':

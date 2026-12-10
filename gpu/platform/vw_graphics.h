@@ -67,10 +67,10 @@ inline constexpr std::array<std::string_view, 10> TextLanguages = {
     "auto", "japanese", "traditional_chinese", "simplified_chinese", "korean",
     "english", "french", "spanish", "german", "italian"};
 
-/// Aspect ratios of the game's image (the probe's ultrawide patch, src/unicorn_ultrawide.h):
-/// wider than 16:9 shows more of the scene at the sides; menus stay 16:9 in the middle. 21:9
-/// is 64:27 (2560x1080). Index 0 is the default.
-inline constexpr std::array<std::string_view, 3> AspectRatios = {"16:9", "21:9", "32:9"};
+/// Aspect ratios of the game's image (src/unicorn_ultrawide.h): 16:10 (Steam Deck / WUXGA, Vert+)
+/// expands vertically; 21:9 (64:27, 2560x1080) and 32:9 (Hor+) widen horizontally; menus keep their
+/// 16:9 framing uncropped. Index 0 is the default.
+inline constexpr std::array<std::string_view, 4> AspectRatios = {"16:9", "21:9", "32:9", "16:10"};
 
 template <typename T, std::size_t N>
 constexpr int IndexOf(const std::array<T, N>& values, const T& value, int fallback) {

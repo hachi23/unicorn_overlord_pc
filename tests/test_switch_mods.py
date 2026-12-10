@@ -281,6 +281,80 @@ class SwitchModTests(unittest.TestCase):
         manifest = json.loads((dest / 'mod.json').read_text(encoding='utf-8'))
         self.assertEqual(manifest['native_env'], {'VW_BATTLE_PREVIEW': '1'})
 
+    def test_exefs_only_and_native_env_mods_discovered_and_applied(self):
+        game = self.game
+        names = mods.game_names(game)
+        mods_root = self.root / 'mods'
+
+        # 1. Exefs-only Switch mod (no romfs)
+        exefs_mod = mods_root / 'ImperfectPreview'
+        exefs_dir = exefs_mod / 'exefs'
+        exefs_dir.mkdir(parents=True)
+        (exefs_dir / 'main.pchtxt').write_text(
+            '@nsobid-C841FFE2717FF03A13990480C51DA73F091C04FA\n'
+            '@flag offset_shift 0x100\n'
+            '@enabled\n'
+            '000F2FB8 7F000714\n'
+            '000F08D4 4D55FC17\n'
+            '@stop\n',
+            encoding='utf-8',
+        )
+        # 2. Converted native_env-only mod (only mod.json)
+        env_mod = mods_root / 'ConvertedEnvMod'
+        env_mod.mkdir(parents=True)
+        (env_mod / 'mod.json').write_text(
+            json.dumps({'name': 'ConvertedEnvMod', 'native_env': {'VW_BATTLE_PREVIEW': '1'}}),
+            encoding='utf-8',
+        )
+
+        found = mods.discover(mods_root, names)
+        self.assertEqual(found, ['ConvertedEnvMod', 'ImperfectPreview'])
+
+        out = self.root / 'out_exefs'
+        mods.build_overlay(game, out, [('ImperfectPreview', exefs_mod)])
+        self.assertEqual(mods.TRANSLATED_ENV.get('VW_BATTLE_PREVIEW'), '1')
+
+        # Subsequent build_overlay with no exefs mods clears stale TRANSLATED_ENV.
+        mods.build_overlay(game, out, [])
+        self.assertEqual(mods.TRANSLATED_ENV, {})
+
+    def test_sdmc_cheats_multi_submod_and_cpk_overrides_earlier_loose(self):
+        game = self.game
+        names = mods.game_names(game)
+
+        # sdmc/atmosphere/contents/<TID>/cheats/<bid>.txt + romfs
+        sdmc_mod = self.root / 'SdmcMod'
+        (sdmc_mod / 'sdmc' / 'atmosphere' / 'contents' / '010069401ADB8000' / 'cheats').mkdir(parents=True)
+        (sdmc_mod / 'sdmc' / 'atmosphere' / 'contents' / '010069401ADB8000' / 'cheats' / 'C841FFE2717FF03A.txt').write_text(
+            '[Max Gold]\n04000000 00000000 000F423F\n', encoding='utf-8')
+        info = switch_mods.inspect_mod(sdmc_mod)
+        self.assertTrue(info['is_switch_layout'])
+        self.assertEqual(info['cheat_files'], ['C841FFE2717FF03A.txt'])
+
+        # Multi-submod emulator bundle (two sub-mods under contents/<TID>/)
+        multi = self.root / 'MultiSubmod'
+        (multi / 'contents' / '010069401ADB8000' / 'SubA' / 'romfs' / 'Script').mkdir(parents=True)
+        (multi / 'contents' / '010069401ADB8000' / 'SubA' / 'romfs' / 'Script' / 'A.asb').write_bytes(b'sub-a')
+        (multi / 'contents' / '010069401ADB8000' / 'SubB' / 'romfs' / 'Script').mkdir(parents=True)
+        (multi / 'contents' / '010069401ADB8000' / 'SubB' / 'romfs' / 'Script' / 'B.asb').write_bytes(b'sub-b')
+        files_found = {rel.as_posix() for rel, _ in mods.mod_files(multi, names)}
+        self.assertEqual(files_found, {'Script/A.asb', 'Script/B.asb'})
+
+        # Load order: Mod1 has loose Script/UcBattle.asb, Mod2 (later!) has UnicornPatch.CPK with Script/UcBattle.asb.
+        # Mod2 MUST win!
+        mod1 = self.root / 'Mod1Loose'
+        (mod1 / 'romfs' / 'Script').mkdir(parents=True)
+        (mod1 / 'romfs' / 'Script' / 'UcBattle.asb').write_bytes(b'from mod1 loose')
+
+        mod2 = self.root / 'Mod2Cpk'
+        (mod2 / 'romfs').mkdir(parents=True)
+        _make_cpk(mod2 / 'romfs' / 'UnicornPatch.CPK', {'Script/UcBattle.asb': b'from mod2 cpk'})
+
+        out = self.root / 'out_order'
+        overlay = mods.build_overlay(game, out, [('Mod1Loose', mod1), ('Mod2Cpk', mod2)])
+        merged = cpk.Archive(overlay / 'UnicornPatch.CPK')
+        self.assertEqual(merged.read('Script/UcBattle.asb'), b'from mod2 cpk')
+
 
 if __name__ == '__main__':
     unittest.main()

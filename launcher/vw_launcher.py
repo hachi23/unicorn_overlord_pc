@@ -25,10 +25,10 @@ installation:
 Arguments: --choose-game asks for the game folder again; --after PID first waits for that
 process to end (the in-game "Change game folder" restart); --export-diagnostics only saves a
 diagnostics ZIP of the newest run (works while the game is still running); --export-text
-[FOLDER] writes the game's text as a translation mod to edit (docs/MODS.md); --convert-switch-mod
-[SOURCE [DEST]] converts a Switch mod folder or .zip into data/mods/; --mod-tools <cmd> ...
-runs the mod authoring CLI (scripts/mod_tools.py); --finish-update FOLDER (with --after) is the
-second half of a Windows update (scripts/updates.py).
+[FOLDER] writes the game's text as a translation mod to edit (docs/MODS.md); --mods opens the GUI
+Mod Manager; --convert-switch-mod [SOURCE [DEST]] converts a Switch mod folder or .zip into
+data/mods/; --mod-tools <cmd> ... runs the mod authoring CLI (scripts/mod_tools.py); --finish-update
+FOLDER (with --after) is the second half of a Windows update (scripts/updates.py).
 
 Packaged, each start first looks for a newer release (unless check_updates=0 in vw.ini) and
 offers it; see scripts/updates.py.
@@ -950,6 +950,19 @@ def main(key):
         sys.exit(import_switch_saves(data, args[0]))
     if '--export-text' in args:
         sys.exit(export_text(game_info, data, args[args.index('--export-text') + 1:][:1]))
+    if '--mods' in args:
+        import mod_manager
+        settings = load_settings(data)
+        game_dir = settings.get('game_dir')
+        mods_dir = Path(os.environ.get('VW_MODS_DIR', data / 'mods'))
+        config_path = Path(os.environ.get('VW_MODS_CONFIG', data / 'mods.json'))
+        launched = mod_manager.run_gui(
+            mods_dir, config_path, game_dir=game_dir,
+            title=f'{game_info["name"]} — Mod Manager',
+            on_launch=lambda: None,
+        )
+        if not launched:
+            sys.exit(0)
     if '--convert-switch-mod' in args:
         sys.exit(convert_switch_mod_cli(game_info, data, args[args.index('--convert-switch-mod') + 1:][:2]))
     if '--mod-tools' in args:

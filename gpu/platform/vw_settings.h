@@ -45,8 +45,10 @@ struct Values {
     std::atomic<int> stick_dead_zone{15};
     /// Offer True Zenoiran difficulty at the New Game prompt without a cleared save (#110).
     std::atomic<bool> unlock_true_zenoiran{false};
-    /// Imperfect Battle Preview: 5-run averaged forecast (port of melisand.re, #128).
-    std::atomic<bool> imperfect_battle_preview{false};
+    /// Battle Preview mode: 0 = Exact, 1 = Imperfect (5-run avg), 2 = Hidden (melisand.re, #128).
+    std::atomic<int> battle_preview{0};
+    /// Freeze in-stage battle clock (port of melisand.re Battle Timer Freeze, #128).
+    std::atomic<bool> battle_timer_freeze{false};
     // Startup: run.py turns them into patches and environment variables; "Apply and restart".
     std::atomic<int> render_resolution{0};
     std::atomic<int> aspect_ratio{0};
@@ -78,6 +80,10 @@ bool GraphicsNeedRestart();
 void Save();
 /// Updates the live in-memory True Zenoiran difficulty mask (4 or 5) if registered by the loader.
 void SyncTrueZenoiran();
+/// Updates the live in-memory Battle Preview mode (0, 1, or 2) if registered by the loader.
+void SyncBattlePreview();
+/// Updates the live in-memory Battle Timer Freeze flag (0 or 1) if registered by the loader.
+void SyncBattleTimer();
 /// Updates the live in-memory Imperfect Battle Preview flag (0 or 1) if registered by the loader.
 void SyncBattlePreview();
 

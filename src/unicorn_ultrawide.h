@@ -133,4 +133,77 @@ static inline int unicorn_ultrawide_apply(unsigned char *image, uint32_t width, 
     return 1;
 }
 
+/* Vert+ (taller than 16:9, e.g. 16:10 Steam Deck / WUXGA, #130):
+ * Virtual width stays 1920 so menus/HUD are never cropped horizontally; virtual height expands
+ * from 1080 to DH = 1920 * H / W (1200 for 16:10).
+ *   0x234cdf: mov dword ptr [rsp + 0x194], 0xbaf2b9d6  (-2.0f / 1080.0f) -> -2.0f / DH
+ *   0xaf3350: 3D aspect (9/16) -> H / W
+ *   0x1602ad8 / 0x1600ce8 / 0xaf1f90+4 / 0xaf1fa0+4: full-screen quad/rect/fill Y -> +-DH/2
+ *   0x386129 / 0x940e81 / 0x9458b0: 8-byte VEX loads of 1080.0f (0xaf3294) -> DH */
+#define UNICORN_VERTPLUS_ORTHO_Y_IMM  0x234ce6u
+#define UNICORN_VERTPLUS_ORTHO_1080   0xbaf2b9d6u /* -2.0f / 1080.0f */
+static const struct {
+    uint32_t at, target;
+} unicorn_vertplus_loads[] = {
+    {0x386129, 0xaf3294}, /* FUN_003860f0: full-screen fade height (1080.0f) */
+    {0x940e81, 0xaf3294}, /* FUN_00940d90: weather layer perspective height */
+    {0x9458b0, 0xaf3294}, /* copy of weather layer perspective height */
+};
+enum { UNICORN_VERTPLUS_LOADS = sizeof(unicorn_vertplus_loads) / sizeof(*unicorn_vertplus_loads) };
+
+static inline int unicorn_vertplus_signature_match(const unsigned char *image, uint64_t size) {
+    static const unsigned char ortho_y_op[7] = {0xc7, 0x84, 0x24, 0x94, 0x01, 0x00, 0x00};
+    static const float quad[8] = {-960, -540, 960, -540, 960, 540, -960, 540}, rect[4] = {-960, -540, 960, 540};
+    if (unicorn_ultrawide_quad + sizeof(quad) > size) return 0;
+    const uint32_t ortho_at = unicorn_address(UNICORN_VERTPLUS_ORTHO_Y_IMM);
+    uint32_t val = 0;
+    memcpy(&val, image + ortho_at, 4);
+    if (val != UNICORN_VERTPLUS_ORTHO_1080 || memcmp(image + ortho_at - 7, ortho_y_op, 7) != 0)
+        return 0;
+    if (!unicorn_ultrawide_float_is(image, unicorn_ultrawide_aspect, 9.0f / 16.0f)) return 0;
+    for (unsigned i = 0; i < 8; ++i)
+        if (!unicorn_ultrawide_float_is(image, unicorn_ultrawide_quad + 4 * i, quad[i])) return 0;
+    for (unsigned i = 0; i < 4; ++i)
+        if (!unicorn_ultrawide_float_is(image, unicorn_ultrawide_rect + 4 * i, rect[i])) return 0;
+    for (unsigned i = 0; i < 2; ++i)
+        if (!unicorn_ultrawide_float_is(image, unicorn_ultrawide_fill[i], i ? 960.0f : -960.0f) ||
+            !unicorn_ultrawide_float_is(image, unicorn_ultrawide_fill[i] + 4, i ? 540.0f : -540.0f))
+            return 0;
+    for (unsigned i = 0; i < UNICORN_VERTPLUS_LOADS; ++i) {
+        const uint32_t at = unicorn_address(unicorn_vertplus_loads[i].at);
+        if (image[at] != 0xc5 || (image[at + 3] & 0xc7) != 0x05 ||
+            (int64_t)at + 8 + unicorn_ultrawide_disp(image, at) != unicorn_address(unicorn_vertplus_loads[i].target))
+            return 0;
+    }
+    return 1;
+}
+
+static inline int unicorn_vertplus_apply(unsigned char *image, uint32_t width, uint32_t height, float *values) {
+    for (unsigned i = 0; i < UNICORN_VERTPLUS_LOADS; ++i) {
+        const int64_t disp = (int64_t)((intptr_t)(values) -
+                                       (intptr_t)(image + unicorn_address(unicorn_vertplus_loads[i].at) + 8));
+        if (disp != (int32_t)disp) return 0;
+    }
+    const float design_h = 1920.0f * (float)height / (float)width, half_h = design_h / 2.0f, top = -half_h;
+    const float ortho_y = -2.0f / design_h, aspect = (float)height / (float)width;
+    memcpy(image + unicorn_address(UNICORN_VERTPLUS_ORTHO_Y_IMM), &ortho_y, 4);
+    memcpy(image + unicorn_address(unicorn_ultrawide_aspect), &aspect, 4);
+    static const unsigned quad_top[] = {1, 3}, quad_bot[] = {5, 7};
+    for (unsigned i = 0; i < 2; ++i) {
+        memcpy(image + unicorn_address(unicorn_ultrawide_quad + 4 * quad_top[i]), &top, 4);
+        memcpy(image + unicorn_address(unicorn_ultrawide_quad + 4 * quad_bot[i]), &half_h, 4);
+    }
+    memcpy(image + unicorn_address(unicorn_ultrawide_rect + 4), &top, 4);
+    memcpy(image + unicorn_address(unicorn_ultrawide_rect + 12), &half_h, 4);
+    memcpy(image + unicorn_address(unicorn_ultrawide_fill[0] + 4), &top, 4);
+    memcpy(image + unicorn_address(unicorn_ultrawide_fill[1] + 4), &half_h, 4);
+    values[0] = design_h;
+    for (unsigned i = 0; i < UNICORN_VERTPLUS_LOADS; ++i) {
+        const uint32_t at = unicorn_address(unicorn_vertplus_loads[i].at);
+        const int32_t disp = (int32_t)((intptr_t)(values) - (intptr_t)(image + at + 8));
+        memcpy(image + at + 4, &disp, 4);
+    }
+    return 1;
+}
+
 #endif

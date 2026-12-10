@@ -348,7 +348,7 @@ void PerformanceTab() {
                   "Above 1080p, supersampling: drawn larger and averaged down to the window (smoother "
                   "edges, sharper art, more GPU work). 720p and 900p: less GPU work for weak GPUs, softer image; the "
                   "layout stays the same.");
-        static const char* const aspect_labels[] = {"16:9", "21:9 (ultrawide)", "32:9 (super ultrawide)"};
+        static const char* const aspect_labels[] = {"16:9", "21:9 (ultrawide)", "32:9 (super ultrawide)", "16:10 (Steam Deck)"};
         ChoiceRow("Aspect ratio (experimental)", s.aspect_ratio, aspect_labels, nullptr, int(G::AspectRatios.size()),
                   "Wider than 16:9: more of the scene at the sides, for an ultrawide monitor. Menus and "
                   "text stay 16:9 in the middle. On a 16:9 screen it shows black bars above and below. "
@@ -553,10 +553,16 @@ void OverlayTab() {
                  "Offer True Zenoiran in the New Game difficulty prompt (after Palevia Harbor) "
                  "without needing a cleared save (#110). Takes effect next time the prompt opens.");
         VwSettings::SyncTrueZenoiran();
-        CheckRow("Imperfect battle preview", s.imperfect_battle_preview,
-                 "Run 5 battle preview simulations with different RNG seeds and display the average "
-                 "(port of melisand.re, #128). Real battles still use the exact seed. Applies live.");
+        static const char* const preview_labels[] = {
+            "Exact (default)", "Imperfect (5-run average)", "Hidden (blind)"};
+        ChoiceRow("Battle preview", s.battle_preview, preview_labels, nullptr,
+                  int(std::size(preview_labels)),
+                  "Exact: vanilla deterministic forecast. Imperfect: average of 5 RNG seeds. "
+                  "Hidden: suppress predicted HP/damage (ports of melisand.re, #128). Applies live.");
         VwSettings::SyncBattlePreview();
+        CheckRow("Freeze battle timer", s.battle_timer_freeze,
+                 "Pause the in-stage battle countdown clock (port of melisand.re, #128). Applies live.");
+        VwSettings::SyncBattleTimer();
         CheckRow("Check for updates at start", s.check_updates,
                  "The start program looks for a newer version of the port and asks before downloading.");
         ImGui::EndTable();

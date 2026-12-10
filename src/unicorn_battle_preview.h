@@ -10,6 +10,9 @@
  * PS4 CUSA36381 v01.04 addresses & UcBattle struct offsets:
  *   0x312688 (FUN_0030fef0): or byte ptr [r12 + 0x1a424], 8  (9 bytes: 41 80 8c 24 24 a4 01 00 08)
  *   0x3149b9 (FUN_00314370): mov edi, dword ptr [r13 + 0xd488] (7 bytes: 41 8b bd 88 d4 00 00)
+ *   0x98bc8d (UcUI_StBattleForecast):  test byte ptr [rax + 0x1a424], 8 (7 bytes: f6 80 24 a4 01 00 08)
+ *   0x98f1a1 (UcUI_FlBattleForecast):  test byte ptr [rbx + 0x1a424], 8 (7 bytes: f6 83 24 a4 01 00 08)
+ *   0x98feff (UcUI_StBattleForecast2): test byte ptr [rax + 0x1a424], 8 (7 bytes: f6 80 24 a4 01 00 08)
  *   UcBattle + 0x0014: uint16_t state (reset to 0 to re-run simulation)
  *   UcBattle + 0x0016: uint16_t substate (reset to 0)
  *   UcBattle + 0x0d488: uint32_t rng_seed
@@ -33,6 +36,9 @@
 enum {
     UNICORN_BATTLE_PREVIEW_FINISH_OFFSET = 0x312688u,
     UNICORN_BATTLE_PREVIEW_SEED_OFFSET   = 0x3149b9u,
+    UNICORN_BATTLE_FORECAST_ST_OFFSET    = 0x98bc8du,
+    UNICORN_BATTLE_FORECAST_FL_OFFSET    = 0x98f1a1u,
+    UNICORN_BATTLE_FORECAST_ST2_OFFSET   = 0x98feffu,
     UNICORN_BATTLE_STATE_OFFSET          = 0x00014u,
     UNICORN_BATTLE_SUBSTATE_OFFSET       = 0x00016u,
     UNICORN_BATTLE_SEED_FIELD            = 0x0d488u,
@@ -52,7 +58,7 @@ typedef struct {
 } UnicornBattlePreviewState;
 
 static UnicornBattlePreviewState unicorn_battle_preview_state;
-static uint32_t unicorn_battle_preview_mode; /* 0 = Exact (vanilla), 1 = Imperfect (5-run average) */
+static uint32_t unicorn_battle_preview_mode; /* 0 = Exact (vanilla), 1 = Imperfect (5-run avg), 2 = Hidden */
 
 static void ABI unicorn_battle_preview_on_finish(unsigned char *battle) {
     const uint32_t mode = __atomic_load_n(&unicorn_battle_preview_mode, __ATOMIC_ACQUIRE);
@@ -176,6 +182,72 @@ static inline size_t unicorn_battle_preview_emit_seed_stub(unsigned char *stub, 
     return n;
 }
 
+/* Emits a forecast-hide check trampoline into `stub` (needs >= 32 bytes).
+ * `modrm` is 0x80 for [rax + 0x1a424] or 0x83 for [rbx + 0x1a424].
+ * When mode == 2 (Hidden), returns with ZF=1 (forecast suppressed) without clobbering any register;
+ * otherwise executes the original `test byte ptr [reg + 0x1a424], 8`. */
+static inline size_t unicorn_battle_preview_emit_hide_stub(unsigned char *stub,
+                                                           unsigned char modrm,
+                                                           const uint32_t *mode_ptr) {
+    const uintptr_t mode_addr = (uintptr_t)mode_ptr;
+    static const unsigned char pre[] = {
+        0x51,                   /* push rcx */
+        0x48, 0xb9,             /* movabs rcx, &unicorn_battle_preview_mode */
+    };
+    const unsigned char post[] = {
+        0x83, 0x39, 0x02,       /* cmp dword ptr [rcx], 2 */
+        0x59,                   /* pop rcx (preserves flags) */
+        0x74, 0x08,             /* je .hidden (+8 bytes) */
+        0xf6, modrm, 0x24, 0xa4, 0x01, 0x00, 0x08, /* test byte ptr [reg + 0x1a424], 8 */
+        0xc3,                   /* ret */
+        0xa8, 0x00,             /* .hidden: test al, 0 (ZF=1, preserves all regs) */
+        0xc3,                   /* ret */
+    };
+    size_t n = 0;
+    memcpy(stub + n, pre, sizeof(pre)); n += sizeof(pre);
+    memcpy(stub + n, &mode_addr, 8); n += 8;
+    memcpy(stub + n, post, sizeof(post)); n += sizeof(post);
+    return n;
+}
+
+/* Patches the 3 Battle Forecast UI sites (optional: any 0 offset or byte mismatch is skipped)
+ * so mode == 2 (Hidden) suppresses predicted HP/damage display. Returns count of patched sites. */
+static inline int unicorn_battle_preview_patch_hide(unsigned char *image, uint64_t image_size,
+                                                    uint32_t st_off, uint32_t fl_off, uint32_t st2_off,
+                                                    unsigned char *stub_buf) {
+    if (!image || !stub_buf) return 0;
+    const struct { uint32_t off; unsigned char modrm; } sites[3] = {
+        { st_off,  0x80 }, /* test byte ptr [rax + 0x1a424], 8 */
+        { fl_off,  0x83 }, /* test byte ptr [rbx + 0x1a424], 8 */
+        { st2_off, 0x80 }, /* test byte ptr [rax + 0x1a424], 8 */
+    };
+    unsigned char *rax_stub = stub_buf;
+    const size_t rax_len = unicorn_battle_preview_emit_hide_stub(
+        rax_stub, 0x80, &unicorn_battle_preview_mode);
+    unsigned char *rbx_stub = stub_buf + ((rax_len + 15u) & ~(size_t)15u);
+    unicorn_battle_preview_emit_hide_stub(rbx_stub, 0x83, &unicorn_battle_preview_mode);
+
+    int patched = 0;
+    for (int i = 0; i < 3; ++i) {
+        const uint32_t off = sites[i].off;
+        if (!off || (uint64_t)off + 7u > image_size) continue;
+        const unsigned char expected[7] = {
+            0xf6, sites[i].modrm, 0x24, 0xa4, 0x01, 0x00, 0x08
+        };
+        if (memcmp(image + off, expected, 7) != 0) continue;
+        unsigned char *target = sites[i].modrm == 0x80 ? rax_stub : rbx_stub;
+        const int64_t disp = (int64_t)(uintptr_t)target - (int64_t)(uintptr_t)(image + off + 5);
+        if (disp < INT32_MIN || disp > INT32_MAX) continue;
+        const int32_t rel = (int32_t)disp;
+        image[off] = 0xe8;
+        memcpy(image + off + 1, &rel, 4);
+        image[off + 5] = 0x90;
+        image[off + 6] = 0x90;
+        patched++;
+    }
+    return patched;
+}
+
 /* Patches both sites in `image` to call trampolines written into `stub_page` (>= 128 bytes,
  * executable, within +/-2 GiB of both sites). Returns 1 on success, 0 on mismatch/out-of-range. */
 static inline int unicorn_battle_preview_patch(unsigned char *image, uint64_t image_size,
@@ -205,7 +277,7 @@ static inline int unicorn_battle_preview_patch(unsigned char *image, uint64_t im
     if (disp_finish < INT32_MIN || disp_finish > INT32_MAX) return 0;
     if (disp_seed < INT32_MIN || disp_seed > INT32_MAX) return 0;
 
-    __atomic_store_n(&unicorn_battle_preview_mode, initial_mode ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&unicorn_battle_preview_mode, initial_mode <= 2u ? initial_mode : 0u, __ATOMIC_RELEASE);
 
     const int32_t rel_finish = (int32_t)disp_finish;
     image[finish_off] = 0xe8;

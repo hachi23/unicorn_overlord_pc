@@ -167,6 +167,45 @@ class ModToolsTests(unittest.TestCase):
         tex_after = sorted((out / 'switch_textures').glob('*.ftx'))
         self.assertEqual(tex_after, tex_before)
 
+    def test_ps4_ftx_dds_roundtrip_bc4_and_bc7(self):
+        for fmt, w, h in ((38, 32, 32), (41, 64, 32)):
+            orig = _make_ps4_ftx(w, h, data_format=fmt)
+            src_ftx = self.root / f'orig_{fmt}.ftx'
+            out_dds = self.root / f'out_{fmt}.dds'
+            out_ftx = self.root / f'rebuilt_{fmt}.ftx'
+            src_ftx.write_bytes(orig)
+
+            _, inf = mod_tools.cmd_ftx_to_dds(src_ftx, out_dds)
+            self.assertEqual((inf['width'], inf['height']), (w, h))
+            self.assertEqual(out_dds.read_bytes()[:4], b'DDS ')
+            self.assertEqual(out_dds.read_bytes()[84:88], b'DX10')
+
+            _, inf2 = mod_tools.cmd_dds_to_ftx(out_dds, src_ftx, out_ftx)
+            self.assertEqual((inf2['width'], inf2['height']), (w, h))
+            self.assertEqual(out_ftx.read_bytes(), orig)
+
+    def test_new_patch_and_validate_native_env(self):
+        import xml.etree.ElementTree as ET
+        patches_dir = self.root / 'patches'
+        xml_path = mod_tools.cmd_new_patch('My Code Mod', patches_dir, author='Tester')
+        self.assertTrue(xml_path.is_file())
+        tree = ET.parse(xml_path)
+        meta = tree.find('.//Metadata')
+        self.assertIsNotNone(meta)
+        self.assertEqual(meta.attrib['Name'], 'My Code Mod')
+        self.assertEqual(meta.attrib['AppElf'], 'eboot.bin')
+
+        # native_env-only mod validates cleanly
+        env_mod = self.mods_dir / 'TimerFreezeMod'
+        env_mod.mkdir(parents=True)
+        (env_mod / 'mod.json').write_text(
+            json.dumps({'name': 'TimerFreezeMod', 'native_env': {'VW_BATTLE_TIMER_FREEZE': '1'}}),
+            encoding='utf-8',
+        )
+        res = mod_tools.cmd_validate(env_mod, self.game)
+        self.assertTrue(res['ok'])
+        self.assertEqual(res['layout'], 'pc')
+
 
 if __name__ == '__main__':
     unittest.main()

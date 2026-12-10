@@ -95,10 +95,18 @@ class SwitchModLayout:
     romfs: Path | None = None
     exefs_dirs: list = field(default_factory=list)
     title_ids: list = field(default_factory=list)
+    romfs_dirs: list = field(default_factory=list)
+    cheat_files: list = field(default_factory=list)
+
+    def __post_init__(self):
+        if self.romfs is not None and not self.romfs_dirs:
+            self.romfs_dirs = [self.romfs]
+        elif self.romfs is None and self.romfs_dirs:
+            self.romfs = self.romfs_dirs[0]
 
     @property
     def is_switch_layout(self):
-        return self.romfs is not None or bool(self.exefs_dirs)
+        return bool(self.romfs_dirs) or bool(self.exefs_dirs) or bool(self.cheat_files)
 
 
 def _single_wrapper(folder):
@@ -115,8 +123,16 @@ def _single_wrapper(folder):
     return folders[0]
 
 
-def _scan_title_id_dir(tid_dir, romfs_list, exefs_dirs, title_ids):
-    """Collect romfs/ and exefs/ inside `<TitleID>/` or `<TitleID>/<mod_name>/` (Ryujinx/Eden/Yuzu)."""
+def _scan_cheats_dir(parent, cheat_files):
+    cheats = _child_ci(parent, 'cheats')
+    if cheats and cheats.is_dir():
+        for entry in sorted(cheats.iterdir(), key=lambda p: p.name.casefold()):
+            if entry.is_file() and not entry.is_symlink() and entry.suffix.casefold() == '.txt':
+                cheat_files.append(entry)
+
+
+def _scan_title_id_dir(tid_dir, romfs_list, exefs_dirs, title_ids, cheat_files):
+    """Collect romfs/, exefs/, and cheats/ inside `<TitleID>/` or `<TitleID>/<mod_name>/` (Ryujinx/Eden/Yuzu)."""
     tid = tid_dir.name.upper()
     found_any = False
     r = _child_ci(tid_dir, 'romfs')
@@ -127,9 +143,13 @@ def _scan_title_id_dir(tid_dir, romfs_list, exefs_dirs, title_ids):
     if e and e.is_dir():
         exefs_dirs.append(e)
         found_any = True
-    # Emulator layout: contents/<TitleID>/<mod_name>/{romfs,exefs}
+    before_cheats = len(cheat_files)
+    _scan_cheats_dir(tid_dir, cheat_files)
+    if len(cheat_files) > before_cheats:
+        found_any = True
+    # Emulator layout: contents/<TitleID>/<mod_name>/{romfs,exefs,cheats}
     for sub in sorted(tid_dir.iterdir(), key=lambda p: p.name.casefold()):
-        if not sub.is_dir() or sub.name.casefold() in ('romfs', 'exefs'):
+        if not sub.is_dir() or sub.name.casefold() in ('romfs', 'exefs', 'cheats'):
             continue
         sr = _child_ci(sub, 'romfs')
         se = _child_ci(sub, 'exefs')
@@ -139,16 +159,20 @@ def _scan_title_id_dir(tid_dir, romfs_list, exefs_dirs, title_ids):
         if se and se.is_dir():
             exefs_dirs.append(se)
             found_any = True
+        before_sub = len(cheat_files)
+        _scan_cheats_dir(sub, cheat_files)
+        if len(cheat_files) > before_sub:
+            found_any = True
     if found_any and tid not in title_ids:
         title_ids.append(tid)
 
 
-def _scan_atmosphere_dir(atmo, romfs_list, exefs_dirs, title_ids):
+def _scan_atmosphere_dir(atmo, romfs_list, exefs_dirs, title_ids, cheat_files):
     contents = _child_ci(atmo, 'contents')
     if contents and contents.is_dir():
         for tid_dir in sorted(contents.iterdir(), key=lambda p: p.name.casefold()):
             if tid_dir.is_dir() and is_title_id(tid_dir.name):
-                _scan_title_id_dir(tid_dir, romfs_list, exefs_dirs, title_ids)
+                _scan_title_id_dir(tid_dir, romfs_list, exefs_dirs, title_ids, cheat_files)
     patches_root = _child_ci(atmo, 'exefs_patches')
     if patches_root and patches_root.is_dir():
         for sub in sorted(patches_root.iterdir(), key=lambda p: p.name.casefold()):
@@ -160,10 +184,10 @@ def _scan_atmosphere_dir(atmo, romfs_list, exefs_dirs, title_ids):
 
 
 def find_switch_layout(folder, _depth=0):
-    """Locate Switch `romfs/` and `exefs/` roots inside `folder` (unwrapping Ryujinx/Eden/Yuzu
-    `emulator/contents/<TitleID>/<mod>/`, `contents/<TitleID>/<mod>/`, Atmosphere
-    `atmosphere/contents/<TitleID>/`, `modded-switch/atmosphere/`, `<TitleID>/`,
-    `atmosphere/exefs_patches/`, and single-folder archive wrappers)."""
+    """Locate Switch `romfs/`, `exefs/`, and `cheats/` roots inside `folder` (unwrapping
+    Ryujinx/Eden/Yuzu `emulator/contents/<TitleID>/<mod>/`, `contents/<TitleID>/<mod>/`,
+    Atmosphere `atmosphere/contents/<TitleID>/`, `sdmc/atmosphere/`, `modded-switch/atmosphere/`,
+    `<TitleID>/`, `atmosphere/exefs_patches/`, and single-folder archive wrappers)."""
     folder = Path(folder)
     if not folder.is_dir() or _depth > 4:
         return SwitchModLayout()
@@ -171,51 +195,66 @@ def find_switch_layout(folder, _depth=0):
     romfs_list = []
     exefs_dirs = []
     title_ids = []
+    cheat_files = []
 
-    # 1. Direct romfs/ and exefs/
+    # 1. Direct romfs/, exefs/, and cheats/
     direct_romfs = _child_ci(folder, 'romfs')
     if direct_romfs and direct_romfs.is_dir():
         romfs_list.append(direct_romfs)
     direct_exefs = _child_ci(folder, 'exefs')
     if direct_exefs and direct_exefs.is_dir():
         exefs_dirs.append(direct_exefs)
+    _scan_cheats_dir(folder, cheat_files)
 
     # 2. Dual-platform bundles (e.g. melisand.re: emulator/contents/<TID>/<mod>/ + modded-switch/atmosphere/)
+    # Prefer emulator/ when both exist so romfs/exefs aren't duplicated; fall back to modded-switch/.
     emu = _child_ci(folder, 'emulator')
+    emu_found = False
     if emu and emu.is_dir():
         emu_contents = _child_ci(emu, 'contents')
         if emu_contents and emu_contents.is_dir():
+            before = (len(romfs_list), len(exefs_dirs), len(cheat_files))
             for tid_dir in sorted(emu_contents.iterdir(), key=lambda p: p.name.casefold()):
                 if tid_dir.is_dir() and is_title_id(tid_dir.name):
-                    _scan_title_id_dir(tid_dir, romfs_list, exefs_dirs, title_ids)
+                    _scan_title_id_dir(tid_dir, romfs_list, exefs_dirs, title_ids, cheat_files)
+            emu_found = (len(romfs_list), len(exefs_dirs), len(cheat_files)) != before
 
     modded_sw = _child_ci(folder, 'modded-switch')
     if modded_sw and modded_sw.is_dir():
         ms_atmo = _child_ci(modded_sw, 'atmosphere')
         if ms_atmo and ms_atmo.is_dir():
-            _scan_atmosphere_dir(ms_atmo, romfs_list, exefs_dirs, title_ids)
+            ms_romfs = []
+            _scan_atmosphere_dir(ms_atmo, ms_romfs, exefs_dirs, title_ids, cheat_files)
+            if not emu_found:
+                romfs_list.extend(ms_romfs)
 
-    # 3. atmosphere/contents/<TitleID>/{romfs,exefs} and atmosphere/exefs_patches/<name>/
+    # 3. atmosphere/contents/<TitleID>/{romfs,exefs,cheats} and sdmc/atmosphere/...
     atmo = _child_ci(folder, 'atmosphere')
     if atmo and atmo.is_dir():
-        _scan_atmosphere_dir(atmo, romfs_list, exefs_dirs, title_ids)
+        _scan_atmosphere_dir(atmo, romfs_list, exefs_dirs, title_ids, cheat_files)
+    sdmc = _child_ci(folder, 'sdmc')
+    if sdmc and sdmc.is_dir():
+        sdmc_atmo = _child_ci(sdmc, 'atmosphere')
+        if sdmc_atmo and sdmc_atmo.is_dir():
+            _scan_atmosphere_dir(sdmc_atmo, romfs_list, exefs_dirs, title_ids, cheat_files)
 
     # 4. Direct contents/<TitleID>/{romfs,exefs} or contents/<TitleID>/<mod>/{romfs,exefs}
     contents = _child_ci(folder, 'contents')
     if contents and contents.is_dir():
         for tid_dir in sorted(contents.iterdir(), key=lambda p: p.name.casefold()):
             if tid_dir.is_dir() and is_title_id(tid_dir.name):
-                _scan_title_id_dir(tid_dir, romfs_list, exefs_dirs, title_ids)
+                _scan_title_id_dir(tid_dir, romfs_list, exefs_dirs, title_ids, cheat_files)
 
     # 5. Direct <TitleID>/{romfs,exefs} or <TitleID>/<mod>/{romfs,exefs}
-    if not romfs_list and not exefs_dirs:
+    if not romfs_list and not exefs_dirs and not cheat_files:
         for tid_dir in sorted(folder.iterdir(), key=lambda p: p.name.casefold()):
             if tid_dir.is_dir() and is_title_id(tid_dir.name):
-                _scan_title_id_dir(tid_dir, romfs_list, exefs_dirs, title_ids)
+                _scan_title_id_dir(tid_dir, romfs_list, exefs_dirs, title_ids, cheat_files)
 
-    if romfs_list or exefs_dirs:
+    if romfs_list or exefs_dirs or cheat_files:
         return SwitchModLayout(romfs=romfs_list[0] if romfs_list else None,
-                               exefs_dirs=exefs_dirs, title_ids=title_ids)
+                               exefs_dirs=exefs_dirs, title_ids=title_ids,
+                               romfs_dirs=romfs_list, cheat_files=cheat_files)
 
     # 6. Single wrapper folder (archive extracted into a folder of its own name)
     wrapper = _single_wrapper(folder)
@@ -421,7 +460,8 @@ def _open_templates(game_dir):
         return []
     game_dir = Path(game_dir)
     archives = []
-    for name in ('UnicornPatch.CPK', 'Unicorn.CPK'):
+    for name in ('UnicornPatch.CPK', 'Unicorn.CPK', 'Unicorn_TW.CPK', 'Unicorn_CN.CPK',
+                 'Unicorn_US.CPK', 'Unicorn_KO.CPK'):
         p = _child_ci(game_dir, name)
         if p and p.is_file():
             try:
@@ -440,12 +480,14 @@ def inspect_mod(source):
             return inspect_mod(Path(tmp))
 
     layout = find_switch_layout(source)
-    root = layout.romfs if layout.is_switch_layout else source
+    roots = layout.romfs_dirs if layout.is_switch_layout else [source]
     cpks = []
     loose_files = []
     switch_ftx_count = 0
 
-    if root and root.is_dir():
+    for root in roots:
+        if not root or not root.is_dir():
+            continue
         for dirpath, _, filenames in os.walk(root, followlinks=False):
             dirpath = Path(dirpath)
             for fname in sorted(filenames):
@@ -479,9 +521,11 @@ def inspect_mod(source):
         'is_switch_layout': layout.is_switch_layout,
         'title_ids': layout.title_ids,
         'romfs': str(layout.romfs) if layout.romfs else None,
+        'romfs_dirs': [str(r) for r in layout.romfs_dirs],
         'cpks': cpks,
         'loose_files': loose_files,
         'loose_switch_ftx': switch_ftx_count,
+        'cheat_files': [p.name for p in layout.cheat_files],
         'exefs_patches': [
             {
                 'file': p.path.name,
@@ -516,7 +560,7 @@ def convert_mod(source, dest, game_dir=None):
             return convert_mod(Path(tmp), dest, game_dir=game_dir)
 
     layout = find_switch_layout(source)
-    root = layout.romfs if layout.is_switch_layout else source
+    roots = layout.romfs_dirs if layout.is_switch_layout else [source]
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
     templates = _open_templates(game_dir)
@@ -526,7 +570,9 @@ def convert_mod(source, dest, game_dir=None):
     ftx_converted = 0
     ftx_skipped = 0
 
-    if root and root.is_dir():
+    for root in roots:
+        if not root or not root.is_dir():
+            continue
         for dirpath, _, filenames in os.walk(root, followlinks=False):
             dirpath = Path(dirpath)
             for fname in sorted(filenames):
@@ -534,8 +580,8 @@ def convert_mod(source, dest, game_dir=None):
                 if src_file.is_symlink() or not src_file.is_file():
                     continue
                 rel = src_file.relative_to(root)
-                # Don't copy exefs/ or atmosphere/ metadata if root fell back to source
-                if rel.parts[0].casefold() in ('exefs', 'atmosphere'):
+                # Don't copy exefs/, cheats/, or atmosphere/ metadata if root fell back to source
+                if rel.parts[0].casefold() in ('exefs', 'atmosphere', 'cheats'):
                     continue
                 out_file = dest / rel
                 out_file.parent.mkdir(parents=True, exist_ok=True)
@@ -642,6 +688,10 @@ def _print_inspect(info):
             print(f'  - {rel}')
         if len(info['loose_files']) > 15:
             print(f'  ... and {len(info["loose_files"]) - 15} more')
+    if info.get('cheat_files'):
+        print('Switch Atmosphere cheat files (ARM64 memory codes — not supported on PS4):')
+        for cf in info['cheat_files']:
+            print(f'  - {cf}')
     if info['exefs_patches']:
         print('Switch exefs code patches:')
         for p in info['exefs_patches']:
@@ -675,9 +725,15 @@ def main():
         print(f'Converted to {res["dest"]}: {res["files_copied"]} files copied, '
               f'{res["cpks_converted"]} CPKs converted, {res["ftx_converted"]} Switch textures converted'
               f'{skipped_msg}')
-        if res['exefs_patches']:
+        translated = [p for p in res['exefs_patches'] if p.get('translated')]
+        untranslated = [p for p in res['exefs_patches'] if not p.get('translated')]
+        if translated:
+            print('Auto-translated Switch exefs patches -> PS4 native hooks (saved to mod.json):')
+            for p in translated:
+                print(f'  - {p["file"]} -> {p["translated"]["name"]}')
+        if untranslated:
             print('Note: Switch ARM64 exefs patches were found and cannot be auto-converted:')
-            for p in res['exefs_patches']:
+            for p in untranslated:
                 print(f'  - {p["file"]} ({p["format"]}, Build ID {p["build_id"]}, {p["entries"]} writes)')
 
 
