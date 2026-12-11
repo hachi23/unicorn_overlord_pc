@@ -13,8 +13,10 @@
   - Implemented `src/prepare_boot.h` + `src/prepare_boot.cpp` (plaintext SELF strip, `param.sfo` parser, `_init_env` `0xC3` RET verification, 5-PRX Unicorn Overlord profile linker, TLS IDs + `DTPMOD64`, `libSceLibcInternal -> libc` unique fallback, `fs:[0] -> gs:[0]`, atomic `.tmp` + rename, full-game `G3CONT01` `content.bin`).
   - Verified **100% byte-for-byte parity** against Python `prepare.py + link_modules.py + content_profile.py` across a 5-PRX synthetic dump (`tests/test_prepare_boot.py` + `tests/test_prepare_boot_cli.cpp`).
   - Wired automatic on-device preparation into `src/android_bridge.cpp` (leaves the user's PS4 dump folder read-only).
-- [ ] **Phase 2: Unicorn Overlord AOT Recompiler (`libuorecomp.so`)**
-  - Next milestone: adapt `Bloodborne-android-rebuild-tool` (FEX-IR + LLVM AArch64 + in-process `ld.lld`) for `G3PROBE5` + 5 Unicorn Overlord PRXs + 29 Gnmx hooks (`tools/recomp/uo_hooks.txt`) and cross-compile the Android bionic PIE `libuorecomp.so` (recommended on a high-RAM CI runner).
+- [x] **Phase 2: Unicorn Overlord AOT Recompiler (`libuorecomp.so`)**
+  - Created `tools/recomp/apply_uo_patch.py`, `tools/recomp/gen_hooks_catalog.py` (29 Gnmx hooks for v01.04 + HK 1.05 in `android/app/src/main/assets/variants/`), and `.github/workflows/build-android-recomp.yml`.
+  - Cross-compiled Android NDK r29 bionic PIE `libuorecomp.so` (51 MB, `DT_NEEDED: libc.so, libm.so, libdl.so`, `/system/bin/linker64`, `0x4000` 16 KiB ELF alignment) + `bundle/` (`libbbcpu-stub.so` soname=`libmain.so`, `helpers-aarch64.o`, `libm.so`, `libclang_rt.builtins-aarch64-android.a`, `licenses/`) on GitHub Actions (run `48688529845`).
+  - Packaged into `UnicornOverlord-arm64-adreno.apk` (`v1.7.0-arm64-adreno-pre4`) with automatic APK asset extraction in `UnicornActivity.java`.
 - [x] **Phase 3: Android On-Device Builder Orchestrator & Live Progress UI**
   - Implemented `src/android_builder.h` + `src/android_builder.cpp` (`fork`/`execv` from `<nativeLibraryDir>/libuorecomp.so`, `UOR-PROGRESS`/`BBR-PROGRESS` weighted progress parser, `SIGTERM` pause preserving `--resume` shards) + unit test (`tests/test_android_builder.c` -> `android builder: ok`).
   - Wired into `src/android_bridge.cpp` setup flow alongside SAF Game Folder Picker and Custom Mesa Turnip Driver Importer.
