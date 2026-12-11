@@ -166,4 +166,10 @@ if [[ ${1:-} == --test ]]; then
     out/bc-decode-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_guest_cpu.c src/runtime_cpu.c -o out/guest-cpu-test
     out/guest-cpu-test
+    c++ -std=c++20 -O2 -g -Wall -Wextra -Werror -fPIC -shared tests/test_aot_abi_lib.cpp -o out/libtest-aot-abi.so
+    c++ -std=c++20 -O2 -g -Wall -Wextra -Werror -rdynamic -Isrc -Icpu tests/test_aot_abi.cpp cpu/guest_cpu_aot.cpp -ldl -o out/aot-abi-test
+    out/aot-abi-test out/libtest-aot-abi.so
+    c++ -std=c++20 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_prepare_boot_cli.cpp src/prepare_boot.cpp -o out/prepare-boot-cli
+    c++ -std=c++20 -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_android_builder.c src/android_builder.cpp -o out/android-builder-test
+    out/android-builder-test
 fi

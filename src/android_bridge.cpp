@@ -21,7 +21,9 @@
 #include <vector>
 
 #include "../gpu/vwgpu.h"
+#include "android_builder.h"
 #include "guest_cpu.h"
+#include "prepare_boot.h"
 
 #if defined(VW_HAS_ADRENOTOOLS) && defined(__aarch64__)
 #include <adrenotools/driver.h>
@@ -203,10 +205,10 @@ void TryLoadCustomAdrenoDriver(const std::string& base_dir) {
 // First-run / setup mode when boot.bin has not been copied to the device yet:
 // initializes the real Vulkan window, presenter, and ImGui overlay so GPU compatibility,
 // Adreno/Turnip driver status, and swapchain presentation are verified live.
-int RunSetupMode(const std::string& base_dir, const std::string& game_dir, const std::string& user_dir) {
+int RunSetupMode(const std::string& base_dir, const std::string& game_dir, const std::string& user_dir,
+                 const std::string& prepared_info, const std::string& boot_linked_path) {
     __android_log_print(ANDROID_LOG_INFO, kLogTag,
-                        "Setup mode: no %s/boot.bin found; starting Vulkan presenter diagnostics",
-                        game_dir.c_str());
+                        "Setup mode: game_dir=%s | %s", game_dir.c_str(), prepared_info.c_str());
     VwGpuConfig cfg{};
     cfg.title = "Unicorn Overlord (Android)";
     cfg.serial = "CUSA36381";
@@ -226,15 +228,39 @@ int RunSetupMode(const std::string& base_dir, const std::string& game_dir, const
                         g_driver_status.c_str(), guest_cpu_aot_status(), base_dir.c_str());
 
     const std::string turnip_path = base_dir + "/drivers/libvulkan_freedreno.so";
+    const std::string native_lib_dir = GetAndroidNativeLibDir();
+    const std::string worker_exe = native_lib_dir + "libuorecomp.so";
+    const std::string out_aot_dir = user_dir + "/aot";
+    EnsureDir(out_aot_dir);
+    const std::string out_aot_so = out_aot_dir + "/libuoaot.so";
+    std::string status_line = prepared_info;
+
     auto open_setup_dialog = [&]() {
         const std::string saved_dir = ReadSavedGameDir(user_dir);
         const std::string active_game_dir = saved_dir.empty() ? game_dir : saved_dir;
-        const std::string item0 = "Select Game Folder (PS4 Dump)  [Current: " + active_game_dir + "]";
-        const std::string item1 = "Import Custom Mesa Turnip Driver (.zip or .so)";
-        const std::string item2 = FileExists(turnip_path)
+        VwBuildSnapshot snap{};
+        vw_builder_snapshot(&snap);
+        const bool has_boot = FileExists(boot_linked_path);
+        const bool has_worker = FileExists(worker_exe);
+
+        const std::string item0 = "Select Game Folder (PS4 Dump)  [" + active_game_dir + "]";
+        std::string item1;
+        if (snap.state == VW_BUILD_RUNNING) {
+            char pbuf[192];
+            std::snprintf(pbuf, sizeof(pbuf), "Building Native ARM64 Code: %d%% (%s) — Tap to Pause",
+                          int(snap.fraction * 100.0f), snap.stage);
+            item1 = pbuf;
+        } else if (has_boot && has_worker) {
+            item1 = "Build Native ARM64 Code on This Phone (keep charger connected)";
+        } else if (has_boot) {
+            item1 = "Boot Ready! Place aot/libuoaot.so in game/aot/ (on-device compiler pending)";
+        } else {
+            item1 = "Status: " + status_line;
+        }
+        const std::string item2 = "Import Custom Mesa Turnip Driver (.zip or .so)";
+        const std::string item3 = FileExists(turnip_path)
             ? "Reset to System Adreno Driver (remove custom Turnip)"
             : ("Driver: " + g_driver_status);
-        const std::string item3 = std::string("CPU: ") + guest_cpu_aot_status();
         const std::string item4 = "Tap 'Menu' (top-right) for FSR 1, Anime4K, FPS limit & touch controls";
         const char* items[5] = {item0.c_str(), item1.c_str(), item2.c_str(), item3.c_str(), item4.c_str()};
         vwgpu_choice_begin("Unicorn Overlord (Android / Adreno)", items, nullptr, 5, 0);
@@ -250,14 +276,30 @@ int RunSetupMode(const std::string& base_dir, const std::string& game_dir, const
             __android_log_print(ANDROID_LOG_INFO, kLogTag,
                                 "Android Vulkan presenter heartbeat: frame %d presented", frames);
         }
+        VwBuildSnapshot snap{};
+        vw_builder_snapshot(&snap);
+        if (snap.state == VW_BUILD_RUNNING && (frames % 30) == 0) {
+            open_setup_dialog();
+        }
         const int picked = vwgpu_choice_poll();
         if (picked == 0) {
             LaunchAndroidGameFolderPicker();
             open_setup_dialog();
         } else if (picked == 1) {
+            if (snap.state == VW_BUILD_RUNNING) {
+                vw_builder_cancel();
+            } else if (FileExists(boot_linked_path) && FileExists(worker_exe)) {
+                const std::string saved_dir = ReadSavedGameDir(user_dir);
+                const std::string active_game_dir = saved_dir.empty() ? game_dir : saved_dir;
+                vw_builder_start(worker_exe.c_str(), boot_linked_path.c_str(), active_game_dir.c_str(),
+                                 (base_dir + "/bundle").c_str(), (base_dir + "/variants").c_str(),
+                                 out_aot_so.c_str(), 4);
+            }
+            open_setup_dialog();
+        } else if (picked == 2) {
             LaunchAndroidTurnipPicker();
             open_setup_dialog();
-        } else if (picked == 2 && FileExists(turnip_path)) {
+        } else if (picked == 3 && FileExists(turnip_path)) {
             std::remove(turnip_path.c_str());
             g_driver_status = "Custom Turnip removed; restart app to use system driver";
             open_setup_dialog();
@@ -317,18 +359,58 @@ int SDL_main(int argc, char* argv[]) {
 
     TryLoadCustomAdrenoDriver(base_dir);
 
-    const std::string boot_bin = game_dir + "/boot.bin";
-    if (!FileExists(boot_bin)) {
-        return RunSetupMode(base_dir, game_dir, user_dir);
+    // On-device preparation: if game_dir contains eboot.bin, automatically build G3PROBE5
+    // user/boot-linked.bin and G3CONT01 user/content.bin on the phone (read-only on game_dir).
+    const std::string boot_linked = user_dir + "/boot-linked.bin";
+    const std::string content_bin = user_dir + "/content.bin";
+    std::string prep_status = "Select your PS4 dump folder containing eboot.bin + sce_module/";
+
+    if (!FileExists(boot_linked) && FileExists(game_dir + "/eboot.bin")) {
+        VwPrepareRequest preq{};
+        preq.game_dir = game_dir.c_str();
+        preq.out_boot_path = boot_linked.c_str();
+        preq.out_content_path = content_bin.c_str();
+        VwPrepareResult pres{};
+        char perr[256]{};
+        __android_log_print(ANDROID_LOG_INFO, kLogTag, "Preparing G3PROBE5 boot-linked.bin on-device from %s",
+                            game_dir.c_str());
+        if (vw_prepare_game_boot(&preq, &pres, perr, sizeof(perr))) {
+            __android_log_print(ANDROID_LOG_INFO, kLogTag,
+                                "Prepared %s (%s/%s): %llu bytes, %u PRXs, %u bindings, fs->gs=%u, ret=%d",
+                                pres.title_id, pres.app_ver, pres.version,
+                                static_cast<unsigned long long>(pres.image_size),
+                                pres.module_count, pres.binding_count, pres.fs_patched, pres.init_env_is_ret);
+            prep_status = std::string("Prepared ") + pres.title_id + " (" + pres.app_ver + ")";
+        } else {
+            __android_log_print(ANDROID_LOG_ERROR, kLogTag, "On-device prepare failed: %s", perr);
+            prep_status = std::string("Prepare error: ") + perr;
+        }
+    }
+
+    const std::string boot_to_run = FileExists(boot_linked) ? boot_linked : (game_dir + "/boot.bin");
+    const bool has_boot = FileExists(boot_to_run);
+    const bool has_aot =
+#if defined(__aarch64__)
+        FileExists(game_dir + "/aot/libuoaot.so") || FileExists(user_dir + "/aot/libuoaot.so") ||
+        (std::getenv("VW_AOT_LIB") && FileExists(std::getenv("VW_AOT_LIB")));
+#else
+        true;
+#endif
+    if (!has_boot || !has_aot) {
+        return RunSetupMode(base_dir, game_dir, user_dir, prep_status, boot_linked);
     }
 
     std::vector<std::string> arg_storage = {
         "vwport",
-        boot_bin,
+        boot_to_run,
         "--app0", game_dir,
         "--user", user_dir,
         "--timeout", "0"
     };
+    if (FileExists(content_bin)) {
+        arg_storage.push_back("--content");
+        arg_storage.push_back(content_bin);
+    }
     std::vector<char*> c_argv;
     c_argv.reserve(arg_storage.size() + 1);
     for (auto& s : arg_storage) c_argv.push_back(s.data());

@@ -56,18 +56,18 @@ static void vwcpu_host_call(void* fn, const HostArgs* args, HostResult* result) 
 
 namespace {
 
-// AOT library ABI v2 structures (matching Bloodborne-android-rebuild-tool / FEX-IR AOT).
-using AotUnitFn = void (*)(GuestState* s, uint64_t image_base);
+// AOT library ABI v2 structures (exact match to Bloodborne-android-rebuild-tool docs/RECOMP_ABI.md).
+using AotUnitFn = void (*)(GuestState* s);
 
 struct AotUnit {
-    uint32_t offset;
-    uint32_t size;
+    uint64_t vaddr;
     AotUnitFn fn;
 };
+static_assert(sizeof(AotUnit) == 16, "AotUnit must match 16-byte ABI v2 layout");
 
 struct AotFunc {
-    uint32_t start;
-    uint32_t end;
+    uint64_t start;
+    uint64_t end;
     uint32_t first_unit;
     uint32_t unit_count;
 };
@@ -114,9 +114,11 @@ void PublishHookTableLocked() {
 // Loaded AOT shared library state.
 void* g_aot_handle = nullptr;
 const AotUnit* g_units = nullptr;
-uint32_t g_unit_count = 0;
+uint64_t g_unit_count = 0;
 const AotFunc* g_funcs = nullptr;
-uint32_t g_func_count = 0;
+uint64_t g_func_count = 0;
+uint64_t* g_aot_image_base_ptr = nullptr;
+uint8_t* g_aot_dirty = nullptr;
 uint64_t g_abi_flags = 0;
 char g_aot_status[256] = "AOT library not loaded (set VW_AOT_LIB or place aot/libuoaot.so in game folder)";
 
@@ -137,30 +139,33 @@ thread_local ThreadCtx t_ctx;
 
 ThreadCtx& CurrentCtx() {
     if (!t_ctx.initialized) {
-        std::memset(&t_ctx.state, 0, sizeof(t_ctx.state));
+        t_ctx.state = GuestState{};
         vwaot::ResetGuestState(t_ctx.state);
         t_ctx.initialized = true;
     }
     return t_ctx;
 }
 
-const AotUnit* FindUnit(uint32_t offset) {
+const AotUnit* FindUnit(uint64_t offset, uint64_t* out_index = nullptr) {
     if (!g_units || g_unit_count == 0) return nullptr;
-    uint32_t lo = 0, hi = g_unit_count;
+    uint64_t lo = 0, hi = g_unit_count;
     while (lo < hi) {
-        const uint32_t mid = lo + (hi - lo) / 2;
-        if (g_units[mid].offset < offset) lo = mid + 1;
+        const uint64_t mid = lo + (hi - lo) / 2;
+        if (g_units[mid].vaddr < offset) lo = mid + 1;
         else hi = mid;
     }
-    if (lo < g_unit_count && g_units[lo].offset == offset) return &g_units[lo];
+    if (lo < g_unit_count && g_units[lo].vaddr == offset) {
+        if (out_index) *out_index = lo;
+        return &g_units[lo];
+    }
     return nullptr;
 }
 
-const AotFunc* FindFuncContaining(uint32_t offset) {
+const AotFunc* FindFuncContaining(uint64_t offset) {
     if (!g_funcs || g_func_count == 0) return nullptr;
-    uint32_t lo = 0, hi = g_func_count;
+    uint64_t lo = 0, hi = g_func_count;
     while (lo < hi) {
-        const uint32_t mid = lo + (hi - lo) / 2;
+        const uint64_t mid = lo + (hi - lo) / 2;
         if (g_funcs[mid].end <= offset) lo = mid + 1;
         else hi = mid;
     }
@@ -183,7 +188,7 @@ bool TryInvokeHook(GuestState& s) {
     regs.rip = s.rip;
     regs.mxcsr = s.mxcsr;
     for (int i = 0; i < 16; ++i) {
-        std::memcpy(regs.ymm[i], s.xmm.avx.data[i], 16);
+        std::memcpy(regs.ymm[i], s.xmm.sse.data[i], 16);
         std::memcpy(regs.ymm[i] + 16, s.avx_high[i], 16);
     }
 
@@ -196,7 +201,7 @@ bool TryInvokeHook(GuestState& s) {
     std::memcpy(s.gregs, regs.gpr, sizeof(s.gregs));
     s.rip = regs.rip;
     for (int i = 0; i < 16; ++i) {
-        std::memcpy(s.xmm.avx.data[i], regs.ymm[i], 16);
+        std::memcpy(s.xmm.sse.data[i], regs.ymm[i], 16);
         std::memcpy(s.avx_high[i], regs.ymm[i] + 16, 16);
     }
     return action != GUEST_HOOK_CONTINUE;
@@ -242,8 +247,8 @@ bool InvokeHostStub(GuestState& s) {
     args.stack_count = 4;
     args.stack = safe_stack_args + 2;
     for (int i = 0; i < 8; ++i) {
-        args.v[i][0] = s.xmm.avx.data[i][0];
-        args.v[i][1] = s.xmm.avx.data[i][1];
+        args.v[i][0] = s.xmm.sse.data[i][0];
+        args.v[i][1] = s.xmm.sse.data[i][1];
     }
 
     HostResult res{};
@@ -259,10 +264,10 @@ bool InvokeHostStub(GuestState& s) {
 
     s.gregs[vwaot::RAX] = res.x[0];
     s.gregs[vwaot::RDX] = res.x[1];
-    s.xmm.avx.data[0][0] = res.v[0][0];
-    s.xmm.avx.data[0][1] = res.v[0][1];
-    s.xmm.avx.data[1][0] = res.v[1][0];
-    s.xmm.avx.data[1][1] = res.v[1][1];
+    s.xmm.sse.data[0][0] = res.v[0][0];
+    s.xmm.sse.data[0][1] = res.v[0][1];
+    s.xmm.sse.data[1][0] = res.v[1][0];
+    s.xmm.sse.data[1][1] = res.v[1][1];
     s.rip = ret_addr;
     return true;
 }
@@ -283,9 +288,9 @@ void RunDispatchLoop(GuestState& s) {
             std::_Exit(22);
         }
 
-        const uint32_t offset = static_cast<uint32_t>(s.rip - g_image_base);
+        const uint64_t offset = s.rip - g_image_base;
         if (const AotUnit* unit = FindUnit(offset)) {
-            unit->fn(&s, g_image_base);
+            unit->fn(&s);
             continue;
         }
 
@@ -294,10 +299,10 @@ void RunDispatchLoop(GuestState& s) {
         if (g_abi_flags & 1u) {
             if (const AotFunc* fn = FindFuncContaining(offset)) {
                 for (uint32_t i = 0; i < fn->unit_count; ++i) {
-                    const uint32_t uidx = fn->first_unit + i;
+                    const uint64_t uidx = static_cast<uint64_t>(fn->first_unit) + i;
                     if (uidx >= g_unit_count) break;
                     s.resume = 1;
-                    g_units[uidx].fn(&s, g_image_base);
+                    g_units[uidx].fn(&s);
                     if (s.resume == 0) {
                         resumed = true;
                         break;
@@ -307,7 +312,7 @@ void RunDispatchLoop(GuestState& s) {
             }
         }
         if (!resumed) {
-            std::fprintf(stderr, "STOP: ARM64 AOT missing unit for guest offset +0x%x (RIP=0x%" PRIx64 ")\n",
+            std::fprintf(stderr, "STOP: ARM64 AOT missing unit for guest offset +0x%" PRIx64 " (RIP=0x%" PRIx64 ")\n",
                          offset, s.rip);
             std::fflush(stderr);
             std::_Exit(22);
@@ -329,13 +334,38 @@ void bbr_dispatch(GuestState* s) {
     if (InvokeHostStub(*s)) return;
     if (TryInvokeHook(*s)) return;
     if (g_units && s->rip >= g_image_base && s->rip - g_image_base < g_image_size) {
-        const uint32_t offset = static_cast<uint32_t>(s->rip - g_image_base);
+        const uint64_t offset = s->rip - g_image_base;
         if (const AotUnit* unit = FindUnit(offset)) {
-            unit->fn(s, g_image_base);
+            unit->fn(s);
             return;
         }
     }
     std::fprintf(stderr, "STOP: bbr_dispatch miss at RIP=0x%" PRIx64 "\n", s->rip);
+    std::fflush(stderr);
+    std::_Exit(22);
+}
+
+__attribute__((visibility("default")))
+void bbr_dispatch_call(GuestState* s) {
+    bbr_dispatch(s);
+}
+
+__attribute__((visibility("default")))
+void bbr_dispatch_tail(GuestState* s) {
+    bbr_dispatch(s);
+}
+
+__attribute__((visibility("default")))
+void bbr_dirty_entry(GuestState* s, uint64_t vaddr) {
+    if (!s) return;
+    s->rip = g_image_base + vaddr;
+    if (TryInvokeHook(*s)) return;
+    if (InvokeHostStub(*s)) return;
+    if (const AotUnit* unit = FindUnit(vaddr)) {
+        unit->fn(s);
+        return;
+    }
+    std::fprintf(stderr, "STOP: bbr_dirty_entry miss at vaddr=0x%" PRIx64 "\n", vaddr);
     std::fflush(stderr);
     std::_Exit(22);
 }
@@ -357,6 +387,9 @@ void guest_cpu_code(uintptr_t base, size_t size) {
         g_image_size = size;
     } else if (base + size > g_image_base + g_image_size) {
         g_image_size = (base + size) - g_image_base;
+    }
+    if (g_aot_image_base_ptr) {
+        *g_aot_image_base_ptr = static_cast<uint64_t>(g_image_base);
     }
 }
 
@@ -382,10 +415,10 @@ int guest_cpu_load_aot(const char* so_path) {
     }
     const auto* abi_ver = static_cast<const uint32_t*>(dlsym(handle, "bbr_abi_version"));
     const auto* units = static_cast<const AotUnit*>(dlsym(handle, "bbr_units"));
-    const auto* unit_count = static_cast<const uint32_t*>(dlsym(handle, "bbr_unit_count"));
-    if (!abi_ver || *abi_ver < 2 || !units || !unit_count || *unit_count == 0) {
+    const auto* unit_count = static_cast<const uint64_t*>(dlsym(handle, "bbr_unit_count"));
+    if (!abi_ver || *abi_ver != 2 || !units || !unit_count || *unit_count == 0) {
         std::snprintf(g_aot_status, sizeof(g_aot_status),
-                      "%s: incompatible or incomplete AOT library (need ABI >= 2)", path);
+                      "%s: incompatible or incomplete AOT library (need exact ABI v2)", path);
         dlclose(handle);
         return 0;
     }
@@ -393,12 +426,17 @@ int guest_cpu_load_aot(const char* so_path) {
     g_units = units;
     g_unit_count = *unit_count;
     g_funcs = static_cast<const AotFunc*>(dlsym(handle, "bbr_funcs"));
-    const auto* func_count = static_cast<const uint32_t*>(dlsym(handle, "bbr_func_count"));
+    const auto* func_count = static_cast<const uint64_t*>(dlsym(handle, "bbr_func_count"));
     g_func_count = func_count ? *func_count : 0;
+    g_aot_image_base_ptr = static_cast<uint64_t*>(dlsym(handle, "bbr_image_base"));
+    if (g_aot_image_base_ptr && g_image_base) {
+        *g_aot_image_base_ptr = static_cast<uint64_t>(g_image_base);
+    }
+    g_aot_dirty = static_cast<uint8_t*>(dlsym(handle, "bbr_dirty"));
     const auto* abi_flags = static_cast<const uint64_t*>(dlsym(handle, "bbr_abi_flags"));
     g_abi_flags = abi_flags ? *abi_flags : 0;
     std::snprintf(g_aot_status, sizeof(g_aot_status),
-                  "loaded %s (ABI v%u, %u units, %u funcs)", path, *abi_ver, g_unit_count, g_func_count);
+                  "loaded %s (ABI v%u, %" PRIu64 " units, %" PRIu64 " funcs)", path, *abi_ver, g_unit_count, g_func_count);
     std::printf("CPU: ARM64 AOT %s\n", g_aot_status);
     return 1;
 }
@@ -585,6 +623,12 @@ int guest_cpu_hook_slot(uintptr_t address, size_t size, GuestHookEx hook, void* 
         g_hooks.insert(it, HookEntry{address, size, hook, context});
     }
     PublishHookTableLocked();
+    if (g_aot_dirty && g_image_base && address >= g_image_base && address - g_image_base < g_image_size) {
+        uint64_t uidx = 0;
+        if (FindUnit(address - g_image_base, &uidx)) {
+            g_aot_dirty[uidx] = 1;
+        }
+    }
     return 1;
 }
 
@@ -605,6 +649,12 @@ void guest_cpu_hook_slot_clear(uintptr_t address) {
     if (it != g_hooks.end() && it->address == address) {
         g_hooks.erase(it);
         PublishHookTableLocked();
+        if (g_aot_dirty && g_image_base && address >= g_image_base && address - g_image_base < g_image_size) {
+            uint64_t uidx = 0;
+            if (FindUnit(address - g_image_base, &uidx)) {
+                g_aot_dirty[uidx] = 0;
+            }
+        }
     }
 }
 
