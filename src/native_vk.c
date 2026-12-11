@@ -92,6 +92,7 @@ static int features_present(VkPhysicalDevice gpu) {
     has_mirror_clamp_to_edge = f12.samplerMirrorClampToEdge != 0;
     has_dual_src_blend = f.features.dualSrcBlend != 0;
     has_bc_compression = f.features.textureCompressionBC != 0;
+    /* VW_VK_NO_BC=1 forces the software BC1-BC7 -> RGBA8 decode path for testing. */
     if (getenv("VW_VK_NO_BC") && getenv("VW_VK_NO_BC")[0] == '1') has_bc_compression = 0;
     is_uma_gpu = (p.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
     if (!has_bc_compression)

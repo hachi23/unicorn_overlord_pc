@@ -30,12 +30,10 @@
 #include <string.h>
 
 #ifndef ABI
-#ifndef ABI
 #if defined(__x86_64__) || defined(_M_X64)
 #define ABI __attribute__((sysv_abi))
 #else
 #define ABI
-#endif
 #endif
 #endif
 

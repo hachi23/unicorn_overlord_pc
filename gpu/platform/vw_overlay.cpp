@@ -60,6 +60,7 @@ extern "C" const unsigned char vw_font_ttf[];
 extern "C" const unsigned char vw_font_ttf_end[];
 
 namespace VwOverlay {
+void RetireChoiceTextures();
 
 namespace {
 
@@ -271,21 +272,225 @@ std::string OverlayText() {
     return P::Format(sample, items, s.overlay_layout == 0);
 }
 
+#ifdef __ANDROID__
+struct TouchButton {
+    const char* label;
+    float cx, cy, r; // normalized [0..1] screen coords (r relative to height)
+    uint32_t mask;
+};
+
+constexpr TouchButton kTouchButtons[] = {
+    // D-pad (mid-left)
+    {"U", 0.105f, 0.44f, 0.045f, 0x000010u},
+    {"D", 0.105f, 0.58f, 0.045f, 0x000040u},
+    {"L", 0.055f, 0.51f, 0.045f, 0x000080u},
+    {"R", 0.155f, 0.51f, 0.045f, 0x000020u},
+    // Face buttons (bottom-right)
+    {"/\\", 0.895f, 0.60f, 0.052f, 0x001000u}, // Triangle
+    {"O",   0.948f, 0.72f, 0.052f, 0x002000u}, // Circle
+    {"X",   0.895f, 0.84f, 0.052f, 0x004000u}, // Cross
+    {"[]",  0.842f, 0.72f, 0.052f, 0x008000u}, // Square
+    // Shoulders / triggers
+    {"L1",  0.07f,  0.14f, 0.045f, 0x000400u},
+    {"L2",  0.15f,  0.14f, 0.045f, 0x000100u},
+    {"R1",  0.85f,  0.14f, 0.045f, 0x000800u},
+    {"R2",  0.77f,  0.14f, 0.045f, 0x000200u},
+    // Center buttons
+    {"MAP", 0.42f,  0.90f, 0.042f, 0x100000u}, // Touchpad
+    {"OPT", 0.58f,  0.90f, 0.042f, 0x000008u}, // Options
+};
+
+constexpr float kStickCx = 0.12f;
+constexpr float kStickCy = 0.79f;
+constexpr float kStickRadius = 0.105f;
+
+// Top-right touch Menu pill (normalized rect).
+constexpr float kMenuBtnX0 = 0.90f, kMenuBtnY0 = 0.02f, kMenuBtnX1 = 0.99f, kMenuBtnY1 = 0.095f;
+
+struct TouchFingerOwner {
+    SDL_FingerID id = 0;
+    bool active = false;
+    int target = -1; // -2 = left stick, >=0 = index in kTouchButtons
+    float nx = 0.0f, ny = 0.0f;
+};
+
+std::mutex touch_pad_mutex;
+bool touch_controls_enabled = true;
+TouchFingerOwner touch_fingers[8]{};
+uint32_t touch_buttons_mask = 0;
+uint8_t touch_lx = 128, touch_ly = 128;
+
+void ClearTouchPadLocked() {
+    for (auto& f : touch_fingers) f = {};
+    touch_buttons_mask = 0;
+    touch_lx = 128;
+    touch_ly = 128;
+}
+
+void RecomputeTouchPadLocked(float aspect) {
+    uint32_t mask = 0;
+    uint8_t lx = 128, ly = 128;
+    for (const auto& f : touch_fingers) {
+        if (!f.active) continue;
+        if (f.target >= 0 && f.target < int(std::size(kTouchButtons))) {
+            mask |= kTouchButtons[f.target].mask;
+        } else if (f.target == -2) {
+            float dx = (f.nx - kStickCx) * aspect;
+            float dy = (f.ny - kStickCy);
+            const float len = std::sqrt(dx * dx + dy * dy);
+            if (len > kStickRadius && len > 0.0f) {
+                dx = dx * (kStickRadius / len);
+                dy = dy * (kStickRadius / len);
+            }
+            const float nx = dx / kStickRadius;
+            const float ny = dy / kStickRadius;
+            lx = uint8_t(std::clamp(int(128.0f + nx * 127.0f), 0, 255));
+            ly = uint8_t(std::clamp(int(128.0f + ny * 127.0f), 0, 255));
+        }
+    }
+    touch_buttons_mask = mask;
+    touch_lx = lx;
+    touch_ly = ly;
+}
+
+bool HandleAndroidTouchEvent(const SDL_Event& event) {
+    if (event.type != SDL_EVENT_FINGER_DOWN && event.type != SDL_EVENT_FINGER_MOTION &&
+        event.type != SDL_EVENT_FINGER_UP) {
+        return false;
+    }
+    const float x = event.tfinger.x;
+    const float y = event.tfinger.y;
+    const SDL_FingerID fid = event.tfinger.fingerID;
+
+    // Top-right Menu pill toggles the Dear ImGui overlay even in Setup mode or in-game.
+    if (event.type == SDL_EVENT_FINGER_DOWN &&
+        x >= kMenuBtnX0 && x <= kMenuBtnX1 && y >= kMenuBtnY0 && y <= kMenuBtnY1) {
+        std::scoped_lock tlock{touch_pad_mutex};
+        ClearTouchPadLocked();
+        SetOpen(!menu_open);
+        return true;
+    }
+
+    if (menu_open || choice_active || text_entry_active || !touch_controls_enabled) {
+        return false;
+    }
+
+    const ImVec2 ds = ImGui::GetIO().DisplaySize;
+    const float aspect = (ds.y > 1.0f) ? (ds.x / ds.y) : (16.0f / 9.0f);
+
+    std::scoped_lock tlock{touch_pad_mutex};
+    if (event.type == SDL_EVENT_FINGER_DOWN) {
+        int target = -1;
+        const float sdx = (x - kStickCx) * aspect;
+        const float sdy = (y - kStickCy);
+        if (sdx * sdx + sdy * sdy <= (kStickRadius * 1.25f) * (kStickRadius * 1.25f)) {
+            target = -2;
+        } else {
+            for (int i = 0; i < int(std::size(kTouchButtons)); ++i) {
+                const float dx = (x - kTouchButtons[i].cx) * aspect;
+                const float dy = (y - kTouchButtons[i].cy);
+                const float r = kTouchButtons[i].r * 1.2f;
+                if (dx * dx + dy * dy <= r * r) {
+                    target = i;
+                    break;
+                }
+            }
+        }
+        if (target == -1) return false;
+        for (auto& f : touch_fingers) {
+            if (!f.active) {
+                f = {fid, true, target, x, y};
+                break;
+            }
+        }
+        RecomputeTouchPadLocked(aspect);
+        return true;
+    }
+
+    for (auto& f : touch_fingers) {
+        if (!f.active || f.id != fid) continue;
+        if (event.type == SDL_EVENT_FINGER_UP) {
+            f = {};
+        } else {
+            f.nx = x;
+            f.ny = y;
+        }
+        RecomputeTouchPadLocked(aspect);
+        return true;
+    }
+    return false;
+}
+
+void DrawAndroidTouchOverlay(ImVec2 display_size) {
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    const float w = display_size.x;
+    const float h = display_size.y;
+
+    // Always draw top-right Menu pill.
+    const ImVec2 m0(kMenuBtnX0 * w, kMenuBtnY0 * h);
+    const ImVec2 m1(kMenuBtnX1 * w, kMenuBtnY1 * h);
+    dl->AddRectFilled(m0, m1, menu_open ? IM_COL32(217, 184, 115, 220) : IM_COL32(22, 24, 30, 175), 10.0f * base_scale);
+    dl->AddRect(m0, m1, IM_COL32(235, 210, 150, 220), 10.0f * base_scale, 0, 1.5f * base_scale);
+    const char* mlabel = menu_open ? "Close" : "Menu";
+    const ImVec2 msz = ImGui::CalcTextSize(mlabel);
+    dl->AddText(ImVec2((m0.x + m1.x - msz.x) * 0.5f, (m0.y + m1.y - msz.y) * 0.5f),
+                menu_open ? IM_COL32(18, 20, 24, 255) : IM_COL32(245, 240, 225, 255), mlabel);
+
+    if (menu_open || choice_active || text_entry_active || !touch_controls_enabled) {
+        return;
+    }
+
+    uint32_t held_mask = 0;
+    uint8_t lx = 128, ly = 128;
+    {
+        std::scoped_lock tlock{touch_pad_mutex};
+        held_mask = touch_buttons_mask;
+        lx = touch_lx;
+        ly = touch_ly;
+    }
+
+    // Left virtual analog stick.
+    const ImVec2 sc(kStickCx * w, kStickCy * h);
+    const float sr = kStickRadius * h;
+    dl->AddCircleFilled(sc, sr, IM_COL32(20, 22, 28, 95), 32);
+    dl->AddCircle(sc, sr, IM_COL32(220, 205, 165, 150), 32, 2.0f * base_scale);
+    const ImVec2 knob(sc.x + ((float(lx) - 128.0f) / 127.0f) * sr * 0.65f,
+                      sc.y + ((float(ly) - 128.0f) / 127.0f) * sr * 0.65f);
+    dl->AddCircleFilled(knob, sr * 0.38f, IM_COL32(235, 210, 150, 165), 24);
+
+    // Virtual buttons.
+    for (const auto& b : kTouchButtons) {
+        const ImVec2 c(b.cx * w, b.cy * h);
+        const float r = b.r * h;
+        const bool pressed = (held_mask & b.mask) != 0;
+        dl->AddCircleFilled(c, r, pressed ? IM_COL32(217, 184, 115, 190) : IM_COL32(20, 22, 28, 110), 24);
+        dl->AddCircle(c, r, pressed ? IM_COL32(255, 240, 190, 240) : IM_COL32(220, 205, 165, 160), 24, 2.0f * base_scale);
+        const ImVec2 tsz = ImGui::CalcTextSize(b.label);
+        dl->AddText(ImVec2(c.x - tsz.x * 0.5f, c.y - tsz.y * 0.5f),
+                    pressed ? IM_COL32(18, 20, 24, 255) : IM_COL32(245, 240, 225, 230), b.label);
+    }
+}
+#endif
+
 void ImageTab() {
     namespace G = VwGraphics;
     auto& s = VwSettings::Get();
     ImGui::SeparatorText("Display");
     if (BeginRows("##display")) {
+#ifndef __ANDROID__
         ChoiceRow("Display mode", s.display_mode, G::DisplayModeNames.data(), nullptr, G::DisplayModeCount,
                   "Windowed, borderless window or exclusive fullscreen.");
+#endif
         ChoiceRow("Screen fit", s.screen_fit, G::ScreenFitNames.data(), nullptr, G::ScreenFitCount,
                   "How the game fits a screen of another shape (such as 16:10): Fit keeps aspect with bars, "
                   "Stretch fills the whole screen without cropping.");
+#ifndef __ANDROID__
         ImGui::BeginDisabled(s.display_mode != G::Windowed);
         ChoiceRow("Window size", s.window_size, G::WindowSizeNames.data(), nullptr, int(G::WindowSizes.size()),
                   "The window's size in Windowed mode. Fit screen is the largest that fits your screen; a "
                   "larger size is shrunk to fit. The window can also be resized by dragging its edge.");
         ImGui::EndDisabled();
+#endif
         CheckRow("VSync", s.vsync, "Waits for the monitor: no tearing, a little more input delay.");
         ImGui::EndTable();
     }
@@ -445,6 +650,16 @@ void ControlsTab() {
                               "camera drifts by itself.");
         }
     }
+#ifdef __ANDROID__
+    {
+        bool touch_on = touch_controls_enabled;
+        if (ImGui::Checkbox("On-screen touch controls (hidden when a Bluetooth/USB controller is connected)", &touch_on)) {
+            std::scoped_lock tlock{touch_pad_mutex};
+            touch_controls_enabled = touch_on;
+            if (!touch_on) ClearTouchPadLocked();
+        }
+    }
+#endif
     ImGui::TextWrapped("Choose a box, then press the new key or controller button (Esc cancels). Applied at "
                        "once. Sticks and triggers stay as they are; keyboard sticks: WASD and the arrow keys.");
     if (ImGui::BeginTable("##controls", 3, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg)) {
@@ -658,15 +873,19 @@ void Menu() {
         ImGui::TextColored(ImVec4(0.85f, 0.72f, 0.45f, 1.0f), "%d change%s need%s a restart (unsaved progress is lost).",
                            changes, changes == 1 ? "" : "s", changes == 1 ? "s" : "");
         ImGui::SameLine();
-        ImGui::BeginDisabled(!std::getenv("VW_RESTART_COMMAND"));
-        if (ImGui::Button("Apply and restart")) {
-            // The new launch confirms the options once the game shows; run.py restores the
-            // previous ones if it never does (restart_unconfirmed).
-            s.restart_unconfirmed = true;
-            VwSettings::Save();
-            runtime_restart();
+        if (std::getenv("VW_RESTART_COMMAND")) {
+            if (ImGui::Button("Apply and restart")) {
+                // The new launch confirms the options once the game shows; run.py restores the
+                // previous ones if it never does (restart_unconfirmed).
+                s.restart_unconfirmed = true;
+                VwSettings::Save();
+                runtime_restart();
+            }
+        } else {
+            if (ImGui::Button("Save for next launch")) {
+                VwSettings::Save();
+            }
         }
-        ImGui::EndDisabled();
     } else {
         ImGui::NewLine();
     }
@@ -730,10 +949,12 @@ void ChoiceBox() {
     ImGui::SetNextWindowSizeConstraints(ImVec2(viewport->WorkSize.x * 0.36f, 0.0f),
                                         ImVec2(viewport->WorkSize.x * 0.8f, viewport->WorkSize.y * 0.8f));
     ImGui::SetNextWindowBgAlpha(0.94f);
-    ImGui::Begin("##choice", nullptr,
-                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
-                     ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
-                     ImGuiWindowFlags_NoFocusOnAppearing);
+    ImGuiWindowFlags choice_flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                    ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing;
+#ifndef __ANDROID__
+    choice_flags |= ImGuiWindowFlags_NoInputs;
+#endif
+    ImGui::Begin("##choice", nullptr, choice_flags);
     ImGui::TextColored(ImVec4(0.85f, 0.72f, 0.45f, 1.0f), "%s", choice_title.c_str());
     ImGui::Separator();
     // Save pictures are 228x128; rows without one keep the text aligned when others have one.
@@ -758,6 +979,14 @@ void ChoiceBox() {
             ImGui::Text("  %s", choice_items[i].c_str());
         }
         ImGui::EndGroup();
+#ifdef __ANDROID__
+        if (ImGui::IsItemClicked()) {
+            choice_index = i;
+            choice_result = i;
+            choice_active = false;
+            RetireChoiceTextures();
+        }
+#endif
         if (selected) {
             if (pictures) {
                 const ImVec2 min = ImGui::GetItemRectMin(), max = ImGui::GetItemRectMax();
@@ -1021,7 +1250,30 @@ bool HandleEvent(const SDL_Event& event) {
     if (!initialized) {
         return false;
     }
+#ifdef __ANDROID__
+    if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST || event.type == SDL_EVENT_DID_ENTER_BACKGROUND) {
+        std::scoped_lock tlock{touch_pad_mutex};
+        ClearTouchPadLocked();
+    }
+    if (HandleAndroidTouchEvent(event)) {
+        return true;
+    }
+#endif
     if (choice_active && !menu_open) {
+#ifdef __ANDROID__
+        // Allow touch-synthesized mouse clicks to select items in ChoiceBox.
+        if (event.type == SDL_EVENT_MOUSE_MOTION) {
+            const float density = PixelDensity(event.motion.windowID);
+            ImGui::GetIO().AddMousePosEvent(event.motion.x * density, event.motion.y * density);
+            return true;
+        }
+        if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+            if (event.button.button == SDL_BUTTON_LEFT) {
+                ImGui::GetIO().AddMouseButtonEvent(0, event.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
+            }
+            return true;
+        }
+#endif
         return HandleChoiceEvent(event);
     }
     if (binding_button >= 0) {
@@ -1150,9 +1402,13 @@ void ConfirmRestart() {
 }
 
 bool Visible() {
+#ifdef __ANDROID__
+    return initialized;
+#else
     const auto& s = VwSettings::Get();
     return initialized && (menu_open || text_entry_active || choice_active ||
                            choice_retiring || s.show_fps || key_legend_open || KeyHintShowing());
+#endif
 }
 
 bool CapturesInput() {
@@ -1249,6 +1505,9 @@ void Render(VkCommandBuffer cmdbuf, VkImageView view, VkExtent2D extent) {
     } else if (KeyHintShowing() && !menu_open) {
         KeyHint();
     }
+#ifdef __ANDROID__
+    DrawAndroidTouchOverlay(io.DisplaySize);
+#endif
     ImGui::Render();
 
     const VkRenderingAttachmentInfo attachment{
@@ -1281,4 +1540,24 @@ extern "C" void vwgpu_quit(void) {
     SDL_Event quit{};
     quit.type = SDL_EVENT_QUIT;
     SDL_PushEvent(&quit);
+}
+
+extern "C" int vwgpu_touch_pad_state(uint32_t* buttons, uint8_t* lx, uint8_t* ly, uint8_t* rx,
+                                     uint8_t* ry, uint8_t* l2, uint8_t* r2) {
+#ifdef __ANDROID__
+    std::scoped_lock tlock{VwOverlay::touch_pad_mutex};
+    if (!VwOverlay::touch_controls_enabled) return 0;
+    const uint32_t m = VwOverlay::touch_buttons_mask;
+    if (buttons) *buttons = m;
+    if (lx) *lx = VwOverlay::touch_lx;
+    if (ly) *ly = VwOverlay::touch_ly;
+    if (rx) *rx = 128;
+    if (ry) *ry = 128;
+    if (l2) *l2 = (m & 0x100u) ? 255 : 0;
+    if (r2) *r2 = (m & 0x200u) ? 255 : 0;
+    return 1;
+#else
+    (void)buttons; (void)lx; (void)ly; (void)rx; (void)ry; (void)l2; (void)r2;
+    return 0;
+#endif
 }

@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <memory>
 #include <mutex>
 #include <signal.h>
 #include <sys/mman.h>
@@ -86,15 +87,29 @@ void* (*g_map_fn)(size_t, int) = nullptr;
 void* g_host_fns[MAX_HOST_STUBS];
 std::atomic<size_t> g_host_fn_count{0};
 
-// Hook slot table (sorted by guest address for fast lookup).
+// Hook slot table (sorted by guest address; lock-free read-side snapshot).
 struct HookEntry {
     uintptr_t address;
     size_t size;
     GuestHookEx hook;
     void* context;
 };
+struct HookTable {
+    std::vector<HookEntry> entries;
+};
 std::vector<HookEntry> g_hooks;
+std::vector<std::unique_ptr<HookTable>> g_hook_snapshots;
+std::atomic<const HookTable*> g_hook_table{nullptr};
 std::atomic<size_t> g_hook_count{0};
+
+void PublishHookTableLocked() {
+    auto snap = std::make_unique<HookTable>();
+    snap->entries = g_hooks;
+    const HookTable* ptr = snap.get();
+    g_hook_snapshots.push_back(std::move(snap));
+    g_hook_table.store(ptr, std::memory_order_release);
+    g_hook_count.store(g_hooks.size(), std::memory_order_release);
+}
 
 // Loaded AOT shared library state.
 void* g_aot_handle = nullptr;
@@ -110,6 +125,8 @@ struct ThreadCtx {
     GuestState state;
     void* stack_top = nullptr;
     size_t stack_size = 0;
+    void* owned_stack_base = nullptr;
+    size_t owned_stack_size = 0;
     bool initialized = false;
     bool in_guest = false;
     bool in_host_call = false;
@@ -153,19 +170,13 @@ const AotFunc* FindFuncContaining(uint32_t offset) {
 }
 
 bool TryInvokeHook(GuestState& s) {
-    if (g_hook_count.load(std::memory_order_acquire) == 0) return false;
-    HookEntry match{};
-    bool found = false;
-    {
-        std::lock_guard<std::mutex> lk(g_lock);
-        auto it = std::lower_bound(g_hooks.begin(), g_hooks.end(), s.rip,
-                                   [](const HookEntry& e, uintptr_t addr) { return e.address < addr; });
-        if (it != g_hooks.end() && it->address == s.rip) {
-            match = *it;
-            found = true;
-        }
-    }
-    if (!found || !match.hook) return false;
+    const HookTable* table = g_hook_table.load(std::memory_order_acquire);
+    if (!table || table->entries.empty()) return false;
+    const auto& entries = table->entries;
+    auto it = std::lower_bound(entries.begin(), entries.end(), s.rip,
+                               [](const HookEntry& e, uintptr_t addr) { return e.address < addr; });
+    if (it == entries.end() || it->address != s.rip || !it->hook) return false;
+    const HookEntry match = *it;
 
     GuestRegsEx regs{};
     std::memcpy(regs.gpr, s.gregs, sizeof(regs.gpr));
@@ -203,8 +214,20 @@ bool InvokeHostStub(GuestState& s) {
     // Pop SysV x86-64 return address from guest stack.
     uint64_t ret_addr = 0;
     std::memcpy(&ret_addr, reinterpret_cast<const void*>(s.gregs[vwaot::RSP]), sizeof(ret_addr));
-    const uint64_t* guest_stack_args = reinterpret_cast<const uint64_t*>(s.gregs[vwaot::RSP] + 8);
+    const uintptr_t guest_args_addr = static_cast<uintptr_t>(s.gregs[vwaot::RSP] + 8);
     s.gregs[vwaot::RSP] += 8;
+
+    // Safely read up to 6 stack qwords (2 for x6/x7 + 4 for AAPCS64 stack spill) without
+    // reading past the end of the guest stack mapping when RSP is near stack_top.
+    ThreadCtx& ctx = CurrentCtx();
+    const uintptr_t stack_top = reinterpret_cast<uintptr_t>(ctx.stack_top);
+    const uintptr_t stack_base = (stack_top && ctx.stack_size <= stack_top) ? (stack_top - ctx.stack_size) : 0;
+    uint64_t safe_stack_args[6] = {};
+    for (size_t i = 0; i < 6; ++i) {
+        const uintptr_t p = guest_args_addr + i * sizeof(uint64_t);
+        if (stack_top && (p < stack_base || p + sizeof(uint64_t) > stack_top)) break;
+        std::memcpy(&safe_stack_args[i], reinterpret_cast<const void*>(p), sizeof(uint64_t));
+    }
 
     // Pack SysV x86-64 registers (rdi, rsi, rdx, rcx, r8, r9 + up to 2 stack args -> x0..x7, xmm0..7 -> q0..q7).
     HostArgs args{};
@@ -214,17 +237,16 @@ bool InvokeHostStub(GuestState& s) {
     args.x[3] = s.gregs[vwaot::RCX];
     args.x[4] = s.gregs[vwaot::R8];
     args.x[5] = s.gregs[vwaot::R9];
-    args.x[6] = guest_stack_args[0];
-    args.x[7] = guest_stack_args[1];
+    args.x[6] = safe_stack_args[0];
+    args.x[7] = safe_stack_args[1];
     args.stack_count = 4;
-    args.stack = guest_stack_args + 2;
+    args.stack = safe_stack_args + 2;
     for (int i = 0; i < 8; ++i) {
         args.v[i][0] = s.xmm.avx.data[i][0];
         args.v[i][1] = s.xmm.avx.data[i][1];
     }
 
     HostResult res{};
-    ThreadCtx& ctx = CurrentCtx();
     const bool prev_host = ctx.in_host_call;
     const uintptr_t prev_ret = ctx.last_return_addr;
     ctx.in_host_call = true;
@@ -426,7 +448,9 @@ uint64_t guest_cpu_call(uintptr_t fn, unsigned count, const uint64_t* args) {
             }
             ctx.stack_size = sz;
             ctx.stack_top = static_cast<uint8_t*>(mem) + sz;
-            s.gregs[vwaot::RSP] = reinterpret_cast<uintptr_t>(ctx.stack_top) & ~uintptr_t(15);
+            ctx.owned_stack_base = mem;
+            ctx.owned_stack_size = sz;
+            s.gregs[vwaot::RSP] = (reinterpret_cast<uintptr_t>(ctx.stack_top) - 64u) & ~uintptr_t(15);
         }
     }
 
@@ -465,6 +489,14 @@ __attribute__((visibility("default")))
 void guest_cpu_thread_end(void) {
     t_ctx.in_guest = false;
     t_ctx.in_host_call = false;
+    if (t_ctx.owned_stack_base && t_ctx.owned_stack_size) {
+        munmap(t_ctx.owned_stack_base, t_ctx.owned_stack_size);
+        t_ctx.owned_stack_base = nullptr;
+        t_ctx.owned_stack_size = 0;
+        t_ctx.stack_top = nullptr;
+        t_ctx.stack_size = 0;
+        t_ctx.state.gregs[vwaot::RSP] = 0;
+    }
 }
 
 __attribute__((visibility("default")))
@@ -552,16 +584,17 @@ int guest_cpu_hook_slot(uintptr_t address, size_t size, GuestHookEx hook, void* 
     } else {
         g_hooks.insert(it, HookEntry{address, size, hook, context});
     }
-    g_hook_count.store(g_hooks.size(), std::memory_order_release);
+    PublishHookTableLocked();
     return 1;
 }
 
 __attribute__((visibility("default")))
 int guest_cpu_has_hook_slot(uintptr_t address) {
-    std::lock_guard<std::mutex> lk(g_lock);
-    auto it = std::lower_bound(g_hooks.begin(), g_hooks.end(), address,
+    const HookTable* table = g_hook_table.load(std::memory_order_acquire);
+    if (!table) return 0;
+    auto it = std::lower_bound(table->entries.begin(), table->entries.end(), address,
                                [](const HookEntry& e, uintptr_t addr) { return e.address < addr; });
-    return (it != g_hooks.end() && it->address == address) ? 1 : 0;
+    return (it != table->entries.end() && it->address == address) ? 1 : 0;
 }
 
 __attribute__((visibility("default")))
@@ -571,7 +604,7 @@ void guest_cpu_hook_slot_clear(uintptr_t address) {
                                [](const HookEntry& e, uintptr_t addr) { return e.address < addr; });
     if (it != g_hooks.end() && it->address == address) {
         g_hooks.erase(it);
-        g_hook_count.store(g_hooks.size(), std::memory_order_release);
+        PublishHookTableLocked();
     }
 }
 

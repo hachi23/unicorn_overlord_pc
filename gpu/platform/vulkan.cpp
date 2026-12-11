@@ -15,11 +15,17 @@
 
 #ifdef __ANDROID__
 #include <cctype>
-extern "C" PFN_vkGetInstanceProcAddr vw_android_custom_vk_proc_addr(void) __attribute__((weak));
 
 static PFN_vkCmdBeginRendering pfn_vkCmdBeginRendering = nullptr;
 static PFN_vkCmdEndRendering pfn_vkCmdEndRendering = nullptr;
 static PFN_vkCmdPipelineBarrier2 pfn_vkCmdPipelineBarrier2 = nullptr;
+
+template <typename Fn>
+static Fn LoadDeviceProcOrKhr(VkDevice dev, const char* core_name, const char* khr_name) {
+    auto fn = reinterpret_cast<Fn>(vkGetDeviceProcAddr(dev, core_name));
+    if (!fn) fn = reinterpret_cast<Fn>(vkGetDeviceProcAddr(dev, khr_name));
+    return fn;
+}
 
 extern "C" {
 VKAPI_ATTR void VKAPI_CALL vkCmdBeginRendering(VkCommandBuffer cmd, const VkRenderingInfo* info) {
@@ -66,6 +72,7 @@ bool IsSupportedAndroidGpu(const VkPhysicalDeviceProperties& p) {
         return true;
     }
     // Allow Android Emulator GPUs (SwiftShader / ANGLE / Lavapipe / Goldfish) for PC testing.
+    // VW_ANDROID_ALLOW_EMULATOR=0 disables emulator GPUs to enforce strict Adreno-only testing.
     const char* allow_emu = std::getenv("VW_ANDROID_ALLOW_EMULATOR");
     const bool emu_allowed = (!allow_emu || allow_emu[0] != '0');
     if (emu_allowed && (ContainsCaseInsensitive(p.deviceName, "swiftshader") ||
@@ -194,6 +201,11 @@ bool CreateVulkan(Frontend::WindowSDL& w) {
     vkGetPhysicalDeviceFeatures2(vk.physical, &avail);
 
     VkPhysicalDeviceVulkan13Features f13{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    if (!avail13.synchronization2 || !avail13.dynamicRendering) {
+        std::printf("Vulkan: %s lacks required Vulkan 1.3 features (synchronization2=%u, dynamicRendering=%u)\n",
+                    properties.deviceName, avail13.synchronization2, avail13.dynamicRendering);
+        return false;
+    }
     f13.synchronization2 = avail13.synchronization2;
     f13.dynamicRendering = avail13.dynamicRendering;
     f13.shaderDemoteToHelperInvocation = avail13.shaderDemoteToHelperInvocation;
@@ -239,7 +251,10 @@ bool CreateVulkan(Frontend::WindowSDL& w) {
     features.features.logicOp = avail.features.logicOp;
 
     std::vector<const char*> device_extensions{VK_KHR_SWAPCHAIN_EXTENSION_NAME};
-    vk.push_descriptor = HasExtension(vk.physical, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+    // VW_NO_PUSH_DESCRIPTOR=1 forces the descriptor-pool fallback path for testing.
+    const char* no_push = std::getenv("VW_NO_PUSH_DESCRIPTOR");
+    const bool force_no_push = no_push && no_push[0] == '1';
+    vk.push_descriptor = !force_no_push && HasExtension(vk.physical, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
     if (vk.push_descriptor) {
         device_extensions.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
     } else {
@@ -266,21 +281,12 @@ bool CreateVulkan(Frontend::WindowSDL& w) {
     }
     vkGetDeviceQueue(vk.device, vk.family, 0, &vk.queue);
 #ifdef __ANDROID__
-    pfn_vkCmdBeginRendering = reinterpret_cast<PFN_vkCmdBeginRendering>(
-        vkGetDeviceProcAddr(vk.device, "vkCmdBeginRendering"));
-    if (!pfn_vkCmdBeginRendering)
-        pfn_vkCmdBeginRendering = reinterpret_cast<PFN_vkCmdBeginRendering>(
-            vkGetDeviceProcAddr(vk.device, "vkCmdBeginRenderingKHR"));
-    pfn_vkCmdEndRendering = reinterpret_cast<PFN_vkCmdEndRendering>(
-        vkGetDeviceProcAddr(vk.device, "vkCmdEndRendering"));
-    if (!pfn_vkCmdEndRendering)
-        pfn_vkCmdEndRendering = reinterpret_cast<PFN_vkCmdEndRendering>(
-            vkGetDeviceProcAddr(vk.device, "vkCmdEndRenderingKHR"));
-    pfn_vkCmdPipelineBarrier2 = reinterpret_cast<PFN_vkCmdPipelineBarrier2>(
-        vkGetDeviceProcAddr(vk.device, "vkCmdPipelineBarrier2"));
-    if (!pfn_vkCmdPipelineBarrier2)
-        pfn_vkCmdPipelineBarrier2 = reinterpret_cast<PFN_vkCmdPipelineBarrier2>(
-            vkGetDeviceProcAddr(vk.device, "vkCmdPipelineBarrier2KHR"));
+    pfn_vkCmdBeginRendering = LoadDeviceProcOrKhr<PFN_vkCmdBeginRendering>(
+        vk.device, "vkCmdBeginRendering", "vkCmdBeginRenderingKHR");
+    pfn_vkCmdEndRendering = LoadDeviceProcOrKhr<PFN_vkCmdEndRendering>(
+        vk.device, "vkCmdEndRendering", "vkCmdEndRenderingKHR");
+    pfn_vkCmdPipelineBarrier2 = LoadDeviceProcOrKhr<PFN_vkCmdPipelineBarrier2>(
+        vk.device, "vkCmdPipelineBarrier2", "vkCmdPipelineBarrier2KHR");
     if (!pfn_vkCmdBeginRendering || !pfn_vkCmdEndRendering || !pfn_vkCmdPipelineBarrier2) {
         std::printf("Vulkan: driver lacks Vulkan 1.3 dynamic rendering / synchronization2 procs\n");
         return false;

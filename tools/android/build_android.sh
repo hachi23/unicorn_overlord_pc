@@ -7,12 +7,16 @@ set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$ROOT"
 
-SDK="${ANDROID_HOME:-/home/tushar/Downloads/Contra/port/.local/toolchains/android-sdk}"
-NDK="${ANDROID_NDK_HOME:-$SDK/ndk/27.2.12479018}"
-SDL3_ARM64="${VW_SDL3_ARM64:-/home/tushar/Downloads/Contra/port/.local/android-arm64-build/_deps/sdl3-build}"
-SDL3_X86="${VW_SDL3_X86:-/home/tushar/Downloads/Contra/port/.local/android-x86_64-build/_deps/sdl3-build}"
-FFMPEG_ARM64="${VW_FFMPEG_ARM64:-/home/tushar/Downloads/Contra/port/.local/ffmpeg-android/prefix-arm64}"
-ADRENO="${VW_ADRENOTOOLS_DIR:-/home/tushar/Downloads/Contra/port/.local/toolchains/libadrenotools}"
+SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+if [[ -z "$SDK" ]]; then
+    echo "Error: set ANDROID_HOME or ANDROID_SDK_ROOT to your Android SDK directory" >&2
+    exit 1
+fi
+NDK="${ANDROID_NDK_HOME:-$(ls -d "$SDK"/ndk/* 2>/dev/null | sort -V | tail -n 1)}"
+SDL3_ARM64="${VW_SDL3_ARM64:-}"
+SDL3_X86="${VW_SDL3_X86:-}"
+FFMPEG_ARM64="${VW_FFMPEG_ARM64:-}"
+ADRENO="${VW_ADRENOTOOLS_DIR:-}"
 JNI="$ROOT/android/app/src/main/jniLibs"
 
 BUILD_EMU=0
@@ -25,11 +29,13 @@ cmake -S "$ROOT/gpu" -B "$ROOT/out/android-arm64" -G Ninja \
     -DANDROID_ABI=arm64-v8a \
     -DANDROID_PLATFORM=android-31 \
     -DANDROID_STL=c++_shared \
+    -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \
+    -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384" \
     -DCMAKE_BUILD_TYPE=RelWithDebInfo \
     -DVW_LTO=OFF -DVW_PGO=off \
-    -DVW_SDL3_DIR="$SDL3_ARM64" \
-    -DVW_FFMPEG_DIR="$FFMPEG_ARM64" \
-    -DVW_ADRENOTOOLS_DIR="$ADRENO"
+    ${SDL3_ARM64:+-DVW_SDL3_DIR="$SDL3_ARM64"} \
+    ${FFMPEG_ARM64:+-DVW_FFMPEG_DIR="$FFMPEG_ARM64"} \
+    ${ADRENO:+-DVW_ADRENOTOOLS_DIR="$ADRENO"}
 ninja -C "$ROOT/out/android-arm64" main main_hook hook_impl file_redirect_hook gsl_alloc_hook
 
 mkdir -p "$JNI/arm64-v8a"
@@ -43,10 +49,12 @@ if [[ "$BUILD_EMU" == "1" ]]; then
         -DANDROID_ABI=x86_64 \
         -DANDROID_PLATFORM=android-31 \
         -DANDROID_STL=c++_shared \
+        -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \
+        -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384" \
         -DCMAKE_BUILD_TYPE=RelWithDebInfo \
         -DVW_LTO=OFF -DVW_PGO=off \
         -DVW_NO_FFMPEG=ON \
-        -DVW_SDL3_DIR="$SDL3_X86"
+        ${SDL3_X86:+-DVW_SDL3_DIR="$SDL3_X86"}
     ninja -C "$ROOT/out/android-x86_64" main
     mkdir -p "$JNI/x86_64"
     cp "$ROOT/out/android-x86_64/libmain.so" "$JNI/x86_64/"

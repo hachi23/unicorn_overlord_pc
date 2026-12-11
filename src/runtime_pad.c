@@ -321,6 +321,10 @@ static void key_axis(uint8_t *axis, bool negative, bool positive) {
 /* Mouse buttons over the game window: left Cross, right Circle. The click that focuses the window
  * is not passed on (held buttons wait for release after the window gains focus). */
 static uint32_t mouse_buttons(void) {
+#ifdef __ANDROID__
+    /* On Android, SDL synthesizes mouse clicks from touch events; use the virtual touch pad instead. */
+    return 0;
+#else
     if (!SDL_WasInit(SDL_INIT_VIDEO)) return 0;
     static int wait_release;
     SDL_Window *w=SDL_GetMouseFocus();
@@ -331,6 +335,7 @@ static uint32_t mouse_buttons(void) {
     if (held&SDL_BUTTON_LMASK) b|=BTN_CROSS;
     if (held&SDL_BUTTON_RMASK) b|=BTN_CIRCLE;
     return b;
+#endif
 }
 static void sample_host(PadData *d) {
     memset(d,0,sizeof(*d));
@@ -369,6 +374,22 @@ static void sample_host(PadData *d) {
         // Back/Select on pads without a touch surface is a left-side click.
         if ((d->buttons & BTN_TOUCHPAD) && !d->touch_count) touch_click(d,0);
     }
+#ifdef __ANDROID__
+    else {
+        uint32_t tb = 0;
+        uint8_t tlx = 128, tly = 128, trx = 128, try_ = 128, tl2 = 0, tr2 = 0;
+        if (vwgpu_touch_pad_state(&tb, &tlx, &tly, &trx, &try_, &tl2, &tr2)) {
+            d->buttons |= tb;
+            d->left_x = tlx;
+            d->left_y = tly;
+            d->right_x = trx;
+            d->right_y = try_;
+            d->l2 = tl2;
+            d->r2 = tr2;
+            if ((d->buttons & BTN_TOUCHPAD) && !d->touch_count) touch_click(d, 0);
+        }
+    }
+#endif
     /* The keyboard works with or without a gamepad: its buttons add to the pad's, and a stick
      * follows the keys only while one of them is held. */
     if (!k) return;

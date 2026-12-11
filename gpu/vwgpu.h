@@ -91,6 +91,9 @@ int native_present_image(uint64_t address, void **image, uint32_t *width, uint32
 void vwgpu_presenter_drop_image(uint64_t vk_image);
 /* Presents the current overlay / last frame (used by Android setup mode before VideoOut opens). */
 void vwgpu_present_frame(void);
+/* Android on-screen virtual gamepad state (returns 1 when active and populates buttons/sticks/triggers). */
+int vwgpu_touch_pad_state(uint32_t *buttons, uint8_t *lx, uint8_t *ly, uint8_t *rx, uint8_t *ry,
+                          uint8_t *l2, uint8_t *r2);
 #ifdef __cplusplus
 }
 #endif

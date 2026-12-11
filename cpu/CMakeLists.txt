@@ -18,7 +18,7 @@ add_library(vwcpu ${VWCPU_KIND}
 target_include_directories(vwcpu PRIVATE "${CMAKE_CURRENT_LIST_DIR}" "${CMAKE_CURRENT_LIST_DIR}/../src")
 target_compile_features(vwcpu PRIVATE cxx_std_20)
 target_compile_options(vwcpu PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:-O2 -g -Wall -Wextra -Werror -fno-strict-aliasing>
+    $<$<COMPILE_LANGUAGE:CXX>:-O3 -g -Wall -Wextra -Werror -fno-strict-aliasing>
 )
 if (NOT ANDROID AND NOT WIN32)
     target_link_libraries(vwcpu PRIVATE dl)

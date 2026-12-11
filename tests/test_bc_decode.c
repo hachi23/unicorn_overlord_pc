@@ -31,6 +31,17 @@ int main(void) {
         }
     }
 
+    /* BC2: explicit 4-bit alpha (0xF -> 0xFF, 0x0 -> 0x00) + solid blue RGB565=0x001F. */
+    {
+        uint8_t blk[16] = {0xF0, 0xF0, 0xF0, 0xF0, 0xF0, 0xF0, 0xF0, 0xF0,
+                           0x1F, 0x00, 0x00, 0x00, 0, 0, 0, 0};
+        assert(vw_bc_decode_image(GNM_FMT_BC2, blk, rgba, 4, 4) == 1);
+        for (int i = 0; i < 16; ++i) {
+            assert(rgba[i * 4 + 0] == 0 && rgba[i * 4 + 1] == 0 && rgba[i * 4 + 2] == 255);
+            assert(rgba[i * 4 + 3] == ((i & 1) ? 255 : 0));
+        }
+    }
+
     /* BC3: alpha0=0x80, alpha1=0x80, indices=0 -> alpha=0x80; solid green RGB565=0x07E0. */
     {
         uint8_t blk[16] = {0x80, 0x80, 0, 0, 0, 0, 0, 0, 0xE0, 0x07, 0x00, 0x00, 0, 0, 0, 0};
@@ -57,16 +68,26 @@ int main(void) {
         assert(rgba[0] == 180 && rgba[1] == 90 && rgba[3] == 255);
     }
 
-    /* BC7 mode 6 (bit 6 set = 0x40): 7-bit endpoints + 1 p-bit = 8-bit exact RGBA.
-     * Set all bits after mode bit to 1 -> all endpoints = 0xFF, indices = max -> white opaque. */
-    {
+    /* BC7 modes 0..7: verify every mode decodes valid opaque/alpha endpoints without OOB. */
+    for (int mode = 0; mode < 8; ++mode) {
         uint8_t blk[16];
         memset(blk, 0xFF, sizeof(blk));
-        blk[0] = 0xC0; /* mode 6 (bit 6 = 1, bits 0..5 = 0), bit 7 = 1 */
+        /* Mode m has m trailing zero bits followed by a 1 bit, rest 1s -> max endpoints = 255. */
+        blk[0] = (uint8_t)(0xFFu << mode);
         assert(vw_bc_decode_image(GNM_FMT_BC7, blk, rgba, 4, 4) == 1);
         for (int i = 0; i < 16; ++i) {
             assert(rgba[i * 4 + 0] == 255 && rgba[i * 4 + 1] == 255 &&
                    rgba[i * 4 + 2] == 255 && rgba[i * 4 + 3] == 255);
+        }
+    }
+
+    /* BC7 invalid mode (first byte 0x00): must decode cleanly to transparent black. */
+    {
+        uint8_t blk[16] = {0};
+        assert(vw_bc_decode_image(GNM_FMT_BC7, blk, rgba, 4, 4) == 1);
+        for (int i = 0; i < 16; ++i) {
+            assert(rgba[i * 4 + 0] == 0 && rgba[i * 4 + 1] == 0 &&
+                   rgba[i * 4 + 2] == 0 && rgba[i * 4 + 3] == 0);
         }
     }
 

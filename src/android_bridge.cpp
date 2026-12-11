@@ -37,6 +37,9 @@ void StartLogcatRedirect() {
     if (pipe(pipe_fd) != 0) return;
     dup2(pipe_fd[1], STDOUT_FILENO);
     dup2(pipe_fd[1], STDERR_FILENO);
+    if (pipe_fd[1] != STDOUT_FILENO && pipe_fd[1] != STDERR_FILENO) {
+        close(pipe_fd[1]);
+    }
     setvbuf(stdout, nullptr, _IOLBF, 0);
     setvbuf(stderr, nullptr, _IONBF, 0);
     std::thread([fd = pipe_fd[0]]() {
@@ -73,6 +76,7 @@ std::string g_driver_status = "System Vulkan driver";
 
 void TryLoadCustomAdrenoDriver(const std::string& base_dir) {
 #if defined(VW_HAS_ADRENOTOOLS) && defined(__aarch64__)
+    // VW_TURNIP_DRIVER: optional absolute path to a custom Mesa Turnip libvulkan_freedreno.so.
     std::string driver_path;
     if (const char* env = std::getenv("VW_TURNIP_DRIVER"); env && *env && FileExists(env)) {
         driver_path = env;
@@ -152,11 +156,12 @@ int RunSetupMode(const std::string& base_dir, const std::string& game_dir, const
                         "Vulkan presenter initialized cleanly! Driver: %s | CPU: %s | BaseDir: %s",
                         g_driver_status.c_str(), guest_cpu_aot_status(), base_dir.c_str());
 
-    const std::string item0 = "Place PS4 dump (boot.bin + eboot.bin) in: " + game_dir;
+    const std::string item0 = "Place PS4 dump (boot.bin + eboot.bin + aot/libuoaot.so) in: " + game_dir;
     const std::string item1 = "Driver: " + g_driver_status;
     const std::string item2 = std::string("CPU: ") + guest_cpu_aot_status();
-    const char* items[3] = {item0.c_str(), item1.c_str(), item2.c_str()};
-    vwgpu_choice_begin("Unicorn Overlord (Android / Adreno)", items, nullptr, 3, 0);
+    const std::string item3 = "Tap 'Menu' (top-right) to configure FSR1, Anime4K, FPS limit & controls";
+    const char* items[4] = {item0.c_str(), item1.c_str(), item2.c_str(), item3.c_str()};
+    vwgpu_choice_begin("Unicorn Overlord (Android / Adreno)", items, nullptr, 4, 0);
 
     // Keep presenting the Vulkan swapchain + ImGui setup dialog at 60 Hz until the activity ends.
     int frames = 0;
@@ -169,7 +174,7 @@ int RunSetupMode(const std::string& base_dir, const std::string& game_dir, const
         }
         if (vwgpu_choice_poll() >= 0) {
             // Re-open info dialog if tapped.
-            vwgpu_choice_begin("Unicorn Overlord (Android / Adreno)", items, nullptr, 3, 0);
+            vwgpu_choice_begin("Unicorn Overlord (Android / Adreno)", items, nullptr, 4, 0);
         }
         SDL_Delay(16);
     }
@@ -191,10 +196,23 @@ int SDL_main(int argc, char* argv[]) {
     const std::string base_dir = (ext && *ext) ? ext : ((intr && *intr) ? intr : "/data/local/tmp/unicorn_overlord");
     const std::string game_dir = base_dir + "/game";
     const std::string user_dir = base_dir + "/user";
+    const std::string config_path = user_dir + "/vw.ini";
     EnsureDir(base_dir);
     EnsureDir(game_dir);
     EnsureDir(user_dir);
     EnsureDir(base_dir + "/drivers");
+    EnsureDir(base_dir + "/mods");
+    EnsureDir(base_dir + "/dlc");
+    EnsureDir(base_dir + "/languages");
+    EnsureDir(base_dir + "/logs");
+
+    // Ensure vw.ini, mods, DLC, and logs resolve to writable app storage instead of '/'.
+    setenv("VW_CONFIG", config_path.c_str(), 0);
+    setenv("VW_DATA_DIR", base_dir.c_str(), 0);
+    setenv("VW_MODS_DIR", (base_dir + "/mods").c_str(), 0);
+    setenv("VW_DLC_DIR", (base_dir + "/dlc").c_str(), 0);
+    setenv("VW_LOG_DIR", (base_dir + "/logs").c_str(), 0);
+    (void)chdir(base_dir.c_str());
 
     __android_log_print(ANDROID_LOG_INFO, kLogTag,
                         "Unicorn Overlord Android starting (arch=%s, base=%s)",

@@ -833,7 +833,7 @@ void Show(VkImage image, u32 width, u32 height, DisplayFormat format, bool draw,
     u32 index = 0;
     VkResult acquired = vkAcquireNextImageKHR(vk.device, swapchain.handle, UINT64_MAX, slot.acquired,
                                               VK_NULL_HANDLE, &index);
-    if (acquired == VK_ERROR_OUT_OF_DATE_KHR) {
+    if (acquired == VK_ERROR_OUT_OF_DATE_KHR || acquired == VK_ERROR_SURFACE_LOST_KHR) {
         if (!UpdateSwapchain(true)) return;
         acquired = vkAcquireNextImageKHR(vk.device, swapchain.handle, UINT64_MAX, slot.acquired, VK_NULL_HANDLE,
                                          &index);
@@ -954,6 +954,10 @@ void PresenterInit() {
     if (vk.push_descriptor) {
         PushDescriptorSet = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(
             vkGetDeviceProcAddr(vk.device, "vkCmdPushDescriptorSetKHR"));
+        if (!PushDescriptorSet) {
+            std::printf("Vulkan: vkCmdPushDescriptorSetKHR unresolved; using descriptor pool fallback\n");
+            vk.push_descriptor = false;
+        }
     }
     swapchain.ChooseFormat();
     swapchain.ChooseMode();
@@ -976,12 +980,14 @@ void PresenterInit() {
         if (!vk.push_descriptor) {
             const VkDescriptorPoolSize sizes[] = {
                 {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 128},
+                {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 64},
+                {VK_DESCRIPTOR_TYPE_SAMPLER, 64},
                 {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 64},
                 {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32},
             };
             const VkDescriptorPoolCreateInfo dp_info{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-                                                     .maxSets = 64,
-                                                     .poolSizeCount = 3,
+                                                     .maxSets = 128,
+                                                     .poolSizeCount = u32(std::size(sizes)),
                                                      .pPoolSizes = sizes};
             Check(vkCreateDescriptorPool(vk.device, &dp_info, nullptr, &slot.desc_pool), "presenter descriptor pool");
         }
