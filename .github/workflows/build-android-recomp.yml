@@ -5,6 +5,12 @@
 name: Build Android On-Device Recompiler (libuorecomp.so)
 
 on:
+  push:
+    branches:
+      - feat/arm64-android
+    paths:
+      - 'tools/recomp/**'
+      - '.github/workflows/build-android-recomp.yml'
   workflow_dispatch:
     inputs:
       release_tag:
