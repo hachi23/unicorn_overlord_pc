@@ -3,6 +3,11 @@
 // share (one graphics queue). The device turns on every core feature the GPU offers except
 // robust buffer access (slow, and nothing here reads out of bounds), plus swapchains, push
 // descriptors (the post passes) and the memory budget (the performance overlay) when present.
+#ifdef __ANDROID__
+#ifndef VK_USE_PLATFORM_ANDROID_KHR
+#define VK_USE_PLATFORM_ANDROID_KHR
+#endif
+#endif
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -15,29 +20,9 @@
 
 #ifdef __ANDROID__
 #include <cctype>
-
-static PFN_vkCmdBeginRendering pfn_vkCmdBeginRendering = nullptr;
-static PFN_vkCmdEndRendering pfn_vkCmdEndRendering = nullptr;
-static PFN_vkCmdPipelineBarrier2 pfn_vkCmdPipelineBarrier2 = nullptr;
-
-template <typename Fn>
-static Fn LoadDeviceProcOrKhr(VkDevice dev, const char* core_name, const char* khr_name) {
-    auto fn = reinterpret_cast<Fn>(vkGetDeviceProcAddr(dev, core_name));
-    if (!fn) fn = reinterpret_cast<Fn>(vkGetDeviceProcAddr(dev, khr_name));
-    return fn;
-}
-
-extern "C" {
-VKAPI_ATTR void VKAPI_CALL vkCmdBeginRendering(VkCommandBuffer cmd, const VkRenderingInfo* info) {
-    pfn_vkCmdBeginRendering(cmd, info);
-}
-VKAPI_ATTR void VKAPI_CALL vkCmdEndRendering(VkCommandBuffer cmd) {
-    pfn_vkCmdEndRendering(cmd);
-}
-VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier2(VkCommandBuffer cmd, const VkDependencyInfo* info) {
-    pfn_vkCmdPipelineBarrier2(cmd, info);
-}
-} // extern "C"
+#include <android/native_window.h>
+#include "vk_dispatch.h"
+extern "C" PFN_vkGetInstanceProcAddr vw_android_custom_vk_proc_addr(void) __attribute__((weak));
 #endif
 
 namespace Platform {
@@ -120,13 +105,27 @@ bool CanPresent(VkPhysicalDevice gpu, u32& family) {
 } // namespace
 
 bool CreateVulkan(Frontend::WindowSDL& w) {
+    std::vector<const char*> extensions;
+#ifdef __ANDROID__
+    PFN_vkGetInstanceProcAddr custom_gipa = vw_android_custom_vk_proc_addr ? vw_android_custom_vk_proc_addr() : nullptr;
+    if (!vw_vk_dispatch_init(custom_gipa)) {
+        if (!custom_gipa || !vw_vk_dispatch_init(nullptr)) {
+            std::printf("Vulkan: failed to initialize Vulkan loader\n");
+            return false;
+        }
+        std::printf("Vulkan: custom Turnip loader init failed; fell back to system libvulkan.so\n");
+    }
+    extensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+    extensions.push_back(VK_KHR_ANDROID_SURFACE_EXTENSION_NAME);
+#else
     Uint32 extension_count = 0;
     const char* const* sdl_extensions = SDL_Vulkan_GetInstanceExtensions(&extension_count);
     if (!sdl_extensions) {
         std::printf("Vulkan: no window surface support (%s)\n", SDL_GetError());
         return false;
     }
-    std::vector<const char*> extensions(sdl_extensions, sdl_extensions + extension_count);
+    extensions.assign(sdl_extensions, sdl_extensions + extension_count);
+#endif
     std::vector<const char*> layers;
     if (const char* v = std::getenv("VW_VK_VALIDATION"); v && *v == '1') {
         layers.push_back("VK_LAYER_KHRONOS_validation");
@@ -143,13 +142,49 @@ bool CreateVulkan(Frontend::WindowSDL& w) {
                                              .enabledExtensionCount = u32(extensions.size()),
                                              .ppEnabledExtensionNames = extensions.data()};
     if (vkCreateInstance(&instance_info, nullptr, &vk.instance) != VK_SUCCESS) {
+#ifdef __ANDROID__
+        if (vw_vk_dispatch_is_custom()) {
+            std::printf("Vulkan: custom Turnip vkCreateInstance failed; retrying with system libvulkan.so\n");
+            if (!vw_vk_dispatch_init(nullptr) ||
+                vkCreateInstance(&instance_info, nullptr, &vk.instance) != VK_SUCCESS) {
+                std::printf("Vulkan: no instance (is a Vulkan driver installed?)\n");
+                return false;
+            }
+        } else {
+            std::printf("Vulkan: no instance (is a Vulkan driver installed?)\n");
+            return false;
+        }
+#else
         std::printf("Vulkan: no instance (is a Vulkan driver installed?)\n");
         return false;
+#endif
     }
+#ifdef __ANDROID__
+    if (!vw_vk_dispatch_load_instance(vk.instance)) {
+        std::printf("Vulkan: failed to load instance procs\n");
+        return false;
+    }
+    auto* anw = static_cast<ANativeWindow*>(
+        SDL_GetPointerProperty(SDL_GetWindowProperties(w.GetSDLWindow()),
+                               SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr));
+    if (!anw) {
+        std::printf("Vulkan: SDL window has no ANativeWindow\n");
+        return false;
+    }
+    const VkAndroidSurfaceCreateInfoKHR surf_info{
+        .sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR,
+        .window = anw,
+    };
+    if (vkCreateAndroidSurfaceKHR(vk.instance, &surf_info, nullptr, &vk.surface) != VK_SUCCESS) {
+        std::printf("Vulkan: vkCreateAndroidSurfaceKHR failed\n");
+        return false;
+    }
+#else
     if (!SDL_Vulkan_CreateSurface(w.GetSDLWindow(), vk.instance, nullptr, &vk.surface)) {
         std::printf("Vulkan: no window surface (%s)\n", SDL_GetError());
         return false;
     }
+#endif
 
     // The GPU: VW_GPU_ID (an index), else the first discrete one with Vulkan 1.3 that can show
     // the window (laptops list the integrated GPU first), else the first that can.
@@ -279,21 +314,25 @@ bool CreateVulkan(Frontend::WindowSDL& w) {
         std::printf("Vulkan: no device on %s (%d)\n", properties.deviceName, int(r));
         return false;
     }
-    vkGetDeviceQueue(vk.device, vk.family, 0, &vk.queue);
 #ifdef __ANDROID__
-    pfn_vkCmdBeginRendering = LoadDeviceProcOrKhr<PFN_vkCmdBeginRendering>(
-        vk.device, "vkCmdBeginRendering", "vkCmdBeginRenderingKHR");
-    pfn_vkCmdEndRendering = LoadDeviceProcOrKhr<PFN_vkCmdEndRendering>(
-        vk.device, "vkCmdEndRendering", "vkCmdEndRenderingKHR");
-    pfn_vkCmdPipelineBarrier2 = LoadDeviceProcOrKhr<PFN_vkCmdPipelineBarrier2>(
-        vk.device, "vkCmdPipelineBarrier2", "vkCmdPipelineBarrier2KHR");
-    if (!pfn_vkCmdBeginRendering || !pfn_vkCmdEndRendering || !pfn_vkCmdPipelineBarrier2) {
+    if (!vw_vk_dispatch_load_device(vk.device)) {
         std::printf("Vulkan: driver lacks Vulkan 1.3 dynamic rendering / synchronization2 procs\n");
         return false;
     }
-#endif
+    vkGetDeviceQueue(vk.device, vk.family, 0, &vk.queue);
+    VkPhysicalDeviceDriverProperties driver_props{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    VkPhysicalDeviceProperties2 props2{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &driver_props};
+    vkGetPhysicalDeviceProperties2(vk.physical, &props2);
+    std::printf("Vulkan: %s, Vulkan %u.%u.%u | Driver: %s (%s) [%s]\n",
+                properties.deviceName, VK_API_VERSION_MAJOR(properties.apiVersion),
+                VK_API_VERSION_MINOR(properties.apiVersion), VK_API_VERSION_PATCH(properties.apiVersion),
+                driver_props.driverName, driver_props.driverInfo,
+                vw_vk_dispatch_is_custom() ? "custom Turnip" : "system");
+#else
+    vkGetDeviceQueue(vk.device, vk.family, 0, &vk.queue);
     std::printf("Vulkan: %s, Vulkan %u.%u.%u\n", properties.deviceName, VK_API_VERSION_MAJOR(properties.apiVersion),
                 VK_API_VERSION_MINOR(properties.apiVersion), VK_API_VERSION_PATCH(properties.apiVersion));
+#endif
     return true;
 }
 

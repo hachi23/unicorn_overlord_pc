@@ -4,6 +4,7 @@
 #if defined(__ANDROID__)
 
 #include <android/log.h>
+#include <jni.h>
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 #include <vulkan/vulkan.h>
@@ -71,6 +72,72 @@ void EnsureDir(const std::string& path) {
     mkdir(path.c_str(), 0755);
 }
 
+std::string GetAndroidNativeLibDir() {
+    auto* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+    if (!env) return {};
+    jclass cls = env->FindClass("com/vwport/unicornoverlord/UnicornActivity");
+    if (!cls) {
+        env->ExceptionClear();
+        return {};
+    }
+    jmethodID mid = env->GetStaticMethodID(cls, "getNativeLibDirPath", "()Ljava/lang/String;");
+    std::string out;
+    if (mid) {
+        auto jstr = static_cast<jstring>(env->CallStaticObjectMethod(cls, mid));
+        if (jstr) {
+            const char* chars = env->GetStringUTFChars(jstr, nullptr);
+            if (chars) {
+                out = chars;
+                env->ReleaseStringUTFChars(jstr, chars);
+            }
+            env->DeleteLocalRef(jstr);
+        }
+    }
+    env->ExceptionClear();
+    env->DeleteLocalRef(cls);
+    if (!out.empty() && out.back() != '/') out.push_back('/');
+    return out;
+}
+
+void LaunchAndroidGameFolderPicker() {
+    auto* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+    if (!env) return;
+    jclass cls = env->FindClass("com/vwport/unicornoverlord/UnicornActivity");
+    if (!cls) {
+        env->ExceptionClear();
+        return;
+    }
+    jmethodID mid = env->GetStaticMethodID(cls, "launchGameFolderPicker", "()V");
+    if (mid) env->CallStaticVoidMethod(cls, mid);
+    env->ExceptionClear();
+    env->DeleteLocalRef(cls);
+}
+
+std::string ReadSavedGameDir(const std::string& user_dir) {
+    FILE* f = std::fopen((user_dir + "/game_dir.txt").c_str(), "rb");
+    if (!f) return {};
+    char buf[1024]{};
+    const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+    std::fclose(f);
+    std::string s(buf, n);
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
+    return s;
+}
+
+void LaunchAndroidTurnipPicker() {
+    auto* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+    if (!env) return;
+    jclass cls = env->FindClass("com/vwport/unicornoverlord/UnicornActivity");
+    if (!cls) {
+        env->ExceptionClear();
+        return;
+    }
+    jmethodID mid = env->GetStaticMethodID(cls, "launchTurnipPicker", "()V");
+    if (mid) env->CallStaticVoidMethod(cls, mid);
+    env->ExceptionClear();
+    env->DeleteLocalRef(cls);
+}
+
 PFN_vkGetInstanceProcAddr g_custom_vk_get_instance_proc_addr = nullptr;
 std::string g_driver_status = "System Vulkan driver";
 
@@ -85,7 +152,7 @@ void TryLoadCustomAdrenoDriver(const std::string& base_dir) {
         if (FileExists(candidate)) driver_path = candidate;
     }
     if (driver_path.empty()) {
-        g_driver_status = "System Adreno Vulkan driver (place Turnip in drivers/libvulkan_freedreno.so to override)";
+        g_driver_status = "System Adreno Vulkan driver (tap Import Turnip Driver to load Mesa Turnip)";
         return;
     }
     const size_t slash = driver_path.find_last_of('/');
@@ -94,13 +161,15 @@ void TryLoadCustomAdrenoDriver(const std::string& base_dir) {
     const std::string tmp_dir = base_dir + "/adreno_tmp/";
     EnsureDir(tmp_dir);
 
-    // Locate native library directory where libadrenotools hook libs live.
-    Dl_info dl{};
-    std::string hook_dir;
-    if (dladdr(reinterpret_cast<void*>(&TryLoadCustomAdrenoDriver), &dl) && dl.dli_fname) {
-        std::string self_path(dl.dli_fname);
-        size_t s = self_path.find_last_of('/');
-        if (s != std::string::npos) hook_dir = self_path.substr(0, s + 1);
+    // Prefer ApplicationInfo.nativeLibraryDir for libadrenotools hook libs, falling back to dladdr.
+    std::string hook_dir = GetAndroidNativeLibDir();
+    if (hook_dir.empty()) {
+        Dl_info dl{};
+        if (dladdr(reinterpret_cast<void*>(&TryLoadCustomAdrenoDriver), &dl) && dl.dli_fname) {
+            std::string self_path(dl.dli_fname);
+            size_t s = self_path.find_last_of('/');
+            if (s != std::string::npos) hook_dir = self_path.substr(0, s + 1);
+        }
     }
 
     void* handle = adrenotools_open_libvulkan(
@@ -156,12 +225,21 @@ int RunSetupMode(const std::string& base_dir, const std::string& game_dir, const
                         "Vulkan presenter initialized cleanly! Driver: %s | CPU: %s | BaseDir: %s",
                         g_driver_status.c_str(), guest_cpu_aot_status(), base_dir.c_str());
 
-    const std::string item0 = "Place PS4 dump (boot.bin + eboot.bin + aot/libuoaot.so) in: " + game_dir;
-    const std::string item1 = "Driver: " + g_driver_status;
-    const std::string item2 = std::string("CPU: ") + guest_cpu_aot_status();
-    const std::string item3 = "Tap 'Menu' (top-right) to configure FSR1, Anime4K, FPS limit & controls";
-    const char* items[4] = {item0.c_str(), item1.c_str(), item2.c_str(), item3.c_str()};
-    vwgpu_choice_begin("Unicorn Overlord (Android / Adreno)", items, nullptr, 4, 0);
+    const std::string turnip_path = base_dir + "/drivers/libvulkan_freedreno.so";
+    auto open_setup_dialog = [&]() {
+        const std::string saved_dir = ReadSavedGameDir(user_dir);
+        const std::string active_game_dir = saved_dir.empty() ? game_dir : saved_dir;
+        const std::string item0 = "Select Game Folder (PS4 Dump)  [Current: " + active_game_dir + "]";
+        const std::string item1 = "Import Custom Mesa Turnip Driver (.zip or .so)";
+        const std::string item2 = FileExists(turnip_path)
+            ? "Reset to System Adreno Driver (remove custom Turnip)"
+            : ("Driver: " + g_driver_status);
+        const std::string item3 = std::string("CPU: ") + guest_cpu_aot_status();
+        const std::string item4 = "Tap 'Menu' (top-right) for FSR 1, Anime4K, FPS limit & touch controls";
+        const char* items[5] = {item0.c_str(), item1.c_str(), item2.c_str(), item3.c_str(), item4.c_str()};
+        vwgpu_choice_begin("Unicorn Overlord (Android / Adreno)", items, nullptr, 5, 0);
+    };
+    open_setup_dialog();
 
     // Keep presenting the Vulkan swapchain + ImGui setup dialog at 60 Hz until the activity ends.
     int frames = 0;
@@ -172,9 +250,19 @@ int RunSetupMode(const std::string& base_dir, const std::string& game_dir, const
             __android_log_print(ANDROID_LOG_INFO, kLogTag,
                                 "Android Vulkan presenter heartbeat: frame %d presented", frames);
         }
-        if (vwgpu_choice_poll() >= 0) {
-            // Re-open info dialog if tapped.
-            vwgpu_choice_begin("Unicorn Overlord (Android / Adreno)", items, nullptr, 4, 0);
+        const int picked = vwgpu_choice_poll();
+        if (picked == 0) {
+            LaunchAndroidGameFolderPicker();
+            open_setup_dialog();
+        } else if (picked == 1) {
+            LaunchAndroidTurnipPicker();
+            open_setup_dialog();
+        } else if (picked == 2 && FileExists(turnip_path)) {
+            std::remove(turnip_path.c_str());
+            g_driver_status = "Custom Turnip removed; restart app to use system driver";
+            open_setup_dialog();
+        } else if (picked >= 0 || picked == -2) {
+            open_setup_dialog();
         }
         SDL_Delay(16);
     }
@@ -194,11 +282,13 @@ int SDL_main(int argc, char* argv[]) {
     const char* ext = SDL_GetAndroidExternalStoragePath();
     const char* intr = SDL_GetAndroidInternalStoragePath();
     const std::string base_dir = (ext && *ext) ? ext : ((intr && *intr) ? intr : "/data/local/tmp/unicorn_overlord");
-    const std::string game_dir = base_dir + "/game";
+    const std::string default_game_dir = base_dir + "/game";
     const std::string user_dir = base_dir + "/user";
+    const std::string saved_game_dir = ReadSavedGameDir(user_dir);
+    const std::string game_dir = saved_game_dir.empty() ? default_game_dir : saved_game_dir;
     const std::string config_path = user_dir + "/vw.ini";
     EnsureDir(base_dir);
-    EnsureDir(game_dir);
+    EnsureDir(default_game_dir);
     EnsureDir(user_dir);
     EnsureDir(base_dir + "/drivers");
     EnsureDir(base_dir + "/mods");
