@@ -1,0 +1,31 @@
+diff --git a/src/elf_image.cpp b/src/elf_image.cpp
+index 1111111..2222222 100644
+--- a/src/elf_image.cpp
++++ b/src/elf_image.cpp
+@@ -137,7 +137,8 @@ bool ElfImage::loadBoot(const std::string& bootPath, const std::string& ebootElf
+   if (!readFile(bootPath, bf)) { err = "cannot read " + bootPath; return false; }
+   size_t pos = 0;
+   auto u64 = [&](uint64_t& v) { if (pos + 8 > bf.size()) { err = "truncated boot file"; return false; } memcpy(&v, bf.data() + pos, 8); pos += 8; return true; };
+-  if (bf.size() < 8 || memcmp(bf.data(), "BBPROBE5", 8)) { err = "not a BBPROBE5 boot-linked image (scripts/link_modules.py)"; return false; }
++  if (bf.size() < 8 || (memcmp(bf.data(), "BBPROBE5", 8) && memcmp(bf.data(), "G3PROBE5", 8))) {
++    err = "not a BBPROBE5/G3PROBE5 boot-linked image (scripts/link_modules.py)"; return false;
++  }
+   pos = 8;
+   uint64_t size, entryOff, ns, nr, ni, caps, procparam, tls[4], mc;
+   for (uint64_t* v : {&size, &entryOff, &ns, &nr, &ni, &caps, &procparam, &tls[0], &tls[1], &tls[2], &tls[3], &mc}) if (!u64(*v)) return false;
+@@ -188,7 +189,14 @@ bool ElfImage::loadBoot(const std::string& bootPath, const std::string& ebootElf
+   modules.push_back(main);
+   for (size_t m = 0; m < mods.size(); ++m) {
+     ModuleInfo mi; mi.base = mods[m].base; mi.size = mods[m].size; mi.init = mods[m].init;
+-    mi.name = m < names.size() ? names[m] : (m == 0 ? "libc.prx" : "libSceFios2.prx");
++    static constexpr const char* kDefaultPrxs[] = {
++      "libc.prx",
++      "libSceFios2.prx",
++      "libSceNpToolkit2.prx",
++      "libSceNpCppWebApi.prx",
++      "libSceJobManager.prx",
++    };
++    mi.name = m < names.size() ? names[m] : (m < 5 ? kDefaultPrxs[m] : "libSceFios2.prx");
+     std::vector<uint8_t> f; std::vector<Phdr> mp;
+     if (!readFile(prxDir + "/" + mi.name, f)) { err = "cannot read " + prxDir + "/" + mi.name; return false; }
+     if (!programHeaders(f, mp, err)) { err = mi.name + ": " + err; return false; }

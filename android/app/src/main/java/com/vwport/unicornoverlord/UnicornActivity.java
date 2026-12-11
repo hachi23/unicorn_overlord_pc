@@ -3,6 +3,7 @@ package com.vwport.unicornoverlord;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.content.res.AssetManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -41,6 +42,39 @@ public class UnicornActivity extends SDLActivity {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         applyImmersiveMode();
+        extractBuilderAssetsAsync();
+    }
+
+    // Copies APK assets/variants/ and assets/bundle/ into external/internal storage so
+    // libuorecomp.so can read them as regular filesystem paths.
+    private void extractBuilderAssetsAsync() {
+        new Thread(() -> {
+            File base = getExternalFilesDir(null);
+            if (base == null) base = getFilesDir();
+            copyAssetDir(getAssets(), "variants", new File(base, "variants"));
+            copyAssetDir(getAssets(), "bundle", new File(base, "bundle"));
+        }, "vw-assets").start();
+    }
+
+    private static void copyAssetDir(AssetManager am, String assetPath, File destDir) {
+        try {
+            String[] entries = am.list(assetPath);
+            if (entries == null || entries.length == 0) return;
+            if (!destDir.exists()) destDir.mkdirs();
+            for (String name : entries) {
+                File out = new File(destDir, name);
+                if (out.exists() && out.length() > 0) continue;
+                try (InputStream in = am.open(assetPath + "/" + name);
+                     FileOutputStream fos = new FileOutputStream(out)) {
+                    byte[] buf = new byte[16384];
+                    int r;
+                    while ((r = in.read(buf)) > 0) fos.write(buf, 0, r);
+                } catch (Exception ignored) {
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Asset copy skipped for " + assetPath + ": " + e.getMessage());
+        }
     }
 
     @Override
