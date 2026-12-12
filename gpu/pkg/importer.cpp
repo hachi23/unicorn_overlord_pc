@@ -42,7 +42,7 @@ static void validate(const fs::path& path, bool update, bool standalone) {
             "Choose a local, readable PS4 PKG.");
     require(h.pkg_content_type == 0x1a &&
             !memcmp(h.pkg_content_id, "HP0177-CUSA36381_00-UNICORNOVERLORD0", 36),
-            "Expected Unicorn Overlord CUSA36381 game or update. DLC is unsupported.");
+            "Expected Unicorn Overlord CUSA36381 game or update. Use Add DLC for add-ons.");
     u64 size = file.GetSize();
     require(h.pkg_size == size && h.pfs_image_offset < size &&
             h.pfs_image_size <= size - h.pfs_image_offset && h.pkg_table_entry_count <= 4096);
@@ -139,6 +139,17 @@ static void install(fs::path base, fs::path patch, fs::path destination, Progres
 
 #if defined(__ANDROID__) || defined(UO_HOST_JNI)
 #include <jni.h>
+extern "C" JNIEXPORT void JNICALL
+Java_com_vwport_unicornoverlord_LauncherSession_checkSlots(
+        JNIEnv* env, jobject, jint game, jint patch) {
+    try {
+        validate("/proc/self/fd/" + std::to_string(game), false, patch < 0);
+        if (patch >= 0) validate("/proc/self/fd/" + std::to_string(patch), true, false);
+    } catch (const std::exception& e) {
+        env->ThrowNew(env->FindClass("java/io/IOException"), e.what());
+    }
+}
+
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_vwport_unicornoverlord_LauncherSession_importPackages(
         JNIEnv* env, jobject activity, jint game, jint patch, jstring output) {

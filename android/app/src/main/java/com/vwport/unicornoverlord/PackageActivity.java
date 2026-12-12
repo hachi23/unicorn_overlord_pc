@@ -24,7 +24,7 @@ import static com.vwport.unicornoverlord.LauncherSession.Screen.*;
 
 public final class PackageActivity extends Activity {
     private static final String TAG = "UnicornLauncher";
-    private static final int GAME = 1, UPDATE = 2, FOLDER = 3, DRIVER = 4;
+    private static final int GAME = 1, UPDATE = 2, FOLDER = 3, DRIVER = 4, DLC = 5;
     private static final int GOLD = 0xffffd68c, TEXT = 0xffedf2fb, MUTED = 0xffb7c5da;
     private static LauncherSession session;
     private LinearLayout layout;
@@ -148,7 +148,7 @@ public final class PackageActivity extends Activity {
                     if (session.hasGame()) button(row(), "Back to verified game", true, v -> session.current(""));
                     break;
                 case PACKAGES:
-                    text("Choose the base and 01.04 update. For HK 1.05, choose the base only.", 15, TEXT);
+                    text("Base + 01.04 update (including English V1 or V2), or HK 1.05 alone. Both files are checked before installation.", 15, TEXT);
                     LinearLayout files = row();
                     button(files, "Game PKG\n" + label(session.base), false, v -> pick(GAME));
                     button(files, "Update PKG\n" + label(session.patch), false, v -> pick(UPDATE));
@@ -158,7 +158,7 @@ public final class PackageActivity extends Activity {
                         session.patch = null;
                         redraw();
                     });
-                    Button install = button(actions, "Install & verify", true, v -> session.verifySource(null, true));
+                    Button install = button(actions, "Verify & install", true, v -> session.verifySource(null, true));
                     install.setEnabled(session.base != null);
                     install.setAlpha(install.isEnabled() ? 1f : 0.45f);
                     break;
@@ -173,6 +173,7 @@ public final class PackageActivity extends Activity {
                     }
                     LinearLayout options = row();
                     button(options, "Change game source", false, v -> session.show(HOME, ""));
+                    button(options, "Add DLC PKG", false, v -> pick(DLC));
                     button(options, "GPU driver", false, v -> driverOptions());
                     break;
                 case BUILDING:
@@ -218,6 +219,7 @@ public final class PackageActivity extends Activity {
         if (result != RESULT_OK || data == null || data.getData() == null || session.busy()) return;
         Uri uri = data.getData();
         if (slot == FOLDER) session.verifySource(uri, false);
+        else if (slot == DLC) session.addDlc(uri);
         else if (slot == DRIVER) installTurnipFromUri(uri);
         else {
             if (slot == GAME) session.base = uri;

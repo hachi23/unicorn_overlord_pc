@@ -20,6 +20,24 @@ public class UnicornActivity extends SDLActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        // The game runs in a separate process from the installer.
+        java.io.File root = getExternalFilesDir(null);
+        java.io.File dlc = new java.io.File(root != null ? root : getFilesDir(), "dlc");
+        java.util.TreeSet<String> labels = new java.util.TreeSet<>();
+        java.io.File[] packages = dlc.listFiles();
+        if (packages != null) for (java.io.File file : packages) {
+            if (!file.getName().toLowerCase(java.util.Locale.ROOT).endsWith(".pkg")) continue;
+            try (var input = new java.io.DataInputStream(new java.io.FileInputStream(file))) {
+                byte[] header = new byte[120];
+                input.readFully(header);
+                labels.add(PackageCheck.dlcLabel(header));
+            } catch (java.io.IOException ignored) {}
+        }
+        try {
+            android.system.Os.setenv("VW_ADDCONT", String.join(",", labels), true);
+        } catch (android.system.ErrnoException e) {
+            android.util.Log.e("UnicornLauncher", "Cannot load DLC", e);
+        }
         sInstance = this;
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);

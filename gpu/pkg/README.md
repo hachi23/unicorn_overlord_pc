@@ -30,3 +30,16 @@ javac -d out/pkg-jni android/app/src/main/java/com/vwport/unicornoverlord/BuildS
 java -Djava.library.path=out/pkg-jni -cp out/pkg-jni com.vwport.unicornoverlord.LauncherSession \
     NEW_DIRECTORY MERGED_FOLDER HK_FOLDER UNPATCHED_FOLDER compare 7<BASE.pkg 8<UPDATE.pkg
 ```
+
+## Package preflight
+
+**Verify & install** checks the game and patch metadata, then reads the update before the base. The launcher matches the header digest against the PC collection and checks the full SHA-256 of each recognized file before native extraction. The collection covers the 1.01 base, both English 01.04 updates, standalone HK 1.05 and the emblem DLC. Other compatible packages receive header and readability checks plus an image checksum when present. Archive contents and the boot image are checked in staging before activation.
+
+Use **Add DLC PKG** on the build or play screen for each owned CUSA36381 add-on. The launcher stores checked files in the app's dlc directory and passes their labels to the runtime on the next launch.
+
+Run the Java checks against local fixtures, including simulated damage to V2 and the emblem package.
+
+```sh
+javac -d out/pkg-host android/app/src/main/java/com/vwport/unicornoverlord/PackageCheck.java tests/android/PackageCheckTest.java
+java -cp out/pkg-host com.vwport.unicornoverlord.PackageCheckTest /path/to/fixtures/*.pkg
+```

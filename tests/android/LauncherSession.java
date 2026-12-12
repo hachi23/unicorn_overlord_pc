@@ -8,6 +8,7 @@ import java.nio.file.Path;
 
 public class LauncherSession {
     private native String prepare(String source, String output) throws IOException;
+    private native void checkSlots(int game, int update) throws IOException;
     private native String importPackages(int game, int update, String dest);
     private native void beginBuild(String exe, String source, String output) throws IOException;
     private native int pollBuild() throws IOException;
@@ -39,6 +40,11 @@ public class LauncherSession {
         }
         if (args.length > 4) {
             Path dest = out.resolve("CUSA36381");
+            s.checkSlots(7, 8);
+            try {
+                s.checkSlots(8, 7);
+                throw new AssertionError("Accepted reversed slots");
+            } catch (IOException expected) {}
             String error = s.importPackages(7, 8, dest.toString());
             if (error != null) throw new AssertionError(error);
             s.check(dest.toString(), out, "01.04");
