@@ -1,0 +1,31 @@
+--- io_file.cpp
++++ io.cpp
+@@ -188,7 +188,15 @@
+         result = _wfopen_s(&file, path.c_str(), AccessModeToWStr(mode, type));
+     }
+ #else
+-    file = std::fopen(path.c_str(), AccessModeToStr(mode, type));
++    // SAF grants the descriptor, but may deny opening its path again.
++    if (mode == FileAccessMode::Read && path.native().starts_with("/proc/self/fd/")) {
++        int copy = dup(std::stoi(path.filename().string()));
++        file = copy < 0 ? nullptr : fdopen(copy, "rb");
++        if (file) std::rewind(file);
++        else if (copy >= 0) close(copy);
++    } else {
++        file = std::fopen(path.c_str(), AccessModeToStr(mode, type));
++    }
+     result = errno;
+ #endif
+ 
+@@ -361,6 +369,11 @@
+ 
+     std::error_code ec;
+ 
++    if (file_path.native().starts_with("/proc/self/fd/")) {
++        auto end = lseek(fileno(file), 0, SEEK_END);
++        std::rewind(file);
++        return end < 0 ? 0 : end;
++    }
+     const auto file_size = fs::file_size(file_path, ec);
+ 
+     if (ec) {

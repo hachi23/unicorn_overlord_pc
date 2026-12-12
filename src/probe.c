@@ -1140,7 +1140,8 @@ int main(int argc, char **argv) {
         } else if (app0) {
             snprintf(aot_path, sizeof(aot_path), "%s/aot/libuoaot.so", app0);
         }
-        if (!guest_cpu_load_aot(aot_path) && user_dir) {
+        if (!guest_cpu_load_aot(aot_path) && user_dir &&
+            !(env_aot && *env_aot && app0 && strstr(app0, "/packages/install-"))) {
             snprintf(aot_path, sizeof(aot_path), "%s/aot/libuoaot.so", user_dir);
             guest_cpu_load_aot(aot_path);
         }

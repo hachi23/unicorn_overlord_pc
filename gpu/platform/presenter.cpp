@@ -205,6 +205,8 @@ VkWriteDescriptorSet Write(u32 binding, VkDescriptorType type, const VkDescripto
             .pImageInfo = info};
 }
 
+void WaitIdle();
+
 // ---- Anime4K (bloc97, MIT): its restore model, then its x2 upscale when the window is larger ----
 class Anime4k {
 public:
@@ -236,13 +238,19 @@ public:
     VkImageView Render(VkCommandBuffer cmd, VkImageView input, VkExtent2D& size, VkExtent2D output_size,
                        int preset, bool linear) {
         preset = VwGraphics::ParseAnime4k(preset);
-        if (preset == VwGraphics::Anime4kOff) return input;
+        if (preset == VwGraphics::Anime4kOff) {
+            ReleaseImages();
+            return input;
+        }
         const bool quality = preset == VwGraphics::Anime4kQuality;
         const bool upscale = VwGraphics::Anime4kUpscales(int(size.width), int(size.height),
                                                          int(output_size.width), int(output_size.height));
-        VkImageView view = Run(cmd, quality ? restore_m : restore_s, input, size, linear);
+        Model& restore = quality ? restore_m : restore_s;
+        Model& enlarge = quality ? upscale_m : upscale_s;
+        Prepare(restore, upscale ? &enlarge : nullptr, size);
+        VkImageView view = Run(cmd, restore, input, size, linear);
         if (upscale) {
-            view = Run(cmd, quality ? upscale_m : upscale_s, view, size, linear);
+            view = Run(cmd, enlarge, view, size, linear);
             size = {size.width * 2, size.height * 2};
         }
         return view;
@@ -253,16 +261,33 @@ private:
     struct Model {
         std::span<const Anime4kShader> shaders;
         std::vector<VkPipeline> pipelines;
-        std::vector<Image> targets;
-        VkExtent2D input_size{};
+        std::vector<size_t> slots;
+        Image output;
+
+        // Only the final pass changes scale. Keep its image separate because
+        // the next model samples it while reusing the scratch images.
+        size_t PlanScratch() {
+            std::vector<size_t> last_read(shaders.size());
+            for (size_t i = 0; i < shaders.size(); ++i) {
+                for (u32 k = 0; k < shaders[i].input_count; ++k) {
+                    const int from = shaders[i].inputs[k];
+                    if (from >= 0) last_read[from] = i;
+                }
+            }
+            std::vector<size_t> busy_until;
+            slots.clear();
+            for (size_t i = 0; i + 1 < shaders.size(); ++i) {
+                size_t slot = 0;
+                while (slot < busy_until.size() && busy_until[slot] >= i) ++slot;
+                if (slot == busy_until.size()) busy_until.push_back(0);
+                busy_until[slot] = last_read[i];
+                slots.push_back(slot);
+            }
+            return busy_until.size();
+        }
     };
 
     VkImageView Run(VkCommandBuffer cmd, Model& model, VkImageView input, VkExtent2D size, bool linear) {
-        Prepare(model, size);
-        for (const Image& target : model.targets)
-            Barrier(cmd, target.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
-                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_READ_BIT,
-                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
         const u32 linear_io = linear ? 1 : 0;
         for (size_t i = 0; i < model.shaders.size(); ++i) {
             const Anime4kShader& shader = model.shaders[i];
@@ -270,7 +295,12 @@ private:
             std::array<VkDescriptorImageInfo, FirstInput + MaxInputs> infos{};
             std::array<VkWriteDescriptorSet, FirstInput + MaxInputs> writes{};
             u32 n = 0;
-            infos[n] = ImageInfo(model.targets[i].view, VK_IMAGE_LAYOUT_GENERAL);
+            const Image& target = i == model.slots.size() ? model.output : scratch[model.slots[i]];
+            // Discard the old contents after earlier dispatches finish reading this slot.
+            Barrier(cmd, target.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+            infos[n] = ImageInfo(target.view, VK_IMAGE_LAYOUT_GENERAL);
             writes[n] = Write(Output, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &infos[n]);
             ++n;
             // The immutable sampler is only used when its binding is pushed (NVIDIA, #56).
@@ -280,7 +310,7 @@ private:
             for (u32 k = 0; k < shader.input_count; ++k) {
                 const int from = shader.inputs[k];
                 infos[n] = from < 0 ? ImageInfo(input, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
-                                    : ImageInfo(model.targets[from].view, VK_IMAGE_LAYOUT_GENERAL);
+                                    : ImageInfo(scratch[model.slots[from]].view, VK_IMAGE_LAYOUT_GENERAL);
                 writes[n] = Write(FirstInput + k, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &infos[n]);
                 ++n;
             }
@@ -291,32 +321,47 @@ private:
             MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         }
-        Barrier(cmd, model.targets.back().image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        Barrier(cmd, model.output.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_READ_BIT);
-        return model.targets.back().view;
+        return model.output.view;
     }
 
-    void Prepare(Model& model, VkExtent2D size) {
-        if (model.pipelines.empty())
-            for (const Anime4kShader& shader : model.shaders)
-                model.pipelines.push_back(ComputePipeline(shader.code, layout));
-        if (model.input_size.width == size.width && model.input_size.height == size.height &&
-            !model.targets.empty())
+    void ReleaseImages() {
+        if (!active_restore) return;
+        WaitIdle();
+        for (Image& image : scratch) DestroyImage(image);
+        scratch.clear();
+        DestroyImage(active_restore->output);
+        if (active_upscale) DestroyImage(active_upscale->output);
+        active_restore = active_upscale = nullptr;
+    }
+
+    void Prepare(Model& restore, Model* upscale, VkExtent2D size) {
+        if (active_restore == &restore && active_upscale == upscale &&
+            restore.output.width == size.width && restore.output.height == size.height)
             return;
-        model.input_size = size;
-        if (!model.targets.empty()) {
-            // The game's image changed size (rare): earlier frames may still read the old images.
-            std::scoped_lock lock{queue_mutex};
-            vkQueueWaitIdle(vk.queue);
+        ReleaseImages();
+        active_restore = &restore;
+        active_upscale = upscale;
+        constexpr auto usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+        size_t count = 0;
+        for (Model* model : {active_restore, active_upscale}) {
+            if (!model) continue;
+            if (model->pipelines.empty())
+                for (const Anime4kShader& shader : model->shaders)
+                    model->pipelines.push_back(ComputePipeline(shader.code, layout));
+            count = std::max(count, model->PlanScratch());
+            const u32 scale = model->shaders.back().scale;
+            model->output = CreateImage(size.width * scale, size.height * scale, PassFormat, usage);
         }
-        for (Image& t : model.targets) DestroyImage(t);
-        model.targets.clear();
-        for (const Anime4kShader& shader : model.shaders)
-            model.targets.push_back(CreateImage(size.width * shader.scale, size.height * shader.scale, PassFormat,
-                                                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT));
+        while (scratch.size() < count)
+            scratch.push_back(CreateImage(size.width, size.height, PassFormat, usage));
     }
 
+    Model* active_restore{};
+    Model* active_upscale{};
+    std::vector<Image> scratch;
     VkSampler sampler{};
     VkDescriptorSetLayout set_layout{};
     VkPipelineLayout layout{};
@@ -357,20 +402,20 @@ public:
     /// FSR 1 when the window is larger than the image, RCAS alone at the same size; else input.
     VkImageView Render(VkCommandBuffer cmd, VkImageView input, VkExtent2D input_size, VkExtent2D output_size,
                        bool fsr1, bool use_rcas, float attenuation) {
-        if (!VwGraphics::FsrPassRuns(fsr1, use_rcas, int(input_size.width), int(input_size.height),
-                                     int(output_size.width), int(output_size.height)))
-            return input;
-        if (output.width != output_size.width || output.height != output_size.height) {
-            if (output.image) {
-                std::scoped_lock lock{queue_mutex};
-                vkQueueWaitIdle(vk.queue);
-            }
+        const bool enabled = VwGraphics::FsrPassRuns(fsr1, use_rcas, int(input_size.width), int(input_size.height),
+                                                      int(output_size.width), int(output_size.height));
+        const bool resize = output.width != output_size.width || output.height != output_size.height;
+        if (output.image && (!enabled || resize || (intermediate.image && !use_rcas))) {
+            WaitIdle();
             DestroyImage(intermediate);
-            DestroyImage(output);
-            const VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
-            intermediate = CreateImage(output_size.width, output_size.height, PassFormat, usage);
-            output = CreateImage(output_size.width, output_size.height, PassFormat, usage);
+            if (!enabled || resize) DestroyImage(output);
         }
+        if (!enabled) return input;
+        constexpr auto usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+        if (!output.image)
+            output = CreateImage(output_size.width, output_size.height, PassFormat, usage);
+        if (use_rcas && !intermediate.image)
+            intermediate = CreateImage(output.width, output.height, PassFormat, usage);
         const u32 groups_x = (output.width + 15) / 16, groups_y = (output.height + 15) / 16;
         Constants c{};
         FsrEasuCon(reinterpret_cast<AU1*>(c.const0), reinterpret_cast<AU1*>(c.const1),
@@ -877,12 +922,9 @@ void Show(VkImage image, u32 width, u32 height, DisplayFormat format, bool draw,
             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
             VK_ACCESS_2_TRANSFER_WRITE_BIT);
     const VkClearColorValue black{{0.0f, 0.0f, 0.0f, 1.0f}};
-    vkCmdClearColorImage(cmd, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &Color);
+    const VkExtent2D e = swapchain.extent;
+    VkImageBlit blit{};
     if (frame_valid) {
-        MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                      VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        const VkExtent2D e = swapchain.extent;
-        VkImageBlit blit{};
         if (fit == VwGraphics::ScreenFitStretch) {
             blit = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                     .srcOffsets = {{0, 0, 0}, {s32(frame.width), s32(frame.height), 1}},
@@ -900,6 +942,17 @@ void Show(VkImage image, u32 width, u32 height, DisplayFormat format, bool draw,
                     .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                     .dstOffsets = {{x, y, 0}, {x + s32(w), y + s32(h), 1}}};
         }
+    }
+    // A full blit overwrites every pixel, including on a newly acquired image.
+    const bool clear = !frame_valid || blit.dstOffsets[1].x != s32(e.width) ||
+                       blit.dstOffsets[1].y != s32(e.height) ||
+                       blit.dstOffsets[0].x != 0 || blit.dstOffsets[0].y != 0;
+    if (clear)
+        vkCmdClearColorImage(cmd, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &Color);
+    if (frame_valid) {
+        if (clear)
+            MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                          VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
         vkCmdBlitImage(cmd, frame.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target,
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
     }

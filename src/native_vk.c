@@ -148,6 +148,7 @@ typedef struct Ring {
     uint8_t *mapped;
     VkDeviceSize size, used;
     VkDeviceAddress address;
+    uint64_t last_used;
     struct Ring *next;
 } Ring;
 /* Draw record and push constants: shared binary contract with src/native_shader_spirv.c (native_abi.h). */
@@ -422,19 +423,51 @@ static void buffer_create(VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer 
     *mapped = p;
 }
 static void ring_create(Ring *ring, VkDeviceSize size, VkBufferUsageFlags usage);
-enum { UPLOAD_START = 32 << 20, UPLOAD_MAX = 256 << 20 };
+/* Android shares physical RAM with the GPU. Keep the common case small and
+ * let oversized draws spill into chunks without moving live device addresses. */
+#if defined(__ANDROID__) || defined(VW_TEST_MOBILE_MEMORY)
+enum { MOBILE_MEMORY = 1 };
+#else
+enum { MOBILE_MEMORY = 0 };
+#endif
+enum {
+    CONSTANT_START = (MOBILE_MEMORY ? 4 : 32) << 20,
+    VERTEX_START = (MOBILE_MEMORY ? 8 : 64) << 20,
+    INDEX_START = (MOBILE_MEMORY ? 2 : 16) << 20,
+    UPLOAD_START = (MOBILE_MEMORY ? 8 : 32) << 20,
+    UPLOAD_MAX = (MOBILE_MEMORY ? 64 : 256) << 20,
+    IDLE_FRAMES = 240
+};
+
+/* Called only after this frame slot's fence signals. Chunks are consumed in
+ * order, so everything following the first cold chunk is also cold. */
+static void trim_chunks(Ring *head) {
+    while (head->next && frame_number - head->next->last_used < IDLE_FRAMES)
+        head = head->next;
+    while (head->next) {
+        Ring *cold = head->next;
+        head->next = cold->next;
+        vkDestroyBuffer(device, cold->buffer, NULL);
+        vkFreeMemory(device, cold->memory, NULL);
+        free(cold);
+    }
+}
 /* The frame slot's texture upload ring, empty, and grown first if its last frame wanted more. */
 static void upload_ring_reset(Frame *f) {
-    f->upload.used = 0;
-    if (f->upload.buffer && (f->upload_wanted <= f->upload.size || f->upload.size >= UPLOAD_MAX)) return;
     VkDeviceSize size = f->upload.size ? f->upload.size : UPLOAD_START;
+    if (f->upload.used > UPLOAD_START || f->upload_wanted > UPLOAD_START)
+        f->upload.last_used = frame_number;
+    if (MOBILE_MEMORY && frame_number - f->upload.last_used >= IDLE_FRAMES)
+        size = UPLOAD_START;
     while (size < f->upload_wanted && size < UPLOAD_MAX) size *= 2;
+    f->upload.used = 0;
+    f->upload_wanted = 0;
+    if (size == f->upload.size) return;
     if (f->upload.buffer) {
         vkDestroyBuffer(device, f->upload.buffer, NULL);
         vkFreeMemory(device, f->upload.memory, NULL);
     }
     ring_create(&f->upload, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);   /* pages fault in once, on first use */
-    f->upload_wanted = 0;
 }
 static void ring_create(Ring *ring, VkDeviceSize size, VkBufferUsageFlags usage) {
     ring->size = size;
@@ -478,23 +511,24 @@ static Ring *chunk_advance(Ring **cursor, size_t bytes, size_t align, size_t sla
             ring_create(chunk, size, usage);
         }
         chunk->used = 0;
+        if (MOBILE_MEMORY) chunk->last_used = frame_number;
     }
     return chunk;
 }
 static VkDeviceAddress vertex_put(const void *data, size_t bytes) {
-    enum { CHUNK_SIZE = 16 << 20, SLACK = 64 };
+    enum { CHUNK_SIZE = (MOBILE_MEMORY ? 4 : 16) << 20, SLACK = 64 };
     Ring *chunk = chunk_advance(&frame->vertex_chunk, bytes, 4, SLACK, CHUNK_SIZE,
                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, "vertex");
     return chunk->address + ring_put(chunk, data, bytes, 4, SLACK);
 }
 static VkDeviceAddress constants_put(const void *data, size_t bytes) {
-    enum { CHUNK_SIZE = 16 << 20 };
+    enum { CHUNK_SIZE = (MOBILE_MEMORY ? 4 : 16) << 20 };
     Ring *chunk = chunk_advance(&frame->constants_chunk, bytes, 256, CONSTANT_RANGE, CHUNK_SIZE,
                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, "constant");
     return chunk->address + ring_put(chunk, data, bytes, 256, CONSTANT_RANGE);
 }
 static VkDeviceSize index_reserve(size_t bytes, VkBuffer *buffer, uint8_t **mapped) {
-    enum { CHUNK_SIZE = 8 << 20 };
+    enum { CHUNK_SIZE = (MOBILE_MEMORY ? 2 : 8) << 20 };
     Ring *chunk = chunk_advance(&frame->index_chunk, bytes, 4, 0, CHUNK_SIZE, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, "index");
     const VkDeviceSize at = ring_put(chunk, NULL, 0, 4, bytes);
     chunk->used = at + bytes;
@@ -747,6 +781,13 @@ static uint32_t texture_format(uint32_t format, uint32_t number, VkFormat *out, 
             memcpy(out, row + ((size_t)(x / 8) * 64 + m[x & 7]) * BYTES, BYTES);                    \
     }
 static uint8_t morton[64];
+static void init_morton(void) {
+    if (!morton[63])
+        for (uint32_t i = 0; i < 64; ++i) {
+            const uint32_t x = (i & 1) | ((i >> 1) & 2) | ((i >> 2) & 4), y = ((i >> 1) & 1) | ((i >> 2) & 2) | ((i >> 3) & 4);
+            morton[y * 8 + x] = (uint8_t)i;
+        }
+}
 static void untile_rows(const uint8_t *src, uint8_t *dst, uint32_t width, uint32_t pitch, uint32_t bytes,
                         uint32_t y0, uint32_t y1) {
     const uint32_t tiles_x = (pitch + 7) / 8;
@@ -766,11 +807,6 @@ static void *untile_job(void *arg) {
     return NULL;
 }
 static void untile(const uint8_t *src, uint8_t *dst, uint32_t width, uint32_t height, uint32_t pitch, uint32_t bytes) {
-    if (!morton[63])
-        for (uint32_t i = 0; i < 64; ++i) {
-            const uint32_t x = (i & 1) | ((i >> 1) & 2) | ((i >> 2) & 4), y = ((i >> 1) & 1) | ((i >> 2) & 2) | ((i >> 3) & 4);
-            morton[y * 8 + x] = (uint8_t)i;
-        }
     /* Large textures (scene backgrounds, 4-48 MiB) in bands of whole tile rows on 4 threads:
      * one thread reaches about 3 GB/s. */
     enum { THREADS = 4, PARALLEL_BYTES = 4 << 20 };
@@ -852,24 +888,14 @@ static void texture_fill(Texture *x) {
         from = frame->staging[frame->staging_count++].buffer;
     }
     const uint64_t t1 = clock_ns();
+    if (t->tiling == 13) init_morton();
     if (sw_bc) {
-        static uint8_t *bc_scratch;
-        static size_t bc_scratch_cap;
-        if (bc_size > bc_scratch_cap) {
-            uint8_t *grown = realloc(bc_scratch, (size_t)bc_size);
-            if (!grown) abort();
-            bc_scratch = grown;
-            bc_scratch_cap = (size_t)bc_size;
-        }
-        if (t->tiling == 13) {
-            untile(source, bc_scratch, width, height, pitch, bytes);
-        } else {
-            for (uint32_t y = 0; y < height; ++y)
-                memcpy(bc_scratch + (size_t)y * width * bytes, source + (size_t)y * pitch * bytes, (size_t)width * bytes);
-        }
-        vw_bc_decode_image(t->format, bc_scratch, mapped, t->width, t->height);
+        vw_bc_decode_surface(t->format, source, mapped, t->width, t->height, pitch,
+                             t->tiling == 13 ? morton : NULL);
     } else if (t->tiling == 13) {
         untile(source, mapped, width, height, pitch, bytes);
+    } else if (pitch == width) {
+        memcpy(mapped, source, (size_t)size);
     } else {
         for (uint32_t y = 0; y < height; ++y)
             memcpy(mapped + (size_t)y * width * bytes, source + (size_t)y * pitch * bytes, (size_t)width * bytes);
@@ -933,6 +959,17 @@ static VkDeviceSize texture_evict(uint64_t completed) {
     ++texture_evictions;
     return bytes;
 }
+static void trim_mobile_cache(Frame *completed) {
+    trim_chunks(&completed->constants);
+    trim_chunks(&completed->vertex);
+    trim_chunks(&completed->index);
+    /* Keep the working set even if it exceeds the soft budget. Limit eviction
+     * scans per frame and only consider textures idle for several seconds. */
+    if (completed_frame <= IDLE_FRAMES || frame_number % 8 != 0) return;
+    for (int i = 0; i < 4 && texture_bytes > (512u << 20); ++i)
+        if (!texture_evict(completed_frame - IDLE_FRAMES)) break;
+}
+
 static Texture *texture_slot(void) {
     /* On GPUs with a tight maxMemoryAllocationCount (e.g. NVIDIA's 4096 cap), proactively evict
      * idle textures well before the cap so presenter.cpp (resize, Anime4K, FSR, overlay) retains
@@ -1855,6 +1892,7 @@ static void render_frame(NativeList *lists) {
     CHECK(vkResetFences(device, 1, &frame->fence));
     targets_collect(frame);
     staging_collect(frame);
+    if (MOBILE_MEMORY) trim_mobile_cache(frame);
     upload_ring_reset(frame);
     /* Offset 0 of the constants (zeros) is what a shader reads when the game bound nothing. */
     vertex_ring.used = index_ring.used = 0;
@@ -2000,11 +2038,11 @@ static int render_init(uint32_t family) {
         f->cmd = buffers[i];
         const VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT};
         CHECK(vkCreateFence(device, &fence_info, NULL, &f->fence));
-        ring_create(&f->constants, 32u << 20, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
-        ring_create(&f->vertex, 64u << 20, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+        ring_create(&f->constants, CONSTANT_START, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+        ring_create(&f->vertex, VERTEX_START, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
         ring_create(&f->records, MAX_RECORDS * sizeof(Record), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
         ring_create(&f->indirect, MAX_RECORDS * sizeof(VkDrawIndexedIndirectCommand), VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
-        ring_create(&f->index, 16u << 20, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+        ring_create(&f->index, INDEX_START, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
         memset(f->constants.mapped, 0, CONSTANT_RANGE);
         upload_ring_reset(f);
     }

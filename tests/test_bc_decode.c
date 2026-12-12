@@ -7,7 +7,40 @@
 #include "bc_decode.h"
 #include "native_gnm.h"
 
+/* Cross both tile boundaries with a padded pitch and a clipped final block. */
+static void check_surface_layouts(void) {
+    enum { width = 39, height = 35, cols = 10, rows = 9, pitch = 17 };
+    uint8_t packed[rows * cols * 16], linear[rows * pitch * 16], tiled[6 * 64 * 16];
+    uint8_t expected[width * height * 4], actual[sizeof(expected)], morton[64];
+    const unsigned formats[] = {GNM_FMT_BC1, GNM_FMT_BC2, GNM_FMT_BC3, GNM_FMT_BC4, GNM_FMT_BC5, GNM_FMT_BC7};
+    for (unsigned i = 0; i < 64; ++i) {
+        unsigned x = i % 8, y = i / 8;
+        morton[i] = (x & 1) | ((y & 1) << 1) | ((x & 2) << 1) |
+                    ((y & 2) << 2) | ((x & 4) << 2) | ((y & 4) << 3);
+    }
+    for (unsigned i = 0; i < sizeof(packed); ++i) packed[i] = (uint8_t)(i * 71 + i / 16);
+    for (unsigned f = 0; f < sizeof(formats) / sizeof(formats[0]); ++f) {
+        unsigned fmt = formats[f];
+        unsigned bytes = fmt == GNM_FMT_BC1 || fmt == GNM_FMT_BC4 ? 8 : 16;
+        for (unsigned y = 0; y < rows; ++y) {
+            for (unsigned x = 0; x < cols; ++x) {
+                const uint8_t *block = packed + (y * cols + x) * bytes;
+                unsigned tile = (y / 8) * 3 + x / 8;
+                unsigned offset = tile * 64 + morton[(y % 8) * 8 + x % 8];
+                memcpy(linear + (y * pitch + x) * bytes, block, bytes);
+                memcpy(tiled + offset * bytes, block, bytes);
+            }
+        }
+        assert(vw_bc_decode_image(fmt, packed, expected, width, height));
+        assert(vw_bc_decode_surface(fmt, linear, actual, width, height, pitch, NULL));
+        assert(!memcmp(actual, expected, sizeof(actual)));
+        assert(vw_bc_decode_surface(fmt, tiled, actual, width, height, pitch, morton));
+        assert(!memcmp(actual, expected, sizeof(actual)));
+    }
+}
+
 int main(void) {
+    check_surface_layouts();
     uint8_t rgba[4 * 4 * 4];
 
     /* BC1: solid red (RGB565 = 0xF800) with c0 > c1, all indices 0. */

@@ -704,7 +704,49 @@ static void test_nvidia_allocation_headroom_and_stale_rt_guard(void) {
     assert(blend_factor(15) == VK_BLEND_FACTOR_SRC1_COLOR);
 }
 
+static void test_mobile_memory(void) {
+    reset_state();
+    assert(FRAMES * (CONSTANT_START + VERTEX_START + INDEX_START + UPLOAD_START) == (44u << 20));
+    memory_properties.memoryTypeCount = 1;
+    memory_properties.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    available = 128u << 20;
+    frame_number = 8;
+    frame->upload_wanted = 100u << 20;
+    upload_ring_reset(frame);
+    assert(frame->upload.size == (64u << 20) && !frame->upload_wanted);
+    uint8_t *large = frame->upload.mapped;
+    frame_number += IDLE_FRAMES - FRAMES;
+    upload_ring_reset(frame);
+    assert(frame->upload.mapped == large && buffers_created == 1);
+    frame_number += FRAMES;
+    upload_ring_reset(frame);
+    assert(frame->upload.size == UPLOAD_START && destroyed_buffers == 1);
+    free(large);
+    free(frame->upload.mapped);
+
+    Ring *warm = calloc(1, sizeof(*warm)), *cold = calloc(1, sizeof(*cold));
+    assert(warm && cold);
+    frame->vertex.next = warm;
+    warm->last_used = frame_number - FRAMES;
+    warm->next = cold;
+    cold->last_used = frame_number - IDLE_FRAMES;
+    completed_frame = frame_number - FRAMES;
+    texture_slots = texture_count = 3;
+    texture_bytes = 3 * (256u << 20);
+    for (uint32_t i = 0; i < texture_count; ++i) {
+        textures[i] = (Texture){.address = 0x1000 + i * 256, .image = test_image(i, 256u << 20),
+                                .used = completed_frame - IDLE_FRAMES + i};
+        assert(map_set(&texture_map, textures[i].address, i + 1));
+    }
+    trim_mobile_cache(frame);
+    assert(frame->vertex.next == warm && !warm->next && destroyed_buffers == 2);
+    assert(texture_count == 2 && texture_bytes == (512u << 20));
+    assert(!textures[0].image.image && textures[1].image.image && textures[2].image.image);
+    free(warm);
+}
+
 int main(void) {
+    if (MOBILE_MEMORY) test_mobile_memory();
     test_pressure();
     test_superseded_texture_and_pitch_identity();
     test_early_frame_and_fragmentation_and_too_many_objects();

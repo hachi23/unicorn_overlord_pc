@@ -19,6 +19,18 @@ FFMPEG_ARM64="${VW_FFMPEG_ARM64:-}"
 ADRENO="${VW_ADRENOTOOLS_DIR:-}"
 JNI="$ROOT/android/app/src/main/jniLibs"
 
+build_pkg_reader() {
+    local abi="$1" build="$ROOT/out/pkg-$1"
+    cmake -S "$ROOT/gpu/pkg" -B "$build" -G Ninja \
+        -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+        -DANDROID_ABI="$abi" -DANDROID_PLATFORM=android-31 -DANDROID_STL=c++_shared \
+        -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON -DCMAKE_BUILD_TYPE=Release
+    ninja -C "$build" -j4 uopkg
+    cp "$build/libuopkg.so" "$JNI/$abi/"
+    mkdir -p "$ROOT/android/app/src/main/assets/licenses"
+    cp "$build/licenses/"* "$ROOT/android/app/src/main/assets/licenses/"
+}
+
 BUILD_EMU=0
 if [[ "${1:-}" == "--emulator" ]]; then
     BUILD_EMU=1
@@ -39,6 +51,7 @@ cmake -S "$ROOT/gpu" -B "$ROOT/out/android-arm64" -G Ninja \
 ninja -C "$ROOT/out/android-arm64" main main_hook hook_impl file_redirect_hook gsl_alloc_hook
 
 mkdir -p "$JNI/arm64-v8a"
+build_pkg_reader arm64-v8a
 cp "$ROOT/out/android-arm64/libmain.so" "$JNI/arm64-v8a/"
 cp "$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$JNI/arm64-v8a/"
 find "$ROOT/out/android-arm64/adrenotools" -name "*.so" -exec cp {} "$JNI/arm64-v8a/" \;
@@ -57,6 +70,7 @@ if [[ "$BUILD_EMU" == "1" ]]; then
         ${SDL3_X86:+-DVW_SDL3_DIR="$SDL3_X86"}
     ninja -C "$ROOT/out/android-x86_64" main
     mkdir -p "$JNI/x86_64"
+    build_pkg_reader x86_64
     cp "$ROOT/out/android-x86_64/libmain.so" "$JNI/x86_64/"
     cp "$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/x86_64-linux-android/libc++_shared.so" "$JNI/x86_64/"
     (cd "$ROOT/android" && ANDROID_HOME="$SDK" ./gradlew assembleDebug -PvwAbis=arm64-v8a,x86_64)

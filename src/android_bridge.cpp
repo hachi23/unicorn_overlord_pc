@@ -230,7 +230,7 @@ int RunSetupMode(const std::string& base_dir, const std::string& game_dir, const
     const std::string turnip_path = base_dir + "/drivers/libvulkan_freedreno.so";
     const std::string native_lib_dir = GetAndroidNativeLibDir();
     const std::string worker_exe = native_lib_dir + "libuorecomp.so";
-    const std::string out_aot_dir = user_dir + "/aot";
+    const std::string out_aot_dir = boot_linked_path.substr(0, boot_linked_path.rfind('/')) + "/aot";
     EnsureDir(out_aot_dir);
     const std::string out_aot_so = out_aot_dir + "/libuoaot.so";
     std::string status_line = prepared_info;
@@ -291,6 +291,7 @@ int RunSetupMode(const std::string& base_dir, const std::string& game_dir, const
             } else if (FileExists(boot_linked_path) && FileExists(worker_exe)) {
                 const std::string saved_dir = ReadSavedGameDir(user_dir);
                 const std::string active_game_dir = saved_dir.empty() ? game_dir : saved_dir;
+                if (active_game_dir != game_dir) { open_setup_dialog(); continue; }
                 vw_builder_start(worker_exe.c_str(), boot_linked_path.c_str(), active_game_dir.c_str(),
                                  (base_dir + "/bundle").c_str(), (base_dir + "/variants").c_str(),
                                  out_aot_so.c_str(), 4);
@@ -359,10 +360,13 @@ int SDL_main(int argc, char* argv[]) {
 
     TryLoadCustomAdrenoDriver(base_dir);
 
-    // On-device preparation: if game_dir contains eboot.bin, automatically build G3PROBE5
-    // user/boot-linked.bin and G3CONT01 user/content.bin on the phone (read-only on game_dir).
-    const std::string boot_linked = user_dir + "/boot-linked.bin";
-    const std::string content_bin = user_dir + "/content.bin";
+    // A PKG replacement must never inherit boot data or native code from an older install.
+    const bool packaged = game_dir.rfind(base_dir + "/packages/install-", 0) == 0;
+    const std::string prepared = packaged ? game_dir.substr(0, game_dir.rfind('/')) : user_dir;
+    const std::string boot_linked = prepared + "/boot-linked.bin";
+    const std::string content_bin = prepared + "/content.bin";
+    const std::string package_aot = prepared + "/aot/libuoaot.so";
+    if (packaged) setenv("VW_AOT_LIB", package_aot.c_str(), 1);
     std::string prep_status = "Select your PS4 dump folder containing eboot.bin + sce_module/";
 
     if (!FileExists(boot_linked) && FileExists(game_dir + "/eboot.bin")) {
@@ -391,6 +395,7 @@ int SDL_main(int argc, char* argv[]) {
     const bool has_boot = FileExists(boot_to_run);
     const bool has_aot =
 #if defined(__aarch64__)
+        packaged ? FileExists(package_aot) :
         FileExists(game_dir + "/aot/libuoaot.so") || FileExists(user_dir + "/aot/libuoaot.so") ||
         (std::getenv("VW_AOT_LIB") && FileExists(std::getenv("VW_AOT_LIB")));
 #else

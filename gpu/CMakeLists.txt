@@ -256,7 +256,7 @@ endif()
 
 # Explicit test targets; none launches the game or needs a Vulkan device.
 if (NOT ANDROID)
-add_executable(native-memory-test EXCLUDE_FROM_ALL ../tests/test_native_memory.c)
+add_executable(native-memory-test EXCLUDE_FROM_ALL ../tests/test_native_memory.c ../src/bc_decode.c)
 target_compile_options(native-memory-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 target_link_libraries(native-memory-test PRIVATE Vulkan::Vulkan Threads::Threads)
 

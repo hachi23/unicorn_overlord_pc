@@ -97,12 +97,12 @@ static void decode_bc5_block(const uint8_t *src, uint8_t out[16][4]) {
 /* ---- BC7 decoder (modes 0..7) ---- */
 typedef struct { const uint8_t *data; uint32_t pos; } BitReader;
 static uint32_t br_read(BitReader *br, uint32_t n) {
-    uint32_t v = 0;
-    for (uint32_t i = 0; i < n; ++i) {
-        uint32_t p = br->pos++;
-        v |= ((uint32_t)(br->data[p >> 3] >> (p & 7u)) & 1u) << i;
-    }
-    return v;
+    /* BC7 fields are at most eight bits. Keep the last read inside the block. */
+    const uint32_t byte = br->pos >> 3;
+    const uint32_t shift = br->pos & 7u;
+    const uint32_t bits = byte < 15 ? rd16(br->data + byte) : br->data[15];
+    br->pos += n;
+    return (bits >> shift) & ((1u << n) - 1u);
 }
 
 static const uint8_t bc7_weights2[4]  = {0, 21, 43, 64};
@@ -287,6 +287,11 @@ static void decode_bc7_block(const uint8_t *src, uint8_t out[16][4]) {
 }
 
 int vw_bc_decode_image(uint32_t gnm_fmt, const uint8_t *src, uint8_t *dst_rgba, uint32_t width, uint32_t height) {
+    return vw_bc_decode_surface(gnm_fmt, src, dst_rgba, width, height, (width + 3u) / 4u, NULL);
+}
+
+int vw_bc_decode_surface(uint32_t gnm_fmt, const uint8_t *src, uint8_t *dst_rgba,
+                         uint32_t width, uint32_t height, uint32_t pitch, const uint8_t *morton) {
     uint32_t block_bytes = 0;
     switch (gnm_fmt) {
     case GNM_FMT_BC1: case GNM_FMT_BC4: block_bytes = 8; break;
@@ -297,8 +302,12 @@ int vw_bc_decode_image(uint32_t gnm_fmt, const uint8_t *src, uint8_t *dst_rgba, 
     const uint32_t bh = (height + 3u) / 4u;
     uint8_t block[16][4];
     for (uint32_t by = 0; by < bh; ++by) {
+        const size_t row_start = morton ? (size_t)(by / 8) * ((pitch + 7) / 8) * 64 : (size_t)by * pitch;
+        const uint8_t *row = src + row_start * block_bytes;
         for (uint32_t bx = 0; bx < bw; ++bx) {
-            const uint8_t *b = src + ((size_t)by * bw + bx) * block_bytes;
+            size_t index = bx;
+            if (morton) index = (size_t)(bx / 8) * 64 + morton[(by & 7) * 8 + (bx & 7)];
+            const uint8_t *b = row + index * block_bytes;
             switch (gnm_fmt) {
             case GNM_FMT_BC1: decode_bc1_block(b, block, 1); break;
             case GNM_FMT_BC2: decode_bc2_block(b, block); break;
@@ -307,10 +316,15 @@ int vw_bc_decode_image(uint32_t gnm_fmt, const uint8_t *src, uint8_t *dst_rgba, 
             case GNM_FMT_BC5: decode_bc5_block(b, block); break;
             case GNM_FMT_BC7: decode_bc7_block(b, block); break;
             }
-            for (uint32_t py = 0; py < 4u && by * 4u + py < height; ++py) {
-                uint8_t *row = dst_rgba + ((size_t)(by * 4u + py) * width + bx * 4u) * 4u;
-                const uint32_t cols = (bx * 4u + 4u <= width) ? 4u : (width - bx * 4u);
-                memcpy(row, block[py * 4u], cols * 4u);
+            const size_t stride = (size_t)width * 4;
+            uint8_t *dst = dst_rgba + (size_t)by * 4 * stride + bx * 16;
+            if (bx < width / 4 && by < height / 4) {
+                for (unsigned y = 0; y < 4; ++y)
+                    memcpy(dst + y * stride, block[y * 4], 16);
+            } else {
+                const uint32_t cols = bx < width / 4 ? 4 : width % 4;
+                for (unsigned y = 0; y < 4 && by * 4 + y < height; ++y)
+                    memcpy(dst + y * stride, block[y * 4], cols * 4);
             }
         }
     }

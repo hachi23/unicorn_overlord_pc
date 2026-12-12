@@ -156,7 +156,7 @@ if [[ ${1:-} == --test ]]; then
     out/native-shader-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_render_targets.c -o out/render-targets-test
     out/render-targets-test
-    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread "${includes[@]}" tests/test_native_memory.c "${libraries[@]}" -o out/native-memory-test
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread "${includes[@]}" tests/test_native_memory.c src/bc_decode.c "${libraries[@]}" -o out/native-memory-test
     out/native-memory-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_native_rec.c -o out/native-rec-test
     out/native-rec-test
