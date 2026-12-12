@@ -131,10 +131,10 @@ static void install(fs::path base, fs::path patch, fs::path destination, Progres
             fs::is_regular_file(destination / "sce_sys/param.sfo"), "Incomplete game files.");
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(UO_HOST_JNI)
 #include <jni.h>
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_vwport_unicornoverlord_PackageActivity_importPackages(
+Java_com_vwport_unicornoverlord_LauncherSession_importPackages(
         JNIEnv* env, jobject activity, jint game, jint patch, jstring output) {
     auto fdPath = [](int fd) { return "/proc/self/fd/" + std::to_string(fd); };
     auto callback = env->GetMethodID(env->GetObjectClass(activity), "progress", "(ZI)V");

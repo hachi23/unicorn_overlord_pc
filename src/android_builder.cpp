@@ -3,6 +3,10 @@
 #include "android_builder.h"
 
 #include <algorithm>
+#include <cerrno>
+#ifdef __ANDROID__
+#include <sys/prctl.h>
+#endif
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -94,11 +98,11 @@ extern "C" int vw_builder_start(const char* worker_exe, const char* boot_path, c
         std::lock_guard<std::mutex> lk(g_build_mutex);
         if (g_snap.state == VW_BUILD_RUNNING) return 0;
         std::memset(&g_snap, 0, sizeof(g_snap));
+        g_cancel_requested.store(false, std::memory_order_release);
         g_snap.state = VW_BUILD_RUNNING;
         std::snprintf(g_snap.stage, sizeof(g_snap.stage), "starting");
         std::snprintf(g_snap.message, sizeof(g_snap.message), "Starting on-device ARM64 recompiler...");
     }
-    g_cancel_requested.store(false, std::memory_order_release);
 
     std::vector<std::string> args = {
         worker_exe,
@@ -130,6 +134,12 @@ extern "C" int vw_builder_start(const char* worker_exe, const char* boot_path, c
             std::snprintf(g_snap.message, sizeof(g_snap.message), "pipe() failed");
             return;
         }
+        std::vector<char*> c_argv;
+        for (auto& s : args) c_argv.push_back(s.data());
+        c_argv.push_back(nullptr);
+#ifdef __ANDROID__
+        const pid_t parent = getpid();
+#endif
         const pid_t pid = fork();
         if (pid < 0) {
             close(pipe_fd[0]);
@@ -140,32 +150,41 @@ extern "C" int vw_builder_start(const char* worker_exe, const char* boot_path, c
             return;
         }
         if (pid == 0) {
+#ifdef __ANDROID__
+            prctl(PR_SET_PDEATHSIG, SIGTERM);
+            if (getppid() != parent) _exit(143);
+#endif
             close(pipe_fd[0]);
             dup2(pipe_fd[1], STDOUT_FILENO);
             dup2(pipe_fd[1], STDERR_FILENO);
             close(pipe_fd[1]);
-            std::vector<char*> c_argv;
-            c_argv.reserve(args.size() + 1);
-            for (auto& s : args) c_argv.push_back(s.data());
-            c_argv.push_back(nullptr);
             execv(c_argv[0], c_argv.data());
-            std::fprintf(stderr, "UOR-ERROR execv(%s) failed\nUOR-DONE 127\n", c_argv[0]);
-            std::fflush(stderr);
+            static constexpr char msg[] = "UOR-ERROR Cannot execute the packaged compiler.\n";
+            (void)write(STDERR_FILENO, msg, sizeof(msg) - 1);
             _exit(127);
         }
         close(pipe_fd[1]);
         g_worker_pid.store(pid, std::memory_order_release);
 
+        if (g_cancel_requested.load(std::memory_order_acquire)) kill(pid, SIGTERM);
+        // A DONE line can arrive before the worker has closed its output.
+        // Publish terminal state only after waitpid has reaped the process.
+        VwBuildSnapshot result{};
+        result.state = VW_BUILD_RUNNING;
         char buf[1024];
         std::string line;
         for (;;) {
             const ssize_t n = read(pipe_fd[0], buf, sizeof(buf));
+            if (n < 0 && errno == EINTR) continue;
             if (n <= 0) break;
             for (ssize_t i = 0; i < n; ++i) {
                 if (buf[i] == '\n') {
                     if (!line.empty() && line.back() == '\r') line.pop_back();
-                    std::lock_guard<std::mutex> lk(g_build_mutex);
-                    vw_builder_parse_line(line.c_str(), &g_snap);
+                    if (result.state == VW_BUILD_RUNNING && vw_builder_parse_line(line.c_str(), &result)
+                        && result.state == VW_BUILD_RUNNING) {
+                        std::lock_guard<std::mutex> lk(g_build_mutex);
+                        g_snap = result;
+                    }
                     line.clear();
                 } else {
                     line.push_back(buf[i]);
@@ -174,24 +193,24 @@ extern "C" int vw_builder_start(const char* worker_exe, const char* boot_path, c
         }
         close(pipe_fd[0]);
         int status = 0;
-        waitpid(pid, &status, 0);
+        while (waitpid(pid, &status, 0) < 0) { if (errno != EINTR) { status = -1; break; } }
         g_worker_pid.store(0, std::memory_order_release);
 
         std::lock_guard<std::mutex> lk(g_build_mutex);
-        if (g_snap.state == VW_BUILD_RUNNING) {
-            if (g_cancel_requested.load(std::memory_order_acquire)) {
-                g_snap.state = VW_BUILD_CANCELLED;
-                std::snprintf(g_snap.message, sizeof(g_snap.message), "Build cancelled");
-            } else if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-                g_snap.state = VW_BUILD_SUCCEEDED;
-                g_snap.fraction = 1.0f;
-                std::snprintf(g_snap.message, sizeof(g_snap.message), "Native ARM64 build complete!");
-            } else {
-                g_snap.state = VW_BUILD_FAILED;
-                g_snap.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-                std::snprintf(g_snap.message, sizeof(g_snap.message),
-                              "Builder stopped unexpectedly (status %d)", g_snap.exit_code);
-            }
+        if (g_cancel_requested.load(std::memory_order_acquire) || result.state == VW_BUILD_CANCELLED) {
+            g_snap.state = VW_BUILD_CANCELLED;
+            std::snprintf(g_snap.message, sizeof(g_snap.message), "Build paused");
+        } else if (result.state == VW_BUILD_FAILED) {
+            g_snap = result;
+        } else if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+            g_snap.state = VW_BUILD_SUCCEEDED;
+            g_snap.fraction = 1.0f;
+            std::snprintf(g_snap.message, sizeof(g_snap.message), "Native ARM64 build complete!");
+        } else {
+            g_snap.state = VW_BUILD_FAILED;
+            g_snap.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+            std::snprintf(g_snap.message, sizeof(g_snap.message),
+                          "Builder stopped unexpectedly (status %d)", g_snap.exit_code);
         }
     }).detach();
     return 1;
