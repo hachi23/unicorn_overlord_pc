@@ -540,6 +540,52 @@ static void test_draw_early_scissor_and_viewport_culling(void) {
     assert(frame->record_count == 0 && skips[SKIP_FORMAT] == 1);
 }
 
+static void test_draw_out_of_range_vertex(void) {
+    reset_state();
+    Target target = {.width = 64, .height = 64};
+    state.target = &target;
+    state.mask = 15;
+    state.prim = GNM_PRIM_LIST;
+    state.viewport[2] = state.viewport[3] = state.scissor[2] = state.scissor[3] = 64;
+    /* The recorder limits the copy to the guest buffer even if an index exceeds it. */
+    struct Packet {
+        NativeDraw draw;
+        NativeStream stream;
+        NativeRange range;
+        uint32_t indices[4];
+        uint8_t vertices[48];
+    } packet = {
+        .draw = {.index_count = 3, .index_bytes = 4, .vertex_count = 0x10000001,
+                 .stream_count = 1, .range_count = 1},
+        .stream = {.stride = 16, .format = GNM_FMT_32_32_32_32, .number = GNM_NUM_FLOAT},
+        .range = {.bytes = 48, .data = offsetof(struct Packet, vertices)},
+        .indices = {0, 1, 0x10000000}
+    };
+    draw((const uint8_t *)&packet);
+    assert(skips[SKIP_FORMAT] == 1 && !frame->record_count && !vertex_ring.used);
+
+    uint8_t storage[128];
+    vertex_ring = (Ring){.size = sizeof(storage), .mapped = storage, .address = chunk_address};
+    frame->vertex_chunk = &vertex_ring;
+    RecordStream inputs[RECORD_STREAMS];
+    packet.indices[2] = 2;
+    packet.draw.vertex_count = 3;
+    packet.range.bytes = 47;
+    assert(!vertex_inputs(&packet.draw, inputs) && !vertex_ring.used);
+    packet.range.bytes = 48;
+    assert(vertex_inputs(&packet.draw, inputs) && vertex_ring.used == 48);
+    assert(inputs[0].format == 4 && inputs[0].address_high == 1);
+
+    vertex_ring.used = 0;
+    packet.stream.format = GNM_FMT_8_8_8_8;
+    packet.stream.number = GNM_NUM_UNORM;
+    packet.stream.offset = 13;
+    assert(!vertex_inputs(&packet.draw, inputs) && !vertex_ring.used);
+    packet.stream.offset = 12;
+    assert(vertex_inputs(&packet.draw, inputs));
+    assert(inputs[0].format == 5 && inputs[0].address_low == 12);
+}
+
 static void test_corrupt_shader_module_fails_gracefully(void) {
     reset_state();
 #ifdef _WIN32
@@ -746,6 +792,7 @@ int main(void) {
     test_map_full_does_not_hang();
     test_present_snapshot_and_shown_eviction();
     test_draw_early_scissor_and_viewport_culling();
+    test_draw_out_of_range_vertex();
     test_corrupt_shader_module_fails_gracefully();
     test_sustained_vram_pressure_churn();
     test_host_memory_avoids_bar_and_readback_prefers_cached();

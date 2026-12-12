@@ -1316,51 +1316,12 @@ static uint32_t stream_code(uint32_t format, uint32_t number) {
     return 0;
 }
 
-/* ---- Replaying a frame ---- */
-static void draw(const uint8_t *payload) {
-    const NativeDraw *d = (const NativeDraw *)payload;
+/* Turn the recorder's interleaved ranges into shader inputs as one operation. */
+static int vertex_inputs(const NativeDraw *d, RecordStream inputs[RECORD_STREAMS]) {
+    const uint8_t *payload = (const uint8_t *)d;
     const NativeStream *streams = (const NativeStream *)(d + 1);
     const NativeRange *ranges = (const NativeRange *)(streams + d->stream_count);
-    if (!state.target) SKIP(SKIP_NO_TARGET);
-    if (!(state.mask & 0xf)) SKIP(SKIP_MASK);
-    if (!d->index_count) SKIP(SKIP_EMPTY);
-    const int vs = state.vs_program, ps = state.ps_program;
-    if (vs < 0 || ps < 0) SKIP(SKIP_SHADER);
-    if (frame->record_count == MAX_RECORDS || d->range_count > 32) SKIP(SKIP_FORMAT);
-    /* Validate viewport and scissor before allocating ring/record slots or starting a render pass. */
-    const float vx = (float)state.viewport[0], vy = (float)state.viewport[1];
-    const float vw = (float)(state.viewport[2] - state.viewport[0]), vh = (float)(state.viewport[3] - state.viewport[1]);
-    if (vw <= 0.0f || vh <= 0.0f) SKIP(SKIP_SCISSOR);
-    int32_t sl = state.scissor[0], st = state.scissor[1], sr = state.scissor[2], sb = state.scissor[3];
-    if (sl < 0) sl = 0;
-    if (st < 0) st = 0;
-    if (sr > (int32_t)state.target->width) sr = (int32_t)state.target->width;
-    if (sb > (int32_t)state.target->height) sb = (int32_t)state.target->height;
-    if (sr <= sl || sb <= st) SKIP(SKIP_SCISSOR);
-    const VkViewport viewport = {vx, vy + vh, vw, -vh, 0.0f, 1.0f};
-    const VkRect2D scissor = {{sl, st}, {(uint32_t)(sr - sl), (uint32_t)(sb - st)}};
-    /* Validate primitive topology and index count before touching rings. */
-    VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    const uint8_t *index_data = payload + sizeof(*d) + d->stream_count * sizeof(*streams) + d->range_count * sizeof(*ranges);
-    const uint32_t ib = d->index_bytes, n = d->index_count;
-    const int fan = state.prim == GNM_PRIM_FAN, quads = state.prim == GNM_PRIM_QUADS;
-    if (state.prim == GNM_PRIM_STRIP) topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
-    if (!fan && !quads && state.prim != GNM_PRIM_LIST && state.prim != GNM_PRIM_STRIP) {
-        for (int i = 0; i < 8; ++i)
-            if (skipped_prims[i] == state.prim) break;
-            else if (!skipped_prims[i]) { skipped_prims[i] = state.prim; report = 1, printf("Native: primitive type %#x not drawn yet\n", state.prim); break; }
-        SKIP(SKIP_PRIM);
-    }
-    if ((fan || quads) && n > 0x10000000u) SKIP(SKIP_FORMAT);
-    const uint32_t index_count = fan ? (n >= 3 ? (n - 2) * 3 : 0) : quads ? n / 4 * 6 : n;
-    if (!index_count) SKIP(SKIP_EMPTY);
-    /* Inputs: each stream feeds the vertex shader input the recorder found for it in the fetch
-     * shader; inputs without one read (0, 0, 0, 1). */
-    RecordStream inputs[RECORD_STREAMS];
-    memset(inputs, 0, sizeof(inputs));
-    VkDeviceAddress range_address[32];
-    for (uint32_t r = 0; r < d->range_count; ++r)
-        range_address[r] = vertex_put(payload + ranges[r].data, ranges[r].bytes);
+    uint32_t codes[32];
     for (uint32_t k = 0; k < d->stream_count; ++k) {
         const NativeStream *s = &streams[k];
         const uint32_t location = s->location == NATIVE_NO_LOCATION ? s->slot : s->location;
@@ -1375,11 +1336,69 @@ static void draw(const uint8_t *payload) {
                 memcpy(seen[seen_count++], key, sizeof(key));
                 report = 1, printf("Native: vs %08x input %u has format %u/%u, not handled\n", state.vs, location, s->format, s->number);
             }
-            SKIP(SKIP_FORMAT);
+            return 0;
         }
-        const VkDeviceAddress at = range_address[s->range] + s->offset;
-        inputs[location] = (RecordStream){(uint32_t)at, (uint32_t)(at >> 32), s->stride, code};
+        /* The recorder caps each copy at the guest buffer end. A large index
+         * can still reach past that copy. Check the full shader fetch in 64 bits
+         * before computing device addresses or consuming any ring space. */
+        const uint32_t width = code == 5 ? 4 : code * 4;
+        const uint64_t end = (uint64_t)s->offset + (uint64_t)(d->vertex_count - 1) * s->stride + width;
+        if (end > ranges[s->range].bytes) return 0;
+        codes[k] = code;
     }
+    VkDeviceAddress range_address[32];
+    for (uint32_t r = 0; r < d->range_count; ++r)
+        range_address[r] = vertex_put(payload + ranges[r].data, ranges[r].bytes);
+    memset(inputs, 0, RECORD_STREAMS * sizeof(*inputs));
+    for (uint32_t k = 0; k < d->stream_count; ++k) {
+        const NativeStream *s = &streams[k];
+        const uint32_t location = s->location == NATIVE_NO_LOCATION ? s->slot : s->location;
+        if (location >= RECORD_STREAMS) continue;
+        const VkDeviceAddress at = range_address[s->range] + s->offset;
+        inputs[location] = (RecordStream){(uint32_t)at, (uint32_t)(at >> 32), s->stride, codes[k]};
+    }
+    return 1;
+}
+
+/* ---- Replaying a frame ---- */
+static void draw(const uint8_t *payload) {
+    const NativeDraw *d = (const NativeDraw *)payload;
+    if (!state.target) SKIP(SKIP_NO_TARGET);
+    if (!(state.mask & 0xf)) SKIP(SKIP_MASK);
+    if (!d->index_count || !d->vertex_count) SKIP(SKIP_EMPTY);
+    const int vs = state.vs_program, ps = state.ps_program;
+    if (vs < 0 || ps < 0) SKIP(SKIP_SHADER);
+    if (frame->record_count == MAX_RECORDS || d->range_count > 32 || d->stream_count > 32 ||
+        (d->index_bytes != 2 && d->index_bytes != 4)) SKIP(SKIP_FORMAT);
+    /* Validate viewport and scissor before allocating ring/record slots or starting a render pass. */
+    const float vx = (float)state.viewport[0], vy = (float)state.viewport[1];
+    const float vw = (float)(state.viewport[2] - state.viewport[0]), vh = (float)(state.viewport[3] - state.viewport[1]);
+    if (vw <= 0.0f || vh <= 0.0f) SKIP(SKIP_SCISSOR);
+    int32_t sl = state.scissor[0], st = state.scissor[1], sr = state.scissor[2], sb = state.scissor[3];
+    if (sl < 0) sl = 0;
+    if (st < 0) st = 0;
+    if (sr > (int32_t)state.target->width) sr = (int32_t)state.target->width;
+    if (sb > (int32_t)state.target->height) sb = (int32_t)state.target->height;
+    if (sr <= sl || sb <= st) SKIP(SKIP_SCISSOR);
+    const VkViewport viewport = {vx, vy + vh, vw, -vh, 0.0f, 1.0f};
+    const VkRect2D scissor = {{sl, st}, {(uint32_t)(sr - sl), (uint32_t)(sb - st)}};
+    /* Validate primitive topology and index count before touching rings. */
+    VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    const uint8_t *index_data = payload + sizeof(*d) + d->stream_count * sizeof(NativeStream) + d->range_count * sizeof(NativeRange);
+    const uint32_t ib = d->index_bytes, n = d->index_count;
+    const int fan = state.prim == GNM_PRIM_FAN, quads = state.prim == GNM_PRIM_QUADS;
+    if (state.prim == GNM_PRIM_STRIP) topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+    if (!fan && !quads && state.prim != GNM_PRIM_LIST && state.prim != GNM_PRIM_STRIP) {
+        for (int i = 0; i < 8; ++i)
+            if (skipped_prims[i] == state.prim) break;
+            else if (!skipped_prims[i]) { skipped_prims[i] = state.prim; report = 1, printf("Native: primitive type %#x not drawn yet\n", state.prim); break; }
+        SKIP(SKIP_PRIM);
+    }
+    if ((fan || quads) && n > 0x10000000u) SKIP(SKIP_FORMAT);
+    const uint32_t index_count = fan ? (n >= 3 ? (n - 2) * 3 : 0) : quads ? n / 4 * 6 : n;
+    if (!index_count) SKIP(SKIP_EMPTY);
+    RecordStream inputs[RECORD_STREAMS];
+    if (!vertex_inputs(d, inputs)) SKIP(SKIP_FORMAT);
     /* Indices, always 32-bit in the frame's index chunk(s): fans and quads become triangle lists. */
     VkBuffer draw_index_buffer;
     uint8_t *index_mapped;
