@@ -277,7 +277,7 @@ static ABI void hook_vs(void *l, const void *shader, uint64_t modifier, uint64_t
         char text[256];
         int n = snprintf(text, sizeof(text), "Native: vs %08x fetch %" PRIx64 ":", s.hash, fetch);
         if (!list->fetch_known) n += snprintf(text + n, sizeof(text) - n, " not understood");
-        for (uint32_t i = 0; i < f.count && list->fetch_known && n < 200; ++i)
+        for (uint32_t i = 0; i < list->fetch_count && n < 200; ++i)
             n += snprintf(text + n, sizeof(text) - n, " in%u=slot%u+%u/v%u x%u", i, f.input[i].slot, f.input[i].offset,
                           f.input[i].vgpr, f.input[i].components);
         puts(text);
