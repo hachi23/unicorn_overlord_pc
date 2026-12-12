@@ -19,6 +19,7 @@
 #define vkUpdateDescriptorSets test_update_descriptors
 #define vkCmdPipelineBarrier test_pipeline_barrier
 #define vkCmdCopyBufferToImage test_copy_buffer_to_image
+#define vkCmdClearColorImage test_clear_color
 #define vkCmdCopyImage test_copy_image
 #define vkCreateShaderModule test_create_shader_module
 #define vkGetBufferDeviceAddress test_buffer_address
@@ -213,6 +214,37 @@ int ns_convert_all(const char *eboot, const char *out_dir) { (void)eboot; (void)
 static Image test_image(uint32_t index, VkDeviceSize bytes) {
     return (Image){.image = (VkImage)(uintptr_t)1, .memory = (VkDeviceMemory)(uintptr_t)bytes,
                    .index = index, .bytes = bytes};
+}
+
+VKAPI_ATTR void VKAPI_CALL test_clear_color(VkCommandBuffer cb, VkImage image, VkImageLayout layout,
+        const VkClearColorValue *color, uint32_t count, const VkImageSubresourceRange *ranges) {
+    (void)cb; (void)image; (void)layout; (void)color; (void)count; (void)ranges;
+}
+
+static void test_target_resize_pressure(void) {
+    reset_state();
+    memory_properties.memoryTypeCount = 1;
+    memory_properties.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    available = MAX_TARGETS * 64;
+    frame_number = 1;
+    frame = &frames[1];
+    GnmTarget t = {.address = 0x1000, .height = 8};
+    for (uint32_t i = 0; i < MAX_TARGETS; ++i) {
+        t.width = 8 + (i & 1);
+        assert(target_get(&t));
+    }
+    Target *last = target_of(t.address);
+    Target *retired = frame->retired_targets;
+    t.width = 16;
+    assert(!target_get(&t));
+    assert(target_of(t.address) == last && frame->retired_targets == retired);
+    assert(!waits && !destroyed_images);
+    frame_number = 2;
+    frame = &frames[0];
+    Target *replacement = target_get(&t);
+    assert(replacement && replacement != last && target_of(t.address) == replacement);
+    assert(waits == 1 && destroyed_images == MAX_TARGETS - 1);
+    assert(frame->retired_targets == last && target_count == 2 && target_bytes == 128);
 }
 
 static void test_pressure(void) {
@@ -705,6 +737,7 @@ static void test_nvidia_allocation_headroom_and_stale_rt_guard(void) {
 }
 
 int main(void) {
+    test_target_resize_pressure();
     test_pressure();
     test_superseded_texture_and_pitch_identity();
     test_early_frame_and_fragmentation_and_too_many_objects();

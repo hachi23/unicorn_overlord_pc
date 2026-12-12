@@ -651,6 +651,34 @@ static VkDeviceSize staging_collect(Frame *completed) {
     return bytes;
 }
 
+/* Under pressure only the other slot can be drained. The recording slot's
+ * fence has been reset and its resources must survive the upcoming submit. */
+_Static_assert(FRAMES == 2, "pressure recovery drains the single previous frame");
+static VkDeviceSize collect_previous_frame(void) {
+    if (frame_number <= 1 || completed_frame >= frame_number - 1) return 0;
+    Frame *previous = &frames[(frame_number - 1) % FRAMES];
+    CHECK(vkWaitForFences(device, 1, &previous->fence, VK_TRUE, UINT64_MAX));
+    completed_frame = frame_number - 1;
+    VkDeviceSize bytes = targets_collect(previous);
+    return bytes + staging_collect(previous);
+}
+
+static Target *target_reserve(void) {
+    if (!free_targets && target_slots == MAX_TARGETS && frame_number > 1 &&
+        frames[(frame_number - 1) % FRAMES].retired_targets)
+        collect_previous_frame();
+    if (free_targets) {
+        Target *slot = free_targets;
+        free_targets = slot->next;
+        return slot;
+    }
+    if (target_slots < MAX_TARGETS) return &targets[target_slots++];
+    static int warned;
+    if (!warned) fprintf(stderr, "Native: all %d render targets busy, skipping target bind\n", MAX_TARGETS);
+    warned = 1;
+    return NULL;
+}
+
 static Target *target_get(const GnmTarget *t) {
     Target *target = target_of(t->address);
     if (target && target->width == t->width && target->height == t->height) {
@@ -659,19 +687,11 @@ static Target *target_get(const GnmTarget *t) {
         return target;
     }
     if (!t->width || !t->height || (max_image_dim && (t->width > max_image_dim || t->height > max_image_dim))) return NULL;
+    /* Keep the old mapping alive until a replacement is ready. */
+    Target *old = target;
+    target = target_reserve();
+    if (!target) return NULL;
     end_rendering();
-    if (target) {
-        /* Earlier commands in this frame may still reference the old image and its descriptor. */
-        target->next = frame->retired_targets;
-        frame->retired_targets = target;
-    }
-    if (free_targets) {
-        target = free_targets;
-        free_targets = target->next;
-    } else {
-        if (target_slots == MAX_TARGETS) { fprintf(stderr, "Native: more than %d render targets\n", MAX_TARGETS); abort(); }
-        target = &targets[target_slots++];
-    }
     target->address = t->address; target->width = t->width; target->height = t->height;
     target->swap = t->swap; target->tiling = t->tiling;
     target->image = (Image){0};
@@ -684,7 +704,13 @@ static Target *target_get(const GnmTarget *t) {
     if (!map_set(&target_map, t->address, (uint32_t)(target - targets) + 1)) {
         image_destroy(&target->image);
         fprintf(stderr, "Native: render target address map full\n");
-        abort();
+        target->next = free_targets;
+        free_targets = target;
+        return NULL;
+    }
+    if (old) {
+        old->next = frame->retired_targets;
+        frame->retired_targets = old;
     }
     target_bytes += target->image.bytes;
     ++targets_created;
@@ -925,7 +951,6 @@ static Texture *texture_slot(void) {
 /* A count limit cannot bound VRAM: two textures can differ in size by orders of magnitude.
  * Reclaim unused images (and completed frame retirements/staging) on allocation failure, even
  * when the cache still has free slots. */
-_Static_assert(FRAMES == 2, "OOM recovery waits on the single previous frame slot");
 static void allocate_device_memory(const VkMemoryAllocateInfo *allocate, VkDeviceMemory *memory, const char *what) {
     const char *label = what ? what : "device";
     VkResult result = vkAllocateMemory(device, allocate, NULL, memory);
@@ -946,15 +971,8 @@ static void allocate_device_memory(const VkMemoryAllocateInfo *allocate, VkDevic
                 batch += bytes;
             }
             if (!batch && completed_frame + 1 < frame_number) {
-                const uint64_t previous_frame = frame_number - 1;
-                Frame *previous = &frames[previous_frame % FRAMES];
-                CHECK(vkWaitForFences(device, 1, &previous->fence, VK_TRUE, UINT64_MAX));
-                completed_frame = previous_frame;
-                for (int i = 0; i < FRAMES; ++i) {
-                    if (&frames[i] == frame) continue;
-                    batch += targets_collect(&frames[i]);
-                    batch += staging_collect(&frames[i]);
-                }
+                batch = collect_previous_frame();
+                /* Even without retirements the fence can unlock more textures. */
                 if (!batch) continue;
             }
             if (!batch) break;
