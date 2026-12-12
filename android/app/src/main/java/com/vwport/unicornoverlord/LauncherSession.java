@@ -190,7 +190,11 @@ final class LauncherSession {
                      ParcelFileDescriptor u = update == null ? null : app.getContentResolver().openFileDescriptor(update, "r")) {
                     if (b == null || (update != null && u == null)) throw new IOException("Reselect local PKG files.");
                     String error = importPackages(b.getFd(), u == null ? -1 : u.getFd(), target.toString());
-                    if (error != null) throw new IOException(error);
+                    if (error != null) {
+                        if (error.contains("Block at byte") || error.contains("PKG read failed"))
+                            error = diagnoseBlock(error, b, u);
+                        throw new IOException(error);
+                    }
                 }
             }
             Verified verified = verify(target);
@@ -206,6 +210,38 @@ final class LauncherSession {
             return verified;
         } finally {
             if (!committed) discard(stage);
+        }
+    }
+
+    // Only check the affected file after an error. Other releases remain supported.
+    private String diagnoseBlock(String error, ParcelFileDescriptor base, ParcelFileDescriptor patch) {
+        boolean update = error.startsWith("Update PKG:");
+        ParcelFileDescriptor file = update ? patch : base;
+        long size = update ? 1038090240L : 8038449152L;
+        if (file == null || file.getStatSize() != size) return error;
+        String expected = update
+                ? "2b49e563377817b99517e017e47aa76f2ca4e657477c36a50a5dea1c1a324c35"
+                : "7f19a054a89e422276504d218101747e033511eda92fb0bec5e8b9e7416c8877";
+        String label = update ? "Update PKG" : "Game PKG";
+        try {
+            var hash = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] buffer = new byte[1024 * 1024];
+            int last = -1;
+            for (long offset = 0; offset < size;) {
+                int percent = (int)(offset * 100 / size);
+                if (percent != last) report("Checking " + label + " checksum", last = percent);
+                int n = android.system.Os.pread(file.getFileDescriptor(), buffer, 0,
+                        (int)Math.min(buffer.length, size - offset), offset);
+                if (n <= 0) return error;
+                hash.update(buffer, 0, n);
+                offset += n;
+            }
+            String actual = String.format(java.util.Locale.ROOT, "%064x", new java.math.BigInteger(1, hash.digest()));
+            if (expected.equals(actual)) return error + " · SHA-256 matches";
+            return label + " differs from the reference copy. Check the download.";
+        } catch (android.system.ErrnoException | java.io.InterruptedIOException
+                 | java.security.NoSuchAlgorithmException ignored) {
+            return error;
         }
     }
 

@@ -4,11 +4,14 @@ Select the merged game folder containing eboot.bin to copy it into app storage. 
 
 The Android build script uses CMake, Git and GNU patch to build the pinned [Android PKG Extractor](https://github.com/not-so-vishal/pkg-extractor-android) sources and package their notices. The reader patch bounds extraction, normalizes archive names, checks output writes and reports byte progress. The I/O patch reads Android document descriptors directly.
 
-For a Linux host check, use a C++23 compiler and zlib development headers.
+The host and Android builds use the same pinned zlib inflater. Block reads use explicit 64-bit offsets. If decompression fails, the launcher reports the package and byte offset and checks SHA-256 for the known base and V2 update sizes. This diagnostic never blocks other supported releases.
+
+For a Linux host check, use a C++23 compiler.
 
 ```sh
 cmake -S gpu/pkg -B out/pkg-host -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build out/pkg-host -j4
+c++ -std=c++23 tests/android/block_reader.cpp -o out/pkg-host/block-test && out/pkg-host/block-test
 UO_PKG_CLI=out/pkg-host/uopkg python3 tests/test_pkg_import.py
 ```
 

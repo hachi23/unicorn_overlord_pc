@@ -111,10 +111,16 @@ static void install(fs::path base, fs::path patch, fs::path destination, Progres
     if (!patch.empty()) validate(patch, true, false);
     require(fs::create_directory(destination), "Expected an empty staging area.");
     Package game, update;
-    game.index(base, destination);
+    auto fromPackage = [](bool update, auto operation) {
+        try { operation(); }
+        catch (const std::runtime_error& e) {
+            throw std::runtime_error(std::string(update ? "Update PKG: " : "Game PKG: ") + e.what());
+        }
+    };
+    fromPackage(false, [&] { game.index(base, destination); });
     std::set<std::string> replaced;
     if (!patch.empty()) {
-        update.index(patch, destination);
+        fromPackage(true, [&] { update.index(patch, destination); });
         update.plan();
         for (auto i : update.files) {
             auto name = update.reader.GetFileName(i);
@@ -125,8 +131,8 @@ static void install(fs::path base, fs::path patch, fs::path destination, Progres
     game.plan(replaced);
     require(fs::space(destination).available > game.total + update.total + (256ull << 20),
             "Insufficient storage. Free space for the unpacked game and update.");
-    game.extract(false, progress);
-    if (!patch.empty()) update.extract(true, progress);
+    fromPackage(false, [&] { game.extract(false, progress); });
+    if (!patch.empty()) fromPackage(true, [&] { update.extract(true, progress); });
     require(fs::is_regular_file(destination / "eboot.bin") && fs::is_directory(destination / "sce_module") &&
             fs::is_regular_file(destination / "sce_sys/param.sfo"), "Incomplete game files.");
 }

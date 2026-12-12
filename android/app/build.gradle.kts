@@ -11,8 +11,8 @@ android {
         applicationId = "com.vwport.unicornoverlord"
         minSdk = 31
         targetSdk = 34
-        versionCode = 7
-        versionName = "1.7.0-arm64-adreno-pre6"
+        versionCode = 8
+        versionName = "1.7.0-arm64-adreno-pre7"
         val abiList = ((findProperty("vwAbis") as String?) ?: "arm64-v8a").split(",")
         ndk {
             abiFilters += abiList

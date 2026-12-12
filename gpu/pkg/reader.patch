@@ -1,17 +1,18 @@
 --- pkg.cpp
 +++ reader.cpp
-@@ -1,32 +1,18 @@
+@@ -1,32 +1,20 @@
  // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
  // SPDX-License-Identifier: GPL-2.0-or-later
  
 -#include <iostream>
 +#include <strings.h>
++#include "block_reader.h"
  #include <zlib.h>
  #include "common/io_file.h"
  #include "core/file_format/pkg.h"
  #include "core/file_format/pkg_type.h"
  
- static void DecompressPFSC(std::span<char> compressed_data, std::span<char> decompressed_data) {
+-static void DecompressPFSC(std::span<char> compressed_data, std::span<char> decompressed_data) {
 -    z_stream decompressStream;
 -    decompressStream.zalloc = Z_NULL;
 -    decompressStream.zfree = Z_NULL;
@@ -31,15 +32,17 @@
 -    if (inflateEnd(&decompressStream) != Z_OK) {
 -        // std::cerr << "Error ending zlib inflate" << std::endl;
 -    }
++static void DecompressPFSC(std::span<char> compressed_data, std::span<char> decompressed_data, u64 offset) {
 +    uLongf size = decompressed_data.size();
-+    if (uncompress(reinterpret_cast<Bytef*>(decompressed_data.data()), &size,
-+                   reinterpret_cast<const Bytef*>(compressed_data.data()), compressed_data.size()) != Z_OK ||
++    int result = uncompress(reinterpret_cast<Bytef*>(decompressed_data.data()), &size,
++                   reinterpret_cast<const Bytef*>(compressed_data.data()), compressed_data.size());
++    if (result != Z_OK ||
 +        size != decompressed_data.size())
-+        throw std::runtime_error("Invalid compressed block");
++        throw std::runtime_error("Block at byte " + std::to_string(offset) + " failed (zlib " + std::to_string(result) + ")");
  }
  
  u32 GetPFSCOffset(std::span<const u8> pfs_image) {
-@@ -150,31 +136,7 @@
+@@ -150,31 +138,7 @@
          file.Seek(8, Common::FS::SeekOrigin::CurrentPosition);
  
          auto currentPos = file.Tell();
@@ -72,7 +75,7 @@
          if (entry.id == 0x1) {         // DIGESTS, seek;
                                         // file.Seek(entry.offset, fsSeekSet);
          } else if (entry.id == 0x10) { // ENTRY_KEYS, seek;
-@@ -208,49 +170,16 @@
+@@ -208,49 +172,16 @@
              // file.Seek(entry.offset, fsSeekSet);
          }
  
@@ -130,7 +133,7 @@
          file.Seek(currentPos);
      }
  
-@@ -264,15 +193,17 @@
+@@ -264,15 +195,16 @@
  
      // Get data and tweak keys.
      PKG::crypto.PfsGenCryptoKey(ekpfsKey, seed, dataKey, tweakKey);
@@ -144,13 +147,13 @@
      if (length != 0) {
          // Read encrypted pfs_image
          std::vector<u8> pfs_encrypted(length);
-         file.Seek(pkgheader.pfs_image_offset);
+-        file.Seek(pkgheader.pfs_image_offset);
 -        file.Read(pfs_encrypted);
-+        if (file.Read(pfs_encrypted) != length) return false;
++        BlockReader(filepath).readAt(pkgheader.pfs_image_offset, pfs_encrypted);
          file.Close();
          // Decrypt the pfs_image.
          std::vector<u8> pfs_decrypted(length);
-@@ -280,11 +211,16 @@
+@@ -280,11 +212,16 @@
  
          // Retrieve PFSC from decrypted pfs_image.
          pfsc_offset = GetPFSCOffset(pfs_decrypted);
@@ -168,7 +171,7 @@
          num_blocks = (int)(pfsChdr.data_length / pfsChdr.block_sz2);
          sectorMap.resize(num_blocks + 1); // 8 bytes, need extra 1 to get the last offset.
  
-@@ -306,6 +242,7 @@
+@@ -306,25 +243,27 @@
          const u64 sectorOffset = sectorMap[i];
          const u64 sectorSize = sectorMap[i + 1] - sectorOffset;
  
@@ -176,7 +179,14 @@
          compressedData.resize(sectorSize);
          std::memcpy(compressedData.data(), pfsc.data() + sectorOffset, sectorSize);
  
-@@ -318,13 +255,14 @@
+         if (sectorSize == 0x10000) // Uncompressed data
+             std::memcpy(decompressedData.data(), compressedData.data(), 0x10000);
+         else if (sectorSize < 0x10000) // Compressed data
+-            DecompressPFSC(compressedData, decompressedData);
++            DecompressPFSC(compressedData, decompressedData, u64(pkgheader.pfs_image_offset) + pfsc_offset + sectorOffset);
+-
++        // The first block contains the inode count.
+         if (i == 0) {
              std::memcpy(&ndinode, decompressedData.data() + 0x30, 4); // number of folders and files
          }
  
@@ -192,7 +202,7 @@
                  Inode node;
                  std::memcpy(&node, &decompressedData[p], sizeof(node));
                  if (node.Mode == 0) {
-@@ -342,25 +280,17 @@
+@@ -342,25 +281,17 @@
          }
  
          if (uroot_reached) {
@@ -222,7 +232,7 @@
                      uroot_reached = false;
                      break;
                  }
-@@ -376,9 +306,9 @@
+@@ -376,9 +307,9 @@
          // Get folder and file names.
          bool end_reached = false;
          if (dinode_reached) {
@@ -234,7 +244,7 @@
  
                  // Stop here and continue the main loop
                  if (dirent.ino == 0) {
-@@ -386,17 +316,32 @@
+@@ -386,17 +317,32 @@
                  }
  
                  ent_size = dirent.entsize;
@@ -270,7 +280,7 @@
                      if (table.type == PFS_DIR) { // Create dirs.
                          std::filesystem::create_directory(extractPaths[table.inode]);
                      }
-@@ -406,13 +351,15 @@
+@@ -406,13 +352,15 @@
                  }
              }
              if (end_reached) {
@@ -288,7 +298,7 @@
  void PKG::ExtractFiles(const int index) {
      int inode_number = fsTable[index].inode;
      int inode_type = fsTable[index].type;
-@@ -421,7 +368,10 @@
+@@ -421,15 +369,17 @@
      if (inode_type == PFS_FILE) {
          int sector_loc = iNodeBuf[inode_number].loc;
          int nblocks = iNodeBuf[inode_number].Blocks;
@@ -300,17 +310,18 @@
  
          Common::FS::IOFile inflated;
          inflated.Open(extractPaths[inode_number], Common::FS::FileAccessMode::Write);
-@@ -429,7 +379,8 @@
-         Common::FS::IOFile pkgFile; // Open the file for each iteration to avoid conflict.
-         pkgFile.Open(pkgpath, Common::FS::FileAccessMode::Read);
  
+-        Common::FS::IOFile pkgFile; // Open the file for each iteration to avoid conflict.
+-        pkgFile.Open(pkgpath, Common::FS::FileAccessMode::Read);
+-
 -        int size_decompressed = 0;
-+        if (!inflated.IsOpen() || !pkgFile.IsOpen()) throw std::runtime_error("Open failed");
++        BlockReader pkgFile(pkgpath);
++        if (!inflated.IsOpen()) throw std::runtime_error("Open failed");
 +        s64 size_decompressed = 0;
          std::vector<char> compressedData;
          std::vector<char> decompressedData(0x10000);
  
-@@ -438,7 +389,6 @@
+@@ -438,7 +388,6 @@
          std::vector<u8> pfs_decrypted(pfsc_buf_size);
  
          for (int j = 0; j < nblocks; j++) {
@@ -318,7 +329,7 @@
              u64 sectorOffset =
                  sectorMap[sector_loc + j]; // offset into PFSC_image and not pfs_image.
              u64 sectorSize = sectorMap[sector_loc + j + 1] -
-@@ -447,12 +397,10 @@
+@@ -447,13 +396,13 @@
              u64 currentSector1 =
                  (pfsc_offset + sectorOffset) / 0x1000; // block size is 0x1000 for xts decryption.
  
@@ -328,16 +339,23 @@
 -            pkgFile.Seek(fileOffset - previousData);
 -            pkgFile.Read(pfsc);
 -
+-            PKG::crypto.decryptPFS(dataKey, tweakKey, pfsc, pfs_decrypted, currentSector1);
 +            u64 previousData = (sectorOffset + pfsc_offset) & 4095;
-+            if (sectorSize > 65536 || sectorOffset > pkgSize || fileOffset > pkgSize ||
-+                !pkgFile.Seek(fileOffset - previousData) || pkgFile.Read(pfsc) < previousData + sectorSize)
++            if (!sectorSize || sectorSize > 65536 || sectorOffset > pkgSize || fileOffset > pkgSize)
 +                throw std::runtime_error("Invalid sector");
-             PKG::crypto.decryptPFS(dataKey, tweakKey, pfsc, pfs_decrypted, currentSector1);
++            size_t length = (previousData + sectorSize + 4095) & ~size_t(4095);
++            auto encrypted = std::span(pfsc).first(length);
++            pkgFile.readAt(fileOffset - previousData, encrypted);
++            PKG::crypto.decryptPFS(dataKey, tweakKey, encrypted, std::span(pfs_decrypted).first(length), currentSector1);
  
              compressedData.resize(sectorSize);
-@@ -463,17 +411,13 @@
+             std::memcpy(compressedData.data(), pfs_decrypted.data() + previousData, sectorSize);
+@@ -461,19 +410,15 @@
+             if (sectorSize == 0x10000) // Uncompressed data
+                 std::memcpy(decompressedData.data(), compressedData.data(), 0x10000);
              else if (sectorSize < 0x10000) // Compressed data
-                 DecompressPFSC(compressedData, decompressedData);
+-                DecompressPFSC(compressedData, decompressedData);
++                DecompressPFSC(compressedData, decompressedData, fileOffset);
  
 -            size_decompressed += 0x10000;
 -

@@ -47,9 +47,21 @@ target_sources(uopkg PRIVATE
     ${SP}/src/common/error.cpp
     ${SP}/src/common/path_util.cpp
     ${SP}/src/common/string_util.cpp)
-target_include_directories(uopkg PRIVATE ${SP}/src ${SP}/externals ${SP}/externals/fmt/include)
+target_include_directories(uopkg PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${SP}/src ${SP}/externals ${SP}/externals/fmt/include)
 target_compile_definitions(uopkg PRIVATE FMT_HEADER_ONLY=1)
-target_link_libraries(uopkg PRIVATE pkgcrypto z)
+# Use the same inflater for host tests and every Android vendor.
+FetchContent_Declare(pkgz
+    URL https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz
+    URL_HASH SHA256=9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23
+    SOURCE_SUBDIR unused)
+FetchContent_MakeAvailable(pkgz)
+add_library(pkginflate STATIC
+    ${pkgz_SOURCE_DIR}/adler32.c ${pkgz_SOURCE_DIR}/crc32.c
+    ${pkgz_SOURCE_DIR}/inflate.c ${pkgz_SOURCE_DIR}/inffast.c
+    ${pkgz_SOURCE_DIR}/inftrees.c ${pkgz_SOURCE_DIR}/zutil.c ${pkgz_SOURCE_DIR}/uncompr.c)
+set_target_properties(pkginflate PROPERTIES POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden)
+target_include_directories(pkginflate PUBLIC ${pkgz_SOURCE_DIR})
+target_link_libraries(uopkg PRIVATE pkgcrypto pkginflate)
 if(ANDROID)
     set(notices "${CMAKE_CURRENT_BINARY_DIR}/licenses")
     file(MAKE_DIRECTORY "${notices}")
