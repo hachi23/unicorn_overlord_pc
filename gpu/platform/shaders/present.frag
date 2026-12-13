@@ -10,7 +10,7 @@ layout(location = 0) in vec2 uv;
 layout(location = 0) out vec4 color;
 layout(set = 0, binding = 0) uniform sampler2D source;
 layout(push_constant) uniform Settings {
-    uint srgb_input;
+    uint color_mode;
     float sharpen;   // 0 off .. 1 strongest
 } settings;
 
@@ -22,7 +22,7 @@ vec3 decode(vec3 c) {
 }
 vec4 tap(vec2 at) {
     vec4 c = texture(source, at);
-    if (settings.srgb_input != 0u) c.rgb = decode(c.rgb);
+    if (settings.color_mode == 1u) c.rgb = decode(c.rgb);
     return c;
 }
 vec4 area(vec2 center, vec2 footprint, ivec2 taps) {
@@ -34,6 +34,11 @@ vec4 area(vec2 center, vec2 footprint, ivec2 taps) {
 }
 
 void main() {
+    if (settings.color_mode == 2u) {
+        ivec2 at = ivec2(uv * vec2(textureSize(source, 0)));
+        color = vec4(texelFetch(source, at, 0).rgb, 1.0);
+        return;
+    }
     const vec2 pixel = abs(vec2(dFdx(uv).x, dFdy(uv).y));          // one frame pixel in uv
     const vec2 texels = pixel * vec2(textureSize(source, 0));        // source texels under it
     vec4 c;

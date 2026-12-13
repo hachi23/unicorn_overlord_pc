@@ -86,6 +86,10 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.rcas = i != 0;
     } else if (key == "rcas_strength") {
         v.rcas_strength = VwGraphics::ParseRcasStrength(value.empty() ? -1 : i);
+#ifdef __ANDROID__
+    } else if (key == "reduced_effects") {
+        v.reduced_effects = i != 0;
+#endif
     } else if (key == "render_resolution") {
         v.render_resolution = VwGraphics::ParseResolution(value);
     } else if (key == "aspect_ratio") {
@@ -168,6 +172,9 @@ void Load() {
     SyncTrueZenoiran();
     SyncBattlePreview();
     SyncBattleTimer();
+#ifdef __ANDROID__
+    v.startup_reduced_effects = v.reduced_effects;
+#endif
     v.startup_render_resolution = v.render_resolution;
     v.startup_aspect_ratio = v.aspect_ratio;
     v.startup_text_language = v.text_language;
@@ -176,6 +183,9 @@ void Load() {
 
 bool GraphicsNeedRestart() {
     const auto& v = Get();
+#ifdef __ANDROID__
+    if (v.reduced_effects != v.startup_reduced_effects) return true;
+#endif
     return v.render_resolution != v.startup_render_resolution || v.aspect_ratio != v.startup_aspect_ratio ||
            v.text_language != v.startup_text_language || v.renderer != v.startup_renderer;
 }
@@ -202,6 +212,9 @@ void Save() {
                  int(v.overlay_items >> 3 & 1), int(v.overlay_items >> 4 & 1), int(v.overlay_items >> 5 & 1),
                  int(v.overlay_items >> 6 & 1), v.overlay_scale.load(), v.overlay_corner.load(),
                  v.overlay_opacity.load(), v.overlay_layout.load(), v.menu_tab.load());
+#ifdef __ANDROID__
+    std::fprintf(file, "reduced_effects=%d\n", int(v.reduced_effects.load()));
+#endif
     std::fprintf(file,
                  "display_mode=%s\nwindow_size=%s\nscreen_fit=%s\nvsync=%d\nfps_limit=%d\n"
                  "fsr1=%d\nanime4k=%d\nrcas=%d\nrcas_strength=%d\n"
@@ -273,7 +286,11 @@ enum Row {
 
 constexpr const char* DisplayModes[] = {"Windowed", "Borderless", "Fullscreen"};
 constexpr const char* ResolutionNames[] = {"1080p (native)", "720p", "900p", "1800p (supersampling)",
-                                           "4K (supersampling)"};
+                                           "4K (supersampling)",
+#ifdef __ANDROID__
+                                           "540p (lower resolution)",
+#endif
+};
 constexpr const char* IconKeys[] = {"auto", "playstation", "xbox", "nintendo"};
 constexpr const char* IconNames[] = {"Auto", "PlayStation", "Xbox", "Nintendo"};
 constexpr const char* AspectNames[] = {"16:9", "21:9 (ultrawide)", "32:9 (super ultrawide)", "16:10 (Steam Deck)"};
@@ -297,7 +314,7 @@ const VwgpuSettingRow Rows[RowCount] = {
      VWGPU_ROW_CHOICE, int(std::size(AspectNames)), AspectNames, 0, 0, 0, 0, nullptr},
     {"FSR 1 Upscaling", "Upscales a render resolution smaller than the window with AMD FSR 1.", VWGPU_ROW_SWITCH,
      0, nullptr, 0, 0, 0, 0, nullptr},
-    {"Sharpening", "Sharpens the final image.", VWGPU_ROW_SWITCH, 0, nullptr, 1, 0, 0, 0, nullptr},
+    {"Sharpening", "Sharpens the final image.", VWGPU_ROW_SWITCH, 0, nullptr, VwSettings::DefaultSharpening, 0, 0, 0, nullptr},
     {"Sharpening Strength", "How strong the sharpening is.\n(Range: 0% to 100%)", VWGPU_ROW_SLIDER, 0, nullptr, 75,
      0, 100, 1, "%.0f%%"},
     {"Button Icons", "The button icons in prompts.\nAuto follows the controller in use.", VWGPU_ROW_CHOICE,

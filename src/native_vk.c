@@ -21,6 +21,7 @@
 #include <sys/stat.h>
 #include "../gpu/vwgpu.h"
 #include "native_abi.h"
+#include "native_blur.h"
 #include "native_gfx.h"
 #include "native_gnm.h"
 #include "native_shader.h"
@@ -160,6 +161,7 @@ typedef struct Target {
     uint64_t address;
     uint32_t width, height, swap, tiling;
     Image image;
+    VkExtent2D raster;
     struct Target *next;
 } Target;
 /* source: the descriptor it was made from; span: the bytes of game memory it reads; hash: of
@@ -300,8 +302,8 @@ static uint64_t clock_ns(void) {
     return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
 }
 /* Why draws were skipped, for the statistics line. */
-enum { SKIP_NO_TARGET, SKIP_MASK, SKIP_EMPTY, SKIP_SHADER, SKIP_FORMAT, SKIP_PRIM, SKIP_SCISSOR, SKIP_COUNT };
-static const char *const skip_names[SKIP_COUNT] = {"no target", "mask 0", "empty", "shader", "input format", "primitive", "scissor"};
+enum { SKIP_NO_TARGET, SKIP_MASK, SKIP_EMPTY, SKIP_SHADER, SKIP_FORMAT, SKIP_PRIM, SKIP_SCISSOR, SKIP_TRANSPARENT, SKIP_COUNT };
+static const char *const skip_names[SKIP_COUNT] = {"no target", "mask 0", "empty", "shader", "input format", "primitive", "scissor", "transparent"};
 static uint64_t skips[SKIP_COUNT];
 static uint32_t skipped_prims[8];
 /* VW_NATIVE_WATCH=<hex address>: log the first draws into that target and why any was skipped
@@ -606,6 +608,11 @@ static struct {
     int texture_present[TEXTURE_SLOTS];
     /* Bindless indices, resolved at the first draw after a bind (dirty bit per slot). */
     uint32_t texture_index[TEXTURE_SLOTS], sampler_index[TEXTURE_SLOTS], dirty;
+#ifdef __ANDROID__
+    uint64_t sprite_tone;
+    const uint8_t *ps0_data;
+    uint32_t ps0_bytes;
+#endif
     VkDeviceAddress constants[2][GAME_SLOTS]; /* vertex, pixel stage: GPU address into a constant chunk; 0 is zeros */
 } state;
 
@@ -641,19 +648,76 @@ static void flush_draws(void) {
                              batch_count, sizeof(VkDrawIndexedIndirectCommand));
     batch_count = 0;
 }
+/* InstanceIndex selects a complete draw record, including vertex stream addresses.
+ * With identical index order, consecutive sprites in one state batch can therefore
+ * share a draw command. Keep the comparison on the CPU list (valid until flush)
+ * and never read back the write-combined GPU command buffer. */
+static struct {
+    const uint8_t *indices;
+    uint32_t n, width, primitive, first_index;
+} last_indices;
+
+static int same_indices(uint32_t primitive, const uint8_t *indices, uint32_t n, uint32_t width) {
+    return MOBILE_MEMORY && batch_count && n <= 64 && n == last_indices.n &&
+           width == last_indices.width && primitive == last_indices.primitive &&
+           !memcmp(last_indices.indices, indices, (size_t)n * width);
+}
+
+static void append_draw(uint32_t record, uint32_t count, uint32_t first_index,
+                        uint32_t primitive, const uint8_t *indices, uint32_t n, uint32_t width,
+                        int reused) {
+    static uint32_t instances, next_record;
+    VkDrawIndexedIndirectCommand *commands = (VkDrawIndexedIndirectCommand *)frame->indirect.mapped;
+    if (batch_count && record != next_record) flush_draws();
+    next_record = record + 1;
+    if (reused && batch_count) {
+        commands[batch_first + batch_count - 1].instanceCount = ++instances;
+        return;
+    }
+    if (max_draw_indirect && batch_count >= max_draw_indirect) flush_draws();
+    if (!batch_count) batch_first = record;
+    commands[batch_first + batch_count++] = (VkDrawIndexedIndirectCommand){count, 1, first_index, 0, record};
+    if (MOBILE_MEMORY) {
+        last_indices.indices = indices;
+        last_indices.n = n;
+        last_indices.width = width;
+        last_indices.primitive = primitive;
+        last_indices.first_index = first_index;
+        instances = 1;
+    }
+}
 static void end_rendering(void) {
     flush_draws();
     if (state.rendering) { vkCmdEndRendering(cmd); barrier(); }
     state.rendering = NULL;
 }
+/* Hold a full image clear until the next pass. A different pass may
+ * sample the image, so commit the clear before starting that pass.
+ * Retired images stay alive through frame completion. */
+static struct {
+    VkImage image;
+    VkClearColorValue color;
+} pending_fill;
+
+static void flush_fill(void) {
+    if (!pending_fill.image) return;
+    const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdClearColorImage(cmd, pending_fill.image, VK_IMAGE_LAYOUT_GENERAL, &pending_fill.color, 1, &range);
+    barrier();
+    pending_fill.image = VK_NULL_HANDLE;
+}
+
 static void begin_rendering(Target *target) {
     if (state.rendering == target) return;
     end_rendering();
+    if (pending_fill.image != target->image.image) flush_fill();
     const VkRenderingAttachmentInfo color = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
         .imageView = target->image.view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-        .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+        .loadOp = pending_fill.image ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .clearValue.color = pending_fill.color};
+    pending_fill.image = VK_NULL_HANDLE;
     const VkRenderingInfo info = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-        .renderArea = {{0, 0}, {target->width, target->height}}, .layerCount = 1,
+        .renderArea = {{0, 0}, target->raster}, .layerCount = 1,
         .colorAttachmentCount = 1, .pColorAttachments = &color};
     vkCmdBeginRendering(cmd, &info);
     state.rendering = target;
@@ -699,9 +763,45 @@ static VkDeviceSize staging_collect(Frame *completed) {
     return bytes;
 }
 
+/* Keep guest dimensions for lookup, texture bindings and readback coordinates.
+ * Only resize screen-space images, never game assets or the world map canvas. */
+static uint32_t raster_height = 1080;
+static int reduced_effects;
+
+#if defined(__ANDROID__) || defined(VW_TEST_MOBILE_MEMORY)
+void native_set_reduced_effects(int enabled) {
+    reduced_effects = enabled;
+}
+
+void native_set_raster_height(uint32_t height) {
+    raster_height = height == 720 || height == 900 || height == 540 ? height : 1080;
+}
+#endif
+
+static VkExtent2D raster_extent(uint32_t width, uint32_t height) {
+    if (MOBILE_MEMORY && raster_height != 1080 &&
+        ((width == 1920 && height == 1080) || (width == 1280 && height == 720) ||
+         (width == 960 && height == 540))) {
+        return (VkExtent2D){2 * ((width * raster_height + 1080) / 2160),
+                            2 * ((height * raster_height + 1080) / 2160)};
+    }
+    return (VkExtent2D){width, height};
+}
+
+/* These guest layers contain blended masks and lighting. Leave display
+ * buffers and the 1080p color pass at their selected resolution. */
+static VkExtent2D target_extent(const GnmTarget *t) {
+    if (MOBILE_MEMORY && reduced_effects && t->tiling != 10 &&
+        t->width == 1280 && t->height == 720)
+        return (VkExtent2D){640, 360};
+    return raster_extent(t->width, t->height);
+}
+
 static Target *target_get(const GnmTarget *t) {
+    const VkExtent2D raster = target_extent(t);
     Target *target = target_of(t->address);
-    if (target && target->width == t->width && target->height == t->height) {
+    if (target && target->width == t->width && target->height == t->height &&
+        target->raster.width == raster.width && target->raster.height == raster.height) {
         target->swap = t->swap;
         target->tiling = t->tiling;
         return target;
@@ -723,10 +823,11 @@ static Target *target_get(const GnmTarget *t) {
     target->address = t->address; target->width = t->width; target->height = t->height;
     target->swap = t->swap; target->tiling = t->tiling;
     target->image = (Image){0};
+    target->raster = raster;
     if (getenv("VW_NATIVE_LOG_TARGETS"))
         printf("Native: target %ux%u tiling %u at %" PRIx64 " (frame %" PRIu64 ")\n", t->width, t->height, t->tiling,
                t->address, frame_number);
-    target->image = image_create(t->width, t->height, VK_FORMAT_R8G8B8A8_UNORM,
+    target->image = image_create(target->raster.width, target->raster.height, VK_FORMAT_R8G8B8A8_UNORM,
                                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, NULL);
     if (!map_set(&target_map, t->address, (uint32_t)(target - targets) + 1)) {
@@ -1115,7 +1216,36 @@ static uint32_t sampler_index(const uint8_t raw[16]) {
 /* ---- Pipelines ---- */
 /* The converted shader <shader dir>/<hash>.spv as a module; VK_NULL_HANDLE when there is none.
  * Any thread (the pipeline warm-up loads its own). */
+#define LIGHT_PS 0x98d27fc0u
+#define TONE_PS 0x7d034093u
+#define MASK_PS 0x0d2194b7u
+#ifdef __ANDROID__
+#include "shaders/weighted_blur_frag.h"
+#include "shaders/sprite_tone_frag.h"
+#include "shaders/sprite_light_frag.h"
+_Static_assert(offsetof(Record, block[1][14]) == 272, "sprite_tone.frag tone offset");
+_Static_assert(offsetof(Record, block[1][15]) == 280, "sprite_tone.frag flags offset");
+_Static_assert(sizeof(Record) == 544 && offsetof(Record, block[1]) == 160 && NATIVE_INDEX_LOCATION == 15,
+               "Android fragment shaders must match the draw record");
+#endif
 static VkShaderModule module_load(uint32_t hash) {
+#ifdef __ANDROID__
+    if (hash == TONE_PS || hash == LIGHT_PS) {
+        VkShaderModule module;
+        const VkShaderModuleCreateInfo info = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .codeSize = hash == LIGHT_PS ? sizeof(SPRITE_LIGHT_FRAG) : sizeof(SPRITE_TONE_FRAG),
+            .pCode = hash == LIGHT_PS ? SPRITE_LIGHT_FRAG : SPRITE_TONE_FRAG};
+        if (vkCreateShaderModule(device, &info, NULL, &module) == VK_SUCCESS) return module;
+    }
+    /* The translated 127-tap blur expands to thousands of instructions. Keep
+     * the same tap table and bounds in a loop, including during prewarm. */
+    if (hash == NATIVE_BLUR_PS && !getenv("VW_NATIVE_ORIGINAL_BLUR")) {
+        VkShaderModule blur;
+        const VkShaderModuleCreateInfo info = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .codeSize = sizeof(WEIGHTED_BLUR_FRAG), .pCode = WEIGHTED_BLUR_FRAG};
+        if (vkCreateShaderModule(device, &info, NULL, &blur) == VK_SUCCESS) return blur;
+    }
+#endif
     char path[1100];
     snprintf(path, sizeof(path), "%s/%08x.spv", shader_dir, hash);
     FILE *f = fopen(path, "rb");
@@ -1367,6 +1497,29 @@ static uint32_t stream_code(uint32_t format, uint32_t number) {
     return 0;
 }
 
+/* These three vertex shaders multiply input 1.w into the exported alpha.
+ * Their paired fragment shaders preserve zero alpha. With this blend state
+ * both RGB and alpha then leave the destination unchanged. No depth writes. */
+static int transparent_sprite(const NativeDraw *d, const NativeStream *streams, const NativeRange *ranges,
+                              uint32_t vs, uint32_t ps, uint32_t blend) {
+    if (blend != 0x61010504u || d->stream_count != 3 || d->index_count != 6 ||
+        (d->vertex_count != 4 && d->vertex_count != 6))
+        return 0;
+    if (!((vs == 0xf3b560fdu && ps == MASK_PS) ||
+          (vs == 0x344e5eb7u && ps == TONE_PS) ||
+          (vs == 0x29d6d6a6u && ps == LIGHT_PS))) return 0;
+    const NativeStream *color = &streams[1];
+    if (streams[0].location != 0 || color->location != 1 || streams[2].location != 2 ||
+        stream_code(color->format, color->number) != 5 || color->range >= d->range_count) return 0;
+    const NativeRange *range = &ranges[color->range];
+    const uint32_t stride = color->stride;
+    if ((uint64_t)color->offset + (uint64_t)(d->vertex_count - 1) * stride + 4 > range->bytes) return 0;
+    const uint8_t *a = (const uint8_t *)d + range->data + color->offset + 3;
+    for (uint32_t i = 0; i < d->vertex_count; ++i)
+        if (a[i * stride]) return 0;
+    return 1;
+}
+
 /* ---- Replaying a frame ---- */
 static void draw(const uint8_t *payload) {
     const NativeDraw *d = (const NativeDraw *)payload;
@@ -1378,6 +1531,8 @@ static void draw(const uint8_t *payload) {
     const int vs = state.vs_program, ps = state.ps_program;
     if (vs < 0 || ps < 0) SKIP(SKIP_SHADER);
     if (frame->record_count == MAX_RECORDS || d->range_count > 32) SKIP(SKIP_FORMAT);
+    if (MOBILE_MEMORY && transparent_sprite(d, streams, ranges, state.vs, state.ps, state.blend))
+        SKIP(SKIP_TRANSPARENT);
     /* Validate viewport and scissor before allocating ring/record slots or starting a render pass. */
     const float vx = (float)state.viewport[0], vy = (float)state.viewport[1];
     const float vw = (float)(state.viewport[2] - state.viewport[0]), vh = (float)(state.viewport[3] - state.viewport[1]);
@@ -1388,7 +1543,17 @@ static void draw(const uint8_t *payload) {
     if (sr > (int32_t)state.target->width) sr = (int32_t)state.target->width;
     if (sb > (int32_t)state.target->height) sb = (int32_t)state.target->height;
     if (sr <= sl || sb <= st) SKIP(SKIP_SCISSOR);
-    const VkViewport viewport = {vx, vy + vh, vw, -vh, 0.0f, 1.0f};
+    VkViewport viewport = {vx, vy + vh, vw, -vh, 0.0f, 1.0f};
+    const Target *rt = state.target;
+    if (MOBILE_MEMORY && rt->raster.width != rt->width) {
+        const float sx = (float)rt->raster.width / rt->width, sy = (float)rt->raster.height / rt->height;
+        viewport.x *= sx; viewport.width *= sx;
+        viewport.y *= sy; viewport.height *= sy;
+        sl = sl * rt->raster.width / rt->width;
+        st = st * rt->raster.height / rt->height;
+        sr = (sr * rt->raster.width + rt->width - 1) / rt->width;
+        sb = (sb * rt->raster.height + rt->height - 1) / rt->height;
+    }
     const VkRect2D scissor = {{sl, st}, {(uint32_t)(sr - sl), (uint32_t)(sb - st)}};
     /* Validate primitive topology and index count before touching rings. */
     VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -1432,30 +1597,39 @@ static void draw(const uint8_t *payload) {
         inputs[location] = (RecordStream){(uint32_t)at, (uint32_t)(at >> 32), s->stride, code};
     }
     /* Indices, always 32-bit in the frame's index chunk(s): fans and quads become triangle lists. */
+    /* Compare while the previous batch is live. A subsequent pipeline or
+     * scissor change can split the batch but the uploaded range stays valid. */
+    const int reused = same_indices(state.prim, index_data, n, ib);
     VkBuffer draw_index_buffer;
-    uint8_t *index_mapped;
-    const VkDeviceSize index_at = index_reserve((size_t)index_count * 4, &draw_index_buffer, &index_mapped);
-    uint32_t *out = (uint32_t *)index_mapped;
-    const int strip = topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
-    if (ib == 4 && !fan && !quads && strip) {
-        memcpy(out, index_data, (size_t)n * 4);
+    VkDeviceSize index_at;
+    if (reused) {
+        draw_index_buffer = emitted.index_buffer;
+        index_at = (VkDeviceSize)last_indices.first_index * 4;
     } else {
-        uint32_t k = 0;
+        uint8_t *index_mapped;
+        index_at = index_reserve((size_t)index_count * 4, &draw_index_buffer, &index_mapped);
+        uint32_t *out = (uint32_t *)index_mapped;
+        const int strip = topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+        if (ib == 4 && !fan && !quads && strip) {
+            memcpy(out, index_data, (size_t)n * 4);
+        } else {
+            uint32_t k = 0;
 #define RAW_IDX(i) (ib == 2 ? (uint32_t)((const uint16_t *)index_data)[i] : ((const uint32_t *)index_data)[i])
-        /* On non-strip topologies primitiveRestartEnable is FALSE: clamp 0xFFFFFFFF / OOB indices
-         * so the vertex shader never reads gigabytes past the vertex ring via BDA. */
+            /* On non-strip topologies primitiveRestartEnable is FALSE: clamp 0xFFFFFFFF / OOB indices
+             * so the vertex shader never reads gigabytes past the vertex ring via BDA. */
 #define INDEX(i) ((!strip && RAW_IDX(i) == 0xffffffffu) ? 0u : RAW_IDX(i))
-        if (fan)
-            for (uint32_t i = 0; i + 2 < n; ++i) { out[k++] = INDEX(0); out[k++] = INDEX(i + 1); out[k++] = INDEX(i + 2); }
-        else if (quads)
-            for (uint32_t q = 0; q + 3 < n; q += 4) {
-                out[k++] = INDEX(q); out[k++] = INDEX(q + 1); out[k++] = INDEX(q + 2);
-                out[k++] = INDEX(q); out[k++] = INDEX(q + 2); out[k++] = INDEX(q + 3);
-            }
-        else
-            for (uint32_t i = 0; i < n; ++i) out[k++] = INDEX(i);
+            if (fan)
+                for (uint32_t i = 0; i + 2 < n; ++i) { out[k++] = INDEX(0); out[k++] = INDEX(i + 1); out[k++] = INDEX(i + 2); }
+            else if (quads)
+                for (uint32_t q = 0; q + 3 < n; q += 4) {
+                    out[k++] = INDEX(q); out[k++] = INDEX(q + 1); out[k++] = INDEX(q + 2);
+                    out[k++] = INDEX(q); out[k++] = INDEX(q + 2); out[k++] = INDEX(q + 3);
+                }
+            else
+                for (uint32_t i = 0; i < n; ++i) out[k++] = INDEX(i);
 #undef INDEX
 #undef RAW_IDX
+        }
     }
     /* Resources. Texture uploads end the open pass, so they come before it begins. A target
      * never samples itself (the game unbinds it; a stale binding reads the dummy instead). */
@@ -1482,6 +1656,36 @@ static void draw(const uint8_t *payload) {
     for (int stage = 0; stage < 2; ++stage)
         for (int i = 0; i < GAME_SLOTS; ++i)
             record->block[stage][i] = state.constants[stage][i] ? state.constants[stage][i] : constants_ring.address;
+#ifdef __ANDROID__
+    /* With source-alpha blending an alpha-zero pixel contributes nothing.
+     * The optional light and color lookups have one mip. Sampling level 0
+     * after a divergent return also requires identical min/mag filters. */
+    if (state.ps == TONE_PS || state.ps == LIGHT_PS) {
+        const uint32_t light = samplers[state.sampler_index[2]].key[1];
+        const uint32_t filter = samplers[state.sampler_index[4]].key[1];
+        /* Keep both tone constants inline next to the fast-path flag.
+         * These shaders only read PS8 from the guest constant blocks. */
+        record->block[1][14] = state.sprite_tone;
+        record->block[1][15] = state.blend == 0x61010504u &&
+            (state.ps != LIGHT_PS || ((light >> 20) & 3) == ((light >> 22) & 3)) &&
+            ((filter >> 20) & 3) == ((filter >> 22) & 3);
+    }
+    /* PS14 holds the compact interior kernel. PS15 carries both counts.
+     * Keep PS0 intact for the edge path and unrelated draws. */
+    if (state.ps == NATIVE_BLUR_PS) {
+        const uint32_t trim = native_blur_trim(state.ps0_data, state.ps0_bytes);
+        unsigned count = 0;
+        if (trim && state.texture_present[0] &&
+            (samplers[state.sampler_index[0]].key[1] & 0x00300000u)) {
+            GnmTexture source;
+            gnm_texture(state.texture[0], &source);
+            float packed[25][4];
+            count = native_blur_pack(state.ps0_data, state.ps0_bytes, source.width, source.height, packed);
+            if (count) record->block[1][14] = constants_put(packed, count * sizeof(packed[0]));
+        }
+        record->block[1][15] = ((uint64_t)count << 32) | trim;
+    }
+#endif
     memcpy(record->stream, inputs, sizeof(inputs));
     const VkPipeline pipeline = pipeline_get(vs, ps, topology);
     begin_rendering(state.target);
@@ -1506,14 +1710,7 @@ static void draw(const uint8_t *payload) {
         emitted.scissor = scissor;
     }
     emitted.valid = 1;
-    VkDrawIndexedIndirectCommand *command = (VkDrawIndexedIndirectCommand *)frame->indirect.mapped + record_index;
-    *command = (VkDrawIndexedIndirectCommand){index_count, 1, (uint32_t)(index_at / 4), 0, record_index};
-    if (!batch_count) batch_first = record_index;
-    else if (batch_first + batch_count != record_index || (max_draw_indirect && batch_count >= max_draw_indirect)) {
-        flush_draws();
-        batch_first = record_index;
-    }
-    ++batch_count;
+    append_draw(record_index, index_count, (uint32_t)(index_at / 4), state.prim, index_data, n, ib, reused);
     ++drawn_draws;
     if (WATCHED()) { ++watch_logged; printf("Native: watch frame %" PRIu64 " vs %08x ps %08x drawn, %u indices\n", frame_number, state.vs, state.ps, index_count); }
 }
@@ -1564,6 +1761,16 @@ static void replay(const NativeList *list) {
             if (w[0] == GNM_STAGE_PS && w[1] < TEXTURE_SLOTS) { memcpy(state.sampler[w[1]], w + 4, 16); state.dirty |= 1u << w[1]; }
             break;
         case NC_CONSTANTS:
+#ifdef __ANDROID__
+            if (w[0] == GNM_STAGE_PS && w[1] == 8) {
+                state.sprite_tone = 0;
+                memcpy(&state.sprite_tone, payload + 24, w[2] < 8 ? w[2] : 8);
+            }
+            if (w[0] == GNM_STAGE_PS && w[1] == 0) {
+                state.ps0_data = payload + 24;
+                state.ps0_bytes = w[2];
+            }
+#endif
             if (w[1] < GAME_SLOTS && (w[0] == GNM_STAGE_VS || w[0] == GNM_STAGE_PS))
                 state.constants[w[0] == GNM_STAGE_PS][w[1]] = w[2] ? constants_put(payload + 24, w[2]) : 0;
             break;
@@ -1576,9 +1783,10 @@ static void replay(const NativeList *list) {
                 const uint32_t v = w[4];
                 const VkClearColorValue color = {{(v & 0xff) / 255.0f, ((v >> 8) & 0xff) / 255.0f,
                                                   ((v >> 16) & 0xff) / 255.0f, (v >> 24) / 255.0f}};
-                const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-                vkCmdClearColorImage(cmd, target->image.image, VK_IMAGE_LAYOUT_GENERAL, &color, 1, &range);
-                barrier();
+                if (pending_fill.image != target->image.image) flush_fill();
+                pending_fill.image = target->image.image;
+                pending_fill.color = color;
+                if (!MOBILE_MEMORY) flush_fill();
             }
             break;
         }
@@ -1679,13 +1887,13 @@ static void present_scrub(VkImage image) {
 static void present_copy(const Target *display) {
     if (!display) return;
     const uint32_t k = present_next++ % PRESENTS;
-    if (!presents[k].image || presents[k].width != display->width || presents[k].height != display->height) {
+    if (!presents[k].image || presents[k].width != display->raster.width || presents[k].height != display->raster.height) {
         const VkFormat formats[2] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB};
         const VkImageFormatListCreateInfo list = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
                                                   .viewFormatCount = 2, .pViewFormats = formats};
         const VkImageCreateInfo info = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &list,
             .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
-            .extent = {display->width, display->height, 1}, .mipLevels = 1, .arrayLayers = 1,
+            .extent = {display->raster.width, display->raster.height, 1}, .mipLevels = 1, .arrayLayers = 1,
             .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
             .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
         VkImage next_image = VK_NULL_HANDLE;
@@ -1713,8 +1921,8 @@ static void present_copy(const Target *display) {
         presents[k].image = next_image;
         presents[k].memory = next_memory;
         presents[k].bytes = need.size;
-        presents[k].width = display->width;
-        presents[k].height = display->height;
+        presents[k].width = display->raster.width;
+        presents[k].height = display->raster.height;
         presents[k].used = 0;
     }
     const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
@@ -1726,7 +1934,7 @@ static void present_copy(const Target *display) {
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &to_copy);
     const VkImageCopy copy = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                               .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                              .extent = {display->width, display->height, 1}};
+                              .extent = {display->raster.width, display->raster.height, 1}};
     vkCmdCopyImage(cmd, display->image.image, VK_IMAGE_LAYOUT_GENERAL, presents[k].image,
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
     const VkImageMemoryBarrier to_read = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -1804,20 +2012,20 @@ static void shot(const Target *target) {
     VkBuffer buffer;
     VkDeviceMemory memory;
     uint8_t *mapped;
-    const VkDeviceSize size = (VkDeviceSize)target->width * target->height * 4;
+    const VkDeviceSize size = (VkDeviceSize)target->raster.width * target->raster.height * 4;
     buffer_create(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &buffer, &memory, &mapped);
     once_begin();
     const VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                                    .imageExtent = {target->width, target->height, 1}};
+                                    .imageExtent = {target->raster.width, target->raster.height, 1}};
     vkCmdCopyImageToBuffer(once_cmd, target->image.image, VK_IMAGE_LAYOUT_GENERAL, buffer, 1, &copy);
     once_end();
     snprintf(path, sizeof(path), "%s/native_shot_%06" PRIu64 "_%" PRIx64 ".png", dir && *dir ? dir : ".", frame_number,
              target->address);
     if (getenv("VW_NATIVE_SHOT_ALPHA"))   /* debugging aid: the image's alpha as grey */
-        for (size_t i = 0; i < (size_t)target->width * target->height; ++i)
+        for (size_t i = 0; i < (size_t)target->raster.width * target->raster.height; ++i)
             mapped[i * 4] = mapped[i * 4 + 1] = mapped[i * 4 + 2] = mapped[i * 4 + 3];
-    png_write(path, mapped, target->width, target->height, 0);
-    printf("Native: %ux%u image written to %s\n", target->width, target->height, path);
+    png_write(path, mapped, target->raster.width, target->raster.height, 0);
+    printf("Native: %ux%u image written to %s\n", target->raster.width, target->raster.height, path);
     fflush(stdout);
     vkDestroyBuffer(device, buffer, NULL);
     vkFreeMemory(device, memory, NULL);
@@ -1848,7 +2056,7 @@ int native_target_read(uint64_t address, void *out, uint32_t left, uint32_t top,
         return 0;
     }
     if (read_address != address || read_frame != frame_number) {
-        const VkDeviceSize size = (VkDeviceSize)t->width * t->height * 4;
+        const VkDeviceSize size = (VkDeviceSize)t->raster.width * t->raster.height * 4;
         if (size > capacity) {
             if (buffer) { vkDestroyBuffer(device, buffer, NULL); vkFreeMemory(device, memory, NULL); }
             buffer_create(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &buffer, &memory, &mapped);
@@ -1857,7 +2065,7 @@ int native_target_read(uint64_t address, void *out, uint32_t left, uint32_t top,
         once_begin();
         barrier_cmd(once_cmd);   /* after the frames already submitted on this queue */
         const VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                                        .imageExtent = {t->width, t->height, 1}};
+                                        .imageExtent = {t->raster.width, t->raster.height, 1}};
         vkCmdCopyImageToBuffer(once_cmd, t->image.image, VK_IMAGE_LAYOUT_GENERAL, buffer, 1, &copy);
         once_end();
         read_address = address, read_frame = frame_number;
@@ -1868,9 +2076,11 @@ int native_target_read(uint64_t address, void *out, uint32_t left, uint32_t top,
     static const uint8_t order[4][4] = {{0, 1, 2, 3}, {2, 1, 0, 3}, {3, 2, 1, 0}, {3, 0, 1, 2}};
     const uint8_t *o = order[t->swap & 3];
     for (uint32_t y = top; y < bottom; ++y) {
-        const uint8_t *src = mapped + ((size_t)y * t->width + left) * 4;
+        const uint32_t row = y * t->raster.height / t->height;
+        const uint8_t *pixels = mapped + (size_t)row * t->raster.width * 4;
         uint8_t *dst = (uint8_t *)out + (size_t)(y - top) * pitch * 4;
-        for (uint32_t x = 0; x < right - left; ++x, src += 4, dst += 4) {
+        for (uint32_t x = 0; x < right - left; ++x, dst += 4) {
+            const uint8_t *src = pixels + 4 * ((x + left) * t->raster.width / t->width);
             dst[0] = src[o[0]]; dst[1] = src[o[1]]; dst[2] = src[o[2]]; dst[3] = src[o[3]];
         }
     }
@@ -1880,6 +2090,9 @@ int native_target_read(uint64_t address, void *out, uint32_t left, uint32_t top,
 
 static void render_frame(NativeList *lists) {
     ++frame_number;
+#ifdef __ANDROID__
+    if (frame_number == 1) printf("Native: Vulkan screen raster %up\n", raster_height);
+#endif
     if (__atomic_load_n(&pipeline_cache_dirty, __ATOMIC_RELAXED) && frame_number % 300 == 0) pipeline_cache_save();
     /* Wait until the GPU is done with this frame slot's previous use, then reuse it. */
     frame = &frames[frame_number % FRAMES];
@@ -1917,6 +2130,7 @@ static void render_frame(NativeList *lists) {
     batch_count = 0;
     for (NativeList *list = lists; list; list = list->next) replay(list);
     end_rendering();
+    flush_fill();
     present_copy(state.display);
     CHECK(vkEndCommandBuffer(cmd));
     const VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};

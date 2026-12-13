@@ -66,7 +66,8 @@ typedef struct NativeList {
     uint8_t *data;
     size_t used, capacity;
     uint64_t context;                    /* the game's context the list was recorded on */
-    uint32_t draws, flip;                /* flip: the list ended a frame */
+    uint64_t copied, draw_ns;
+    uint32_t commands, draws, flip;                /* flip: the list ended a frame */
     /* Recording state: the vertex streams bound for the vertex stage. */
     uint8_t stream_raw[32][16];
     uint32_t stream_mask, index_bytes;
@@ -80,6 +81,11 @@ typedef struct NativeList {
 /* A frame's lists, oldest first; the renderer owns them and frees them with native_list_free. */
 void native_render_frame(NativeList *lists);
 int native_render_init(void);
+#if defined(__ANDROID__) || defined(VW_TEST_MOBILE_MEMORY)
+/* Startup only, before any render targets have been allocated. */
+void native_set_raster_height(uint32_t height);
+void native_set_reduced_effects(int enabled);
+#endif
 /* The CPU reads a render target the native renderer drew (the game detiles it
  * itself, e.g. for save thumbnails): copies columns left..right-1 of rows top..bottom-1 to out
  * (pitch pixels per row) in the target's byte order, as of the last replayed frame. Returns 0

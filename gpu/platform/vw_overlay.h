@@ -35,8 +35,8 @@ bool Visible();
 /// Present thread, once per presented frame (FPS readout and VW_FPS_LOG).
 void NotePresent();
 
-/// Present thread: draws into `view` (layout ColorAttachmentOptimal).
-void Render(VkCommandBuffer cmdbuf, VkImageView view, VkExtent2D extent);
+/// Draw into the active color attachment or start a rendering pass that loads the view.
+void Render(VkCommandBuffer cmdbuf, VkImageView view, VkExtent2D extent, bool inside_rendering = false);
 
 /// The menu is open or a text entry is shown: the game's input is held neutral.
 bool CapturesInput();

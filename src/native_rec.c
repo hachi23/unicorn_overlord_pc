@@ -26,7 +26,7 @@ static struct { uint64_t context; NativeList *list; } contexts[CONTEXTS];
 static pthread_mutex_t contexts_mutex = PTHREAD_MUTEX_INITIALIZER;
 static NativeList *frame_head, *frame_tail;       /* submitted lists of the frame being built */
 static uint64_t frames, stat_draws, stat_bytes, stat_lists, stat_commands;
-static volatile uint64_t stat_ns;
+static uint64_t stat_ns;
 
 static uint64_t now_ns(void) {
     struct timespec t;
@@ -34,8 +34,32 @@ static uint64_t now_ns(void) {
     return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
 }
 
+#if defined(__ANDROID__) || defined(VW_TEST_MOBILE_MEMORY)
+/* Reuse only the byte storage. Context state and command counts start empty
+ * each frame. Cap retained capacity across all contexts on shared-memory GPUs. */
+static struct { uint8_t *data; size_t capacity; } spare[CONTEXTS];
+static size_t spare_bytes;
+enum { SPARE_LIMIT = 16 << 20 };
+#endif
+
 void native_list_free(NativeList *list) {
     if (!list) return;
+#if defined(__ANDROID__) || defined(VW_TEST_MOBILE_MEMORY)
+    if (list->data && list->capacity <= SPARE_LIMIT) {
+        pthread_mutex_lock(&contexts_mutex);
+        for (int i = 0; i < CONTEXTS; ++i) {
+            if (contexts[i].context != list->context) continue;
+            if (!spare[i].data && list->capacity <= SPARE_LIMIT - spare_bytes) {
+                spare[i].data = list->data;
+                spare[i].capacity = list->capacity;
+                spare_bytes += list->capacity;
+                list->data = NULL;
+            }
+            break;
+        }
+        pthread_mutex_unlock(&contexts_mutex);
+    }
+#endif
     free(list->data);
     free(list);
 }
@@ -64,6 +88,13 @@ static NativeList *list_of(uint64_t context) {
         if (!list) { pthread_mutex_unlock(&contexts_mutex); abort(); }
         list->context = context;
         list->index_bytes = 2;
+#if defined(__ANDROID__) || defined(VW_TEST_MOBILE_MEMORY)
+        list->data = spare[slot].data;
+        list->capacity = spare[slot].capacity;
+        spare_bytes -= list->capacity;
+        spare[slot].data = NULL;
+        spare[slot].capacity = 0;
+#endif
         __atomic_store_n(&contexts[slot].list, list, __ATOMIC_RELEASE);
     }
     if (!contexts[slot].context)
@@ -87,6 +118,7 @@ static void *emit(NativeList *list, uint32_t op, size_t bytes) {
         list->capacity = capacity;
     }
     NativeCommand *command = (NativeCommand *)(list->data + list->used);
+    ++list->commands;
     command->op = op;
     command->bytes = (uint32_t)bytes;
     list->used = need;
@@ -222,7 +254,7 @@ static ABI void hook_constants(void *l, uint32_t stage, uint32_t slot, const voi
     p[0] = stage; p[1] = slot; p[2] = (uint32_t)bytes; p[3] = 0;
     memcpy(p + 4, &buffer.address, 8);
     if (bytes) memcpy(p + 6, (const void *)(uintptr_t)buffer.address, bytes);
-    __atomic_add_fetch(&stat_bytes, bytes, __ATOMIC_RELAXED);
+    list->copied += bytes;
 }
 static ABI void hook_rw_buffers(void *l, uint64_t stage, uint32_t slot, const void *b) {
     uint32_t *p = emit(of_lcue(l), NC_RW_BUFFER, 16 + 16);
@@ -404,8 +436,8 @@ static ABI void hook_draw_index(void *c, uint32_t count, const void *indices, in
     }
     if (count) memcpy(payload + index_at, indices, (size_t)count * index_bytes);
     ++list->draws;
-    __atomic_add_fetch(&stat_bytes, bytes, __ATOMIC_RELAXED);
-    __atomic_add_fetch(&stat_ns, now_ns() - start, __ATOMIC_RELAXED);
+    list->copied += bytes;
+    list->draw_ns += now_ns() - start;
 }
 static ABI void hook_dispatch(void *c, uint32_t x, uint32_t y, uint32_t z, int flags) {
     (void)flags;
@@ -519,7 +551,7 @@ static void submit_list(void *c, int flip) {
     const uint64_t context = (uint64_t)(uintptr_t)c;
     NativeList *list = NULL, *lists = NULL;
     uint64_t frame_num = 0;
-    uint64_t log_lists = 0, log_draws = 0, log_commands = 0;
+    uint64_t log_ns = 0, log_bytes = 0, log_lists = 0, log_draws = 0, log_commands = 0;
     pthread_mutex_lock(&contexts_mutex);
     for (int i = 0; i < CONTEXTS; ++i)
         if (contexts[i].context == context) {
@@ -537,12 +569,15 @@ static void submit_list(void *c, int flip) {
     if (frame_tail) frame_tail->next = list; else frame_head = list;
     frame_tail = list;
     stat_draws += list->draws;
+    stat_ns += list->draw_ns;
+    stat_bytes += list->copied;
     ++stat_lists;
-    for (size_t at = 0; at < list->used; at += sizeof(NativeCommand) + ((NativeCommand *)(list->data + at))->bytes)
-        ++stat_commands;
+    stat_commands += list->commands;
     if (flip) {
         frame_num = ++frames;
         if (frame_num % 600 == 0) {
+            log_ns = stat_ns; log_bytes = stat_bytes;
+            stat_ns = stat_bytes = 0;
             log_lists = stat_lists; log_draws = stat_draws; log_commands = stat_commands;
             stat_lists = stat_draws = stat_commands = 0;
         }
@@ -568,8 +603,8 @@ static void submit_list(void *c, int flip) {
     if (frame_num % 600 == 0) {
         printf("Native: %" PRIu64 " frames; per frame %.1f lists, %.0f draws, %.0f commands, %.0f KiB copied, %.2f ms recording draws\n",
                frame_num, log_lists / 600.0, log_draws / 600.0, log_commands / 600.0,
-               (double)__atomic_exchange_n(&stat_bytes, 0, __ATOMIC_RELAXED) / 600.0 / 1024.0,
-               (double)__atomic_exchange_n(&stat_ns, 0, __ATOMIC_RELAXED) / 600.0 / 1e6);
+               (double)log_bytes / 600.0 / 1024.0,
+               (double)log_ns / 600.0 / 1e6);
         fflush(stdout);
     }
     native_render_frame(lists);
@@ -649,17 +684,12 @@ int native_gfx_install(unsigned char *image, unsigned char *stubs, size_t stub_b
 }
 #else
 /* ARM64 AOT hook-slot dispatch: no x86-64 code patching required. */
-static uint32_t arm64_hook_ret(GuestRegsEx *r) {
+static uint32_t arm64_hook_ret(GuestGraphicsRegs *r) {
     uint64_t ret_addr = 0;
     memcpy(&ret_addr, (const void *)(uintptr_t)r->gpr[GUEST_RSP], sizeof(ret_addr));
     r->gpr[GUEST_RSP] += 8;
     r->rip = ret_addr;
     return GUEST_HOOK_RETURN;
-}
-static float arm64_xmm_f32(const GuestRegsEx *r, int idx) {
-    float v = 0.0f;
-    memcpy(&v, r->ymm[idx], sizeof(v));
-    return v;
 }
 enum {
     H_TARGET_MASK, H_BLEND, H_CB_CONTROL, H_DEPTH_CONTROL, H_DEPTH_CLEAR, H_DB_RENDER,
@@ -668,7 +698,7 @@ enum {
     H_CONSTANTS, H_RW_BUFFERS, H_VERTEX_BUFFERS, H_VS, H_PS, H_CS, H_SUBMIT,
     H_SUBMIT_FLIP, H_FILL, H_DETILE
 };
-static uint32_t arm64_gfx_hook(void *ctx, GuestRegsEx *r) {
+static uint32_t arm64_gfx_hook(void *ctx, GuestGraphicsRegs *r) {
     const int id = (int)(intptr_t)ctx;
     void *a0 = (void *)(uintptr_t)r->gpr[GUEST_RDI];
     uint64_t a1 = r->gpr[GUEST_RSI], a2 = r->gpr[GUEST_RDX], a3 = r->gpr[GUEST_RCX];
@@ -678,7 +708,7 @@ static uint32_t arm64_gfx_hook(void *ctx, GuestRegsEx *r) {
     case H_BLEND:          hook_blend(a0, (int)a1, (uint32_t)a2); return arm64_hook_ret(r);
     case H_CB_CONTROL:     hook_cb_control(a0, (uint32_t)a1, (uint32_t)a2); return arm64_hook_ret(r);
     case H_DEPTH_CONTROL:  hook_depth_control(a0, (uint32_t)a1); return arm64_hook_ret(r);
-    case H_DEPTH_CLEAR:    hook_depth_clear(a0, arm64_xmm_f32(r, 0)); return arm64_hook_ret(r);
+    case H_DEPTH_CLEAR:    hook_depth_clear(a0, r->xmm[0]); return arm64_hook_ret(r);
     case H_DB_RENDER:      hook_db_render(a0, (uint32_t)a1); return arm64_hook_ret(r);
     case H_DEPTH_TARGET:   hook_depth_target(a0, (const void *)(uintptr_t)a1); return arm64_hook_ret(r);
     case H_TARGET:         hook_target(a0, (uint32_t)a1, (const void *)(uintptr_t)a2); return arm64_hook_ret(r);
@@ -689,7 +719,7 @@ static uint32_t arm64_gfx_hook(void *ctx, GuestRegsEx *r) {
     case H_SCISSOR:        hook_scissor(a0, (uint32_t)a1, (int)a2, (uint32_t)a3, (int)a4); return arm64_hook_ret(r);
     case H_CLIP:           hook_clip(a0, (uint32_t)a1); return arm64_hook_ret(r);
     case H_PRIM_SETUP:     hook_prim_setup(a0, (uint32_t)a1); return arm64_hook_ret(r);
-    case H_VIEWPORT:       hook_viewport(a0, (uint32_t)a1, (uint32_t)a2, (int)a3, (int)a4, arm64_xmm_f32(r, 0), arm64_xmm_f32(r, 1)); return arm64_hook_ret(r);
+    case H_VIEWPORT:       hook_viewport(a0, (uint32_t)a1, (uint32_t)a2, (int)a3, (int)a4, r->xmm[0], r->xmm[1]); return arm64_hook_ret(r);
     case H_TEXTURES:       hook_textures(a0, (uint32_t)a1, (uint32_t)a2, (const void *)(uintptr_t)a3); return arm64_hook_ret(r);
     case H_BUFFERS:        hook_buffers(a0, (uint32_t)a1, (uint32_t)a2, (const void *)(uintptr_t)a3); return arm64_hook_ret(r);
     case H_SAMPLERS:       hook_samplers(a0, a1, (uint32_t)a2, (const void *)(uintptr_t)a3); return arm64_hook_ret(r);
@@ -736,7 +766,7 @@ int native_gfx_install(unsigned char *image, unsigned char *stubs, size_t stub_b
     }
     for (int i = 0; i < COUNT; ++i) {
         const uint32_t off = address(table[i].at);
-        if (!off || !guest_cpu_hook_slot((uintptr_t)(image + off), 1, arm64_gfx_hook, (void *)(intptr_t)table[i].id)) {
+        if (!off || !guest_cpu_graphics_slot((uintptr_t)(image + off), arm64_gfx_hook, (void *)(intptr_t)table[i].id)) {
             printf("Native: failed to register ARM64 hook slot for 0x%x (mapped 0x%x)\n", table[i].at, off);
             return 0;
         }

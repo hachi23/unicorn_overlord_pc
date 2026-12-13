@@ -8,6 +8,9 @@
 // the overlay drawn over it, and the image presented. Everything runs on the one queue the
 // renderer also submits to (queue_mutex), so the passes need no semaphores between them: the
 // renderer's copy into the display image was submitted before the flip that shows it.
+#if defined(__ANDROID__) && !defined(VK_USE_PLATFORM_ANDROID_KHR)
+#define VK_USE_PLATFORM_ANDROID_KHR
+#endif
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -21,6 +24,10 @@
 #include "anime4k_models.h"
 #include "platform.h"
 #include "sdl_window.h"
+#ifdef __ANDROID__
+#include <SDL3/SDL.h>
+#include <android/native_window.h>
+#endif
 #include "shaders/fsr_easu_comp.h"
 #include "shaders/fsr_rcas_comp.h"
 #include "shaders/fullscreen_vert.h"
@@ -404,8 +411,17 @@ public:
                        bool fsr1, bool use_rcas, float attenuation) {
         const bool enabled = VwGraphics::FsrPassRuns(fsr1, use_rcas, int(input_size.width), int(input_size.height),
                                                       int(output_size.width), int(output_size.height));
+        // At native resolution the input already has the RCAS grid. Skip the
+        // EASU upscaler and its full-size RGBA16F intermediate on Android.
+#ifdef __ANDROID__
+        const bool direct = use_rcas && input_size.width == output_size.width &&
+                            input_size.height == output_size.height;
+#else
+        constexpr bool direct = false;
+#endif
+        const bool need_intermediate = use_rcas && !direct;
         const bool resize = output.width != output_size.width || output.height != output_size.height;
-        if (output.image && (!enabled || resize || (intermediate.image && !use_rcas))) {
+        if (output.image && (!enabled || resize || (intermediate.image && !need_intermediate))) {
             WaitIdle();
             DestroyImage(intermediate);
             if (!enabled || resize) DestroyImage(output);
@@ -414,29 +430,33 @@ public:
         constexpr auto usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
         if (!output.image)
             output = CreateImage(output_size.width, output_size.height, PassFormat, usage);
-        if (use_rcas && !intermediate.image)
+        if (need_intermediate && !intermediate.image)
             intermediate = CreateImage(output.width, output.height, PassFormat, usage);
         const u32 groups_x = (output.width + 15) / 16, groups_y = (output.height + 15) / 16;
         Constants c{};
-        FsrEasuCon(reinterpret_cast<AU1*>(c.const0), reinterpret_cast<AU1*>(c.const1),
-                   reinterpret_cast<AU1*>(c.const2), reinterpret_cast<AU1*>(c.const3), AF1(input_size.width),
-                   AF1(input_size.height), AF1(input_size.width), AF1(input_size.height), AF1(output.width),
-                   AF1(output.height));
-        const Image& easu_target = use_rcas ? intermediate : output;
-        Barrier(cmd, easu_target.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
-                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_READ_BIT,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-        Dispatch(cmd, easu, input, easu_target.view, c, groups_x, groups_y);
+        if (!direct) {
+            FsrEasuCon(reinterpret_cast<AU1*>(c.const0), reinterpret_cast<AU1*>(c.const1),
+                       reinterpret_cast<AU1*>(c.const2), reinterpret_cast<AU1*>(c.const3), AF1(input_size.width),
+                       AF1(input_size.height), AF1(input_size.width), AF1(input_size.height), AF1(output.width),
+                       AF1(output.height));
+            const Image& easu_target = use_rcas ? intermediate : output;
+            Barrier(cmd, easu_target.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+            Dispatch(cmd, easu, input, easu_target.view, c, groups_x, groups_y);
+        }
         if (use_rcas) {
-            Barrier(cmd, intermediate.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+            if (!direct) {
+                Barrier(cmd, intermediate.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+            }
             Barrier(cmd, output.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_READ_BIT,
                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
             c = {};
             FsrRcasCon(reinterpret_cast<AU1*>(c.const0), attenuation);
-            Dispatch(cmd, rcas, intermediate.view, output.view, c, groups_x, groups_y);
+            Dispatch(cmd, rcas, direct ? input : intermediate.view, output.view, c, groups_x, groups_y);
         }
         Barrier(cmd, output.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
@@ -469,7 +489,7 @@ private:
 class PresentPass {
 public:
     struct Settings {
-        u32 srgb_input;
+        u32 color_mode; // 0 linear, 1 decode sRGB10, 2 copy encoded texels
         float sharpen;
     };
 
@@ -542,26 +562,31 @@ public:
         vkDestroyShaderModule(vk.device, fs, nullptr);
     }
 
-    /// Draws input into frame (left in TRANSFER_SRC_OPTIMAL for the blit).
-    void Render(VkCommandBuffer cmd, VkImageView input, const Image& frame, Settings settings) {
+    /// A swapchain destination includes letterbox bars and goes straight to presentation.
+    void Render(VkCommandBuffer cmd, VkImageView input, const Image& frame, Settings settings,
+                VkExtent2D screen = {}) {
+        const bool direct = screen.width != 0;
+        if (!direct) screen = {frame.width, frame.height};
+        const VkOffset2D origin{s32((screen.width - frame.width) / 2), s32((screen.height - frame.height) / 2)};
         Barrier(cmd, frame.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                 VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
         const VkRenderingAttachmentInfo attachment{.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
                                                    .imageView = frame.view,
                                                    .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                                   .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-                                                   .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+                                                   .loadOp = direct ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                                                   .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                                                   .clearValue = {.color = {{0, 0, 0, 1}}}};
         const VkRenderingInfo rendering{.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-                                        .renderArea = {{0, 0}, {frame.width, frame.height}},
+                                        .renderArea = {{0, 0}, screen},
                                         .layerCount = 1,
                                         .colorAttachmentCount = 1,
                                         .pColorAttachments = &attachment};
         const VkDescriptorImageInfo image{.sampler = sampler, .imageView = input,
                                           .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         const VkWriteDescriptorSet write = Write(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &image);
-        const VkViewport viewport{0, 0, float(frame.width), float(frame.height), 0, 1};
-        const VkRect2D scissor{{0, 0}, {frame.width, frame.height}};
+        const VkViewport viewport{float(origin.x), float(origin.y), float(frame.width), float(frame.height), 0, 1};
+        const VkRect2D scissor{origin, {frame.width, frame.height}};
         vkCmdBeginRendering(cmd, &rendering);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
         vkCmdSetViewport(cmd, 0, 1, &viewport);
@@ -569,7 +594,15 @@ public:
         BindPassDescriptors(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, set_layout, 1, &write);
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(settings), &settings);
         vkCmdDraw(cmd, 3, 1, 0, 0);
+        // Keep touch controls in the same tile pass as the scaled game image.
+        if (direct && VwOverlay::Visible()) VwOverlay::Render(cmd, frame.view, screen, true);
         vkCmdEndRendering(cmd);
+        if (direct) {
+            Barrier(cmd, frame.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0);
+            return;
+        }
         Barrier(cmd, frame.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
@@ -584,6 +617,9 @@ private:
 
 // ---- The swapchain ----
 struct Swapchain {
+#ifdef __ANDROID__
+    bool surface_lost = false;
+#endif
     VkSwapchainKHR handle{};
     VkSurfaceFormatKHR format{};
     VkPresentModeKHR mode{};
@@ -638,9 +674,14 @@ struct Swapchain {
         width = w;
         height = h;
         VkSurfaceCapabilitiesKHR caps;
-        Check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk.physical, vk.surface, &caps),
-              "surface capabilities (the graphics driver cannot show this window; seen on Windows after "
-              "the PC woke from sleep: restart the PC)");
+        const auto status = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk.physical, vk.surface, &caps);
+#ifdef __ANDROID__
+        if (status == VK_ERROR_SURFACE_LOST_KHR) {
+            surface_lost = true;
+            return false;
+        }
+#endif
+        Check(status, "surface capabilities");
         extent = caps.currentExtent;
         if (extent.width == UINT32_MAX) {
             extent.width = std::clamp(w, caps.minImageExtent.width, caps.maxImageExtent.width);
@@ -677,7 +718,16 @@ struct Swapchain {
             .presentMode = mode,
             .clipped = VK_TRUE,
             .oldSwapchain = old};
-        Check(vkCreateSwapchainKHR(vk.device, &info, nullptr, &handle), "swapchain");
+        VkSwapchainKHR next = VK_NULL_HANDLE;
+        const auto created = vkCreateSwapchainKHR(vk.device, &info, nullptr, &next);
+#ifdef __ANDROID__
+        if (created == VK_ERROR_SURFACE_LOST_KHR || created == VK_ERROR_OUT_OF_DATE_KHR) {
+            surface_lost = true;
+            return false;
+        }
+#endif
+        Check(created, "swapchain");
+        handle = next;
         DestroyViews();
         if (old) vkDestroySwapchainKHR(vk.device, old, nullptr);
         vkGetSwapchainImagesKHR(vk.device, handle, &count, nullptr);
@@ -748,6 +798,36 @@ void WaitIdle() {
 bool UpdateSwapchain(bool force) {
     const u32 w = u32(std::max(window->GetWidth(), 0)), h = u32(std::max(window->GetHeight(), 0));
     if (!w || !h) return false;
+#ifdef __ANDROID__
+    // Android can replace the SurfaceView while the game is in the background.
+    // A swapchain for the old ANativeWindow cannot be reused on the new one.
+    if (swapchain.surface_lost) {
+        if (vk.surface) {
+            WaitIdle();
+            swapchain.DestroyViews();
+            if (swapchain.handle) vkDestroySwapchainKHR(vk.device, swapchain.handle, nullptr);
+            swapchain.handle = VK_NULL_HANDLE;
+            vkDestroySurfaceKHR(vk.instance, vk.surface, nullptr);
+            vk.surface = VK_NULL_HANDLE;
+        }
+        const auto props = SDL_GetWindowProperties(window->GetSDLWindow());
+        if (!SDL_LockProperties(props)) return false;
+        auto* native = static_cast<ANativeWindow*>(
+            SDL_GetPointerProperty(props, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr));
+        if (native) ANativeWindow_acquire(native);
+        SDL_UnlockProperties(props);
+        if (!native) return false;
+        const VkAndroidSurfaceCreateInfoKHR info{
+            .sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR, .window = native};
+        VkSurfaceKHR replacement = VK_NULL_HANDLE;
+        const auto result = vkCreateAndroidSurfaceKHR(vk.instance, &info, nullptr, &replacement);
+        ANativeWindow_release(native);
+        if (result != VK_SUCCESS) return false;
+        vk.surface = replacement;
+        swapchain.surface_lost = false;
+        force = true;
+    }
+#endif
     const bool vsync_changed = VwSettings::Get().vsync != swapchain.vsync;
     if (force || vsync_changed || w != swapchain.width || h != swapchain.height) {
         WaitIdle();
@@ -810,7 +890,7 @@ void DrawFrame(VkCommandBuffer cmd, VkImage image, u32 width, u32 height, Displa
     // sharpening is on: RCAS only runs at the same size or above.
     const bool downscaling = size.width > frame.width || size.height > frame.height;
     PresentPass::Settings settings{
-        .srgb_input = format == DisplayFormat::Srgb10 ? 1u : 0u,
+        .color_mode = format == DisplayFormat::Srgb10 ? 1u : 0u,
         .sharpen = downscaling && rcas ? float(VwGraphics::ParseRcasStrength(s.rcas_strength)) / 100.0f : 0.0f};
     if (settings.sharpen > 0.0f) s.rcas_applied = true;
     view = fsr.Render(cmd, view, size, {frame.width, frame.height}, fsr1, rcas,
@@ -878,6 +958,12 @@ void Show(VkImage image, u32 width, u32 height, DisplayFormat format, bool draw,
     u32 index = 0;
     VkResult acquired = vkAcquireNextImageKHR(vk.device, swapchain.handle, UINT64_MAX, slot.acquired,
                                               VK_NULL_HANDLE, &index);
+#ifdef __ANDROID__
+    if (acquired == VK_ERROR_SURFACE_LOST_KHR) {
+        swapchain.surface_lost = true;
+        return;
+    }
+#endif
     if (acquired == VK_ERROR_OUT_OF_DATE_KHR || acquired == VK_ERROR_SURFACE_LOST_KHR) {
         if (!UpdateSwapchain(true)) return;
         acquired = vkAcquireNextImageKHR(vk.device, swapchain.handle, UINT64_MAX, slot.acquired, VK_NULL_HANDLE,
@@ -901,6 +987,15 @@ void Show(VkImage image, u32 width, u32 height, DisplayFormat format, bool draw,
 
     static const char* dump_trigger = std::getenv("VW_FRAME_DUMP_TRIGGER");
     std::unique_lock frame_lock{present_frame_mutex};
+#ifdef __ANDROID__
+    // PresentAgain can rebuild the cached frame from the last native snapshot.
+    static u64 direct_address;
+    static DisplayFormat direct_format;
+    if (!draw && direct_address) {
+        native_address = direct_address;
+        format = direct_format;
+    }
+#endif
     if (native_address) {
         void* native_img = nullptr;
         u32 nw = 0, nh = 0;
@@ -911,65 +1006,102 @@ void Show(VkImage image, u32 width, u32 height, DisplayFormat format, bool draw,
         }
     }
     const int fit = VwSettings::Get().screen_fit.load();
-    if (image) DrawFrame(cmd, image, width, height, format, fit);
-    else if (draw) frame_valid = false;
     const bool dump = image && dump_trigger && std::remove(dump_trigger) == 0;
+    VwOverlay::NotePresent();
+    const bool overlay = VwOverlay::Visible();
     Dump dumped;
-    if (dump) dumped = RecordDump(cmd);
-
-    const VkImage target = swapchain.images[index];
-    Barrier(cmd, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-            VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    const VkClearColorValue black{{0.0f, 0.0f, 0.0f, 1.0f}};
-    const VkExtent2D e = swapchain.extent;
-    VkImageBlit blit{};
-    if (frame_valid) {
-        if (fit == VwGraphics::ScreenFitStretch) {
-            blit = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                    .srcOffsets = {{0, 0, 0}, {s32(frame.width), s32(frame.height), 1}},
-                    .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                    .dstOffsets = {{0, 0, 0}, {s32(e.width), s32(e.height), 1}}};
-        } else {
-            // Letterboxed at the frame's own aspect ratio.
-            const float frame_aspect = float(frame.width) / float(frame.height);
-            u32 w = e.width, h = e.height;
-            if (frame_aspect > float(e.width) / float(e.height)) h = u32(float(e.width) / frame_aspect);
-            else w = u32(float(e.height) * frame_aspect);
-            const s32 x = s32(e.width - w) / 2, y = s32(e.height - h) / 2;
-            blit = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                    .srcOffsets = {{0, 0, 0}, {s32(frame.width), s32(frame.height), 1}},
-                    .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                    .dstOffsets = {{x, y, 0}, {x + s32(w), y + s32(h), 1}}};
+    bool direct = false;
+#ifdef __ANDROID__
+    auto& settings = VwSettings::Get();
+    if (draw && native_address && image && width && height && !dump &&
+        swapchain.format.format == FrameFormat && !settings.anime4k && !settings.fsr1) {
+        game_ratio = float(width) / float(height);
+        const auto size = FrameSize(swapchain.extent, fit);
+        const bool native = width == size.width && height == size.height;
+        const bool upscale = width < size.width && height < size.height;
+        if (upscale || (native && !settings.rcas)) {
+            const Image target{swapchain.images[index], {}, swapchain.views[index], size.width, size.height};
+            // At 1:1 the snapshot already contains the exact sRGB output bytes.
+            // Read them through the UNORM view to avoid decoding and re-encoding.
+            const bool copy = native && format == DisplayFormat::Srgb;
+            const u32 mode = copy ? 2u : format == DisplayFormat::Srgb10 ? 1u : 0u;
+            present_pass.Render(cmd, NativeView(image, !copy && format == DisplayFormat::Srgb),
+                                target, {mode, 0.0f}, swapchain.extent);
+            settings.image_width = int(width);
+            settings.image_height = int(height);
+            settings.window_width = int(size.width);
+            settings.window_height = int(size.height);
+            settings.anime4k_upscaled = false;
+            settings.rcas_applied = false;
+            static bool noted;
+            if (!noted) std::printf("VideoOut: direct Android presentation %ux%u mode %u\n", size.width, size.height, mode);
+            noted = true;
+            direct_format = format;
+            direct_address = native_address;
+            frame_valid = false;
+            direct = true;
         }
     }
-    // A full blit overwrites every pixel, including on a newly acquired image.
-    const bool clear = !frame_valid || blit.dstOffsets[1].x != s32(e.width) ||
-                       blit.dstOffsets[1].y != s32(e.height) ||
-                       blit.dstOffsets[0].x != 0 || blit.dstOffsets[0].y != 0;
-    if (clear)
-        vkCmdClearColorImage(cmd, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &Color);
-    if (frame_valid) {
+    if (!direct) direct_address = 0;
+#endif
+    if (!direct) {
+        if (image) DrawFrame(cmd, image, width, height, format, fit);
+        else if (draw) frame_valid = false;
+        if (dump) dumped = RecordDump(cmd);
+
+        const VkImage target = swapchain.images[index];
+        Barrier(cmd, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        const VkClearColorValue black{{0.0f, 0.0f, 0.0f, 1.0f}};
+        const VkExtent2D e = swapchain.extent;
+        VkImageBlit blit{};
+        if (frame_valid) {
+            if (fit == VwGraphics::ScreenFitStretch) {
+                blit = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                        .srcOffsets = {{0, 0, 0}, {s32(frame.width), s32(frame.height), 1}},
+                        .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                        .dstOffsets = {{0, 0, 0}, {s32(e.width), s32(e.height), 1}}};
+            } else {
+                // Letterboxed at the frame's own aspect ratio.
+                const float frame_aspect = float(frame.width) / float(frame.height);
+                u32 w = e.width, h = e.height;
+                if (frame_aspect > float(e.width) / float(e.height)) h = u32(float(e.width) / frame_aspect);
+                else w = u32(float(e.height) * frame_aspect);
+                const s32 x = s32(e.width - w) / 2, y = s32(e.height - h) / 2;
+                blit = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                        .srcOffsets = {{0, 0, 0}, {s32(frame.width), s32(frame.height), 1}},
+                        .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                        .dstOffsets = {{x, y, 0}, {x + s32(w), y + s32(h), 1}}};
+            }
+        }
+        // A full blit overwrites every pixel, including on a newly acquired image.
+        const bool clear = !frame_valid || blit.dstOffsets[1].x != s32(e.width) ||
+                           blit.dstOffsets[1].y != s32(e.height) ||
+                           blit.dstOffsets[0].x != 0 || blit.dstOffsets[0].y != 0;
         if (clear)
-            MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                          VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        vkCmdBlitImage(cmd, frame.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target,
-                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
-    }
-    VwOverlay::NotePresent();
-    if (VwOverlay::Visible()) {
-        Barrier(cmd, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-        VwOverlay::Render(cmd, swapchain.views[index], swapchain.extent);
-        Barrier(cmd, target, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0);
-    } else {
-        Barrier(cmd, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0);
+            vkCmdClearColorImage(cmd, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &Color);
+        if (frame_valid) {
+            if (clear)
+                MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                              VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            vkCmdBlitImage(cmd, frame.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+        }
+        if (overlay) {
+            Barrier(cmd, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+            VwOverlay::Render(cmd, swapchain.views[index], swapchain.extent);
+            Barrier(cmd, target, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0);
+        } else {
+            Barrier(cmd, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0);
+        }
     }
     vkEndCommandBuffer(cmd);
 
@@ -995,9 +1127,19 @@ void Show(VkImage image, u32 width, u32 height, DisplayFormat format, bool draw,
         frame_lock.unlock();
         presented = vkQueuePresentKHR(vk.queue, &present);
     }
+#ifdef __ANDROID__
+    if (presented == VK_ERROR_SURFACE_LOST_KHR) swapchain.surface_lost = true;
+#endif
     if (presented == VK_SUCCESS || presented == VK_SUBOPTIMAL_KHR)
-        VwSettings::Get().image_stretched = frame_valid && fit == VwGraphics::ScreenFitStretch;
+        VwSettings::Get().image_stretched = (direct || frame_valid) && fit == VwGraphics::ScreenFitStretch;
+#ifdef __ANDROID__
+    // A rotated Android surface can report SUBOPTIMAL on every successful
+    // identity-transform present. Recreating the same swapchain drains the
+    // queue each time. UpdateSwapchain(false) checks size and vsync on entry.
+    if (presented == VK_ERROR_OUT_OF_DATE_KHR) UpdateSwapchain(true);
+#else
     if (presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_SUBOPTIMAL_KHR) UpdateSwapchain(true);
+#endif
     if (dump) WriteDump(dumped, slot.done);
 }
 

@@ -200,6 +200,17 @@ int main(void) {
     test_null_constants_and_empty_draw_are_safe();
     test_transitive_vertex_range_merge();
     test_vertex_page_boundary_and_u32_restart_index();
+#ifdef VW_TEST_MOBILE_MEMORY
+    void *ctx = (void *)(uintptr_t)0x12345000;
+    hook_target_mask(ctx, 1);
+    submit_list(ctx, 1);
+    assert(captured_lists && !captured_lists->next && captured_lists->commands == 1);
+    void *data = captured_lists->data;
+    native_list_free(captured_lists);
+    captured_lists = NULL;
+    NativeList *fresh = of_context(ctx);
+    assert(fresh->data == data && !fresh->used && !fresh->commands);
+#endif
     puts("Native renderer recorder tests passed");
     return 0;
 }

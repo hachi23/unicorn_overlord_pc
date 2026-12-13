@@ -2,6 +2,7 @@
 /* Exercise the renderer's resource lifetime code with a deterministic Vulkan memory budget. */
 #define _GNU_SOURCE
 #include <assert.h>
+#include <math.h>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -17,6 +18,9 @@
 #define vkBindImageMemory test_bind_image
 #define vkCreateImageView test_create_image_view
 #define vkUpdateDescriptorSets test_update_descriptors
+#define vkCmdClearColorImage test_clear_image
+#define vkCmdBeginRendering test_begin_rendering
+#define vkCmdEndRendering test_end_rendering
 #define vkCmdPipelineBarrier test_pipeline_barrier
 #define vkCmdCopyBufferToImage test_copy_buffer_to_image
 #define vkCmdCopyImage test_copy_image
@@ -450,7 +454,7 @@ static void test_present_snapshot_and_shown_eviction(void) {
     available = 1024 * 1024;
 
     /* Publish initial 10x20 image for display address 0x100 on slot 0. */
-    Target d1 = {.address = 0x100, .width = 10, .height = 20, .image = test_image(1, 64)};
+    Target d1 = {.address = 0x100, .width = 10, .height = 20, .raster = {10, 20}, .image = test_image(1, 64)};
     present_copy(&d1);
     present_publish();
     void *img = NULL;
@@ -460,11 +464,11 @@ static void test_present_snapshot_and_shown_eviction(void) {
 
     /* Cycle presents to wrap back to slot 0, then resize slot 0 WITHOUT publishing yet. */
     for (int i = 0; i < PRESENTS - 1; ++i) {
-        Target other = {.address = 0x200 + (uint64_t)i * 0x100, .width = 10, .height = 20, .image = test_image(2, 64)};
+        Target other = {.address = 0x200 + (uint64_t)i * 0x100, .width = 10, .height = 20, .raster = {10, 20}, .image = test_image(2, 64)};
         present_copy(&other);
         present_publish();
     }
-    Target resized = {.address = 0x100, .width = 14, .height = 24, .image = test_image(1, 64)};
+    Target resized = {.address = 0x100, .width = 14, .height = 24, .raster = {14, 24}, .image = test_image(1, 64)};
     present_copy(&resized);
     /* Before present_publish(), flip thread must STILL see the old committed snapshot! */
     assert(native_present_image(0x100, &img, &w, &h) && img == first_img && w == 10 && h == 20);
@@ -473,7 +477,7 @@ static void test_present_snapshot_and_shown_eviction(void) {
 
     /* Publishing more than SHOWN_MAX unique addresses evicts oldest instead of dropping new ones. */
     for (uint32_t i = 0; i < SHOWN_MAX + 4; ++i) {
-        Target t = {.address = 0x10000 + (uint64_t)i * 0x100, .width = 10, .height = 20, .image = test_image(3, 64)};
+        Target t = {.address = 0x10000 + (uint64_t)i * 0x100, .width = 10, .height = 20, .raster = {10, 20}, .image = test_image(3, 64)};
         present_copy(&t);
         present_publish();
     }
@@ -482,7 +486,7 @@ static void test_present_snapshot_and_shown_eviction(void) {
 
 static void test_draw_early_scissor_and_viewport_culling(void) {
     reset_state();
-    Target tgt = {.address = 0x5000, .width = 1280, .height = 720, .image = test_image(1, 64)};
+    Target tgt = {.address = 0x5000, .width = 1280, .height = 720, .raster = {1280, 720}, .image = test_image(1, 64)};
     state.target = &tgt;
     state.mask = 0xf;
     state.vs_program = 0;
@@ -555,7 +559,7 @@ static void test_sustained_vram_pressure_churn(void) {
             VkDeviceMemory tmem = VK_NULL_HANDLE;
             const VkMemoryAllocateInfo tinfo = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = 64};
             allocate_device_memory(&tinfo, &tmem, "image");
-            *rt = (Target){.address = 0x9000 + f, .width = 64, .height = 64,
+            *rt = (Target){.address = 0x9000 + f, .width = 64, .height = 64, .raster = {64, 64},
                            .image = {.image = (VkImage)(uintptr_t)1, .memory = tmem, .view = (VkImageView)(uintptr_t)1,
                                      .index = 1, .bytes = 64}};
             target_count++;
@@ -635,11 +639,11 @@ static void test_present_resize_retires_old_image_without_leaking(void) {
     dropped_present_images = 0;
     available = 1024;
     frame_number = 2;
-    Target t1 = {.address = 0x7000, .width = 100, .height = 100, .image = test_image(1, 64)};
+    Target t1 = {.address = 0x7000, .width = 100, .height = 100, .raster = {100, 100}, .image = test_image(1, 64)};
     present_copy(&t1);
     /* Force slot 0 to be reused at a different resolution -> old present image retires on frame. */
     present_next = 0;
-    Target t2 = {.address = 0x7000, .width = 200, .height = 200, .image = test_image(1, 64)};
+    Target t2 = {.address = 0x7000, .width = 200, .height = 200, .raster = {200, 200}, .image = test_image(1, 64)};
     present_copy(&t2);
     assert(frame->retired_present_count == 1);
     const VkDeviceSize reclaimed = staging_collect(frame);
@@ -685,7 +689,7 @@ static void test_nvidia_allocation_headroom_and_stale_rt_guard(void) {
     assert(texture_index(raw_huge) == 99);
 
     /* Stale RT at same address with mismatched format must NOT hijack texture_index(). */
-    targets[0] = (Target){.address = 0x80000, .width = 1280, .height = 720, .image = test_image(7, 64)};
+    targets[0] = (Target){.address = 0x80000, .width = 1280, .height = 720, .raster = {1280, 720}, .image = test_image(7, 64)};
     assert(map_set(&target_map, 0x80000, 1));
     uint8_t raw_bc1_bad_pitch[32] = {0};
     make_tsharp(raw_bc1_bad_pitch, 0x80000, 256, 256, 256, GNM_FMT_BC1, 8);
@@ -745,7 +749,221 @@ static void test_mobile_memory(void) {
     free(warm);
 }
 
+static void append_sprite(uint32_t record, uint32_t primitive, const uint16_t *indices) {
+    const uint8_t *data = (const uint8_t *)indices;
+    const int reused = same_indices(primitive, data, 6, 2);
+    const uint32_t first = reused ? last_indices.first_index : record * 6;
+    append_draw(record, 6, first, primitive, data, 6, 2, reused);
+}
+
+static void test_transparent_sprite(void) {
+    struct {
+        NativeDraw draw;
+        NativeStream streams[3];
+        NativeRange range;
+        uint8_t data[32];
+    } quad = {0};
+    quad.draw = (NativeDraw){.index_count = 6, .vertex_count = 4, .stream_count = 3, .range_count = 1};
+    quad.streams[1] = (NativeStream){.location = 1, .format = GNM_FMT_8_8_8_8,
+                                     .number = GNM_NUM_UNORM, .offset = 4, .stride = 8};
+    quad.streams[2].location = 2;
+    quad.range.bytes = sizeof(quad.data);
+    quad.range.data = (uint32_t)((uint8_t *)quad.data - (uint8_t *)&quad);
+    memset(quad.data, 255, sizeof(quad.data));
+    for (int i = 7; i < 32; i += 8) quad.data[i] = 0;
+#define INVISIBLE(v, p, b) transparent_sprite(&quad.draw, quad.streams, &quad.range, v, p, b)
+    const uint32_t blend = 0x61010504u;
+    assert(INVISIBLE(0xf3b560fd, MASK_PS, blend));
+    assert(INVISIBLE(0x344e5eb7, TONE_PS, blend));
+    assert(INVISIBLE(0x29d6d6a6, LIGHT_PS, blend));
+    assert(!INVISIBLE(0x344e5eb7, MASK_PS, blend));
+    assert(!INVISIBLE(0xf3b560fd, MASK_PS, 0x60010001));
+    for (int i = 7; i < 32; i += 8) {
+        quad.data[i] = 1;
+        assert(!INVISIBLE(0xf3b560fd, MASK_PS, blend));
+        quad.data[i] = 0;
+    }
+    quad.draw.vertex_count = 6;
+    quad.streams[1].offset = 0;
+    quad.streams[1].stride = 4;
+    memset(quad.data, 0, 24);
+    assert(INVISIBLE(0xf3b560fd, MASK_PS, blend));
+    quad.data[23] = 1;
+    assert(!INVISIBLE(0xf3b560fd, MASK_PS, blend));
+    quad.data[23] = 0;
+    quad.draw.vertex_count = 4;
+    quad.streams[1].offset = 4;
+    quad.streams[1].stride = 8;
+    quad.range.bytes--;
+    assert(!INVISIBLE(0xf3b560fd, MASK_PS, blend));
+    quad.range.bytes++;
+    quad.streams[1].stride = UINT32_MAX;
+    assert(!INVISIBLE(0xf3b560fd, MASK_PS, blend));
+    quad.streams[1].stride = 8;
+    quad.streams[1].number = GNM_NUM_FLOAT;
+    assert(!INVISIBLE(0xf3b560fd, MASK_PS, blend));
+    quad.streams[1].number = GNM_NUM_UNORM;
+    quad.streams[1].range = 1;
+    assert(!INVISIBLE(0xf3b560fd, MASK_PS, blend));
+    quad.streams[1].range = 0;
+    quad.draw.vertex_count = 5;
+    assert(!INVISIBLE(0xf3b560fd, MASK_PS, blend));
+    quad.draw.vertex_count = 4;
+    assert(INVISIBLE(0xf3b560fd, MASK_PS, blend));
+    quad.streams[1].location = NATIVE_NO_LOCATION;
+    assert(!INVISIBLE(0xf3b560fd, MASK_PS, blend));
+#undef INVISIBLE
+}
+
+static void test_sprite_instances(void) {
+    reset_state();
+    VkDrawIndexedIndirectCommand commands[8] = {0};
+    frame->indirect.mapped = (uint8_t *)commands;
+    const uint16_t a[] = {0, 1, 2, 0, 2, 3}, b[] = {0, 1, 2, 0, 3, 2};
+    batch_count = 0;
+    append_sprite(0, GNM_PRIM_LIST, a);
+    assert(same_indices(GNM_PRIM_LIST, (const uint8_t *)a, 6, 2) == MOBILE_MEMORY);
+    assert(!same_indices(GNM_PRIM_LIST, (const uint8_t *)a, 6, 4));
+    assert(!same_indices(GNM_PRIM_LIST, (const uint8_t *)a, 5, 2));
+    append_sprite(1, GNM_PRIM_LIST, a);
+    append_sprite(2, GNM_PRIM_LIST, b);
+    append_sprite(3, GNM_PRIM_LIST, b);
+    assert(batch_count == (MOBILE_MEMORY ? 2u : 4u));
+    assert(commands[0].instanceCount == (MOBILE_MEMORY ? 2u : 1u));
+    const unsigned last = batch_count - 1;
+    assert(commands[last].firstInstance == (MOBILE_MEMORY ? 2u : 3u));
+    assert(commands[last].firstIndex == (MOBILE_MEMORY ? 12u : 18u));
+    assert(commands[last].instanceCount == commands[0].instanceCount);
+    append_sprite(4, GNM_PRIM_STRIP, b);
+    assert(batch_count == last + 2 && commands[last + 1].firstInstance == 4);
+    /* A state change closes the batch even when the indices stay identical. */
+    batch_count = 0;
+    assert(!same_indices(GNM_PRIM_STRIP, (const uint8_t *)b, 6, 2));
+    append_sprite(5, GNM_PRIM_STRIP, b);
+    assert(batch_first == 5 && batch_count == 1 && commands[5].instanceCount == 1);
+    batch_count = 0;
+    frame->indirect.mapped = NULL;
+}
+
+static void test_compact_blur(void) {
+    float table[129][4] = {0}, packed[25][4];
+    const uint8_t *data = (const uint8_t *)table;
+    for (unsigned axis = 0; axis < 2; ++axis) {
+        memset(table, 0, sizeof(table));
+        const unsigned w = axis ? 960 : 1920, h = axis ? 540 : 1080;
+        for (int i = 39; i <= 87; ++i) {
+            table[i][axis] = (i - 63) * (axis ? 0.000661f : 0.000372f);
+            table[i][3] = 1.0f / 64;
+        }
+        unsigned n = native_blur_pack(data, sizeof(table), w, h, packed);
+        assert(n == (axis ? 13u : 25u));
+        float weight = 0;
+        for (unsigned i = 0; i < n; ++i) {
+            weight += packed[i][3];
+            assert(packed[i][1-axis] == 0);
+            assert(fabsf(packed[i][axis] + packed[n-1-i][axis]) < 1e-6f);
+        }
+        assert(weight == 49.0f / 64);
+        assert(native_blur_pack(data, 2048, w, h, packed) == 0);
+        assert(native_blur_pack(data, sizeof(table), 640, 360, packed) == 0);
+        table[87][1-axis] = 0.1f;
+        assert(native_blur_pack(data, sizeof(table), w, h, packed) == 0);
+    }
+}
+
+static void test_blur_trim(void) {
+    float table[129][4] = {0};
+    const uint8_t *data = (const uint8_t *)table;
+    assert(native_blur_trim(data, sizeof(table)) == 0);
+    table[63][3] = 0.5f;
+    table[39][3] = table[87][3] = 0.125f;
+    table[38][3] = table[88][3] = 0.0000255f;
+    assert(native_blur_trim(data, sizeof(table)) == 39);
+    assert(native_blur_trim(data, 2048) == 0);
+    assert(native_blur_trim(NULL, sizeof(table)) == 0);
+    table[126][3] = 0.001f;
+    assert(native_blur_trim(data, sizeof(table)) == 0);
+    table[126][3] = -0.001f;
+    assert(native_blur_trim(data, sizeof(table)) == 0);
+}
+
+static void test_raster_extent(void) {
+    assert(raster_extent(1920, 1080).height == 1080);
+#ifdef VW_TEST_MOBILE_MEMORY
+    GnmTarget layer = {.width = 1280, .height = 720};
+    native_set_reduced_effects(1);
+    assert(target_extent(&layer).width == 640 && target_extent(&layer).height == 360);
+    layer.tiling = 10;
+    assert(target_extent(&layer).width == 1280);
+    layer = (GnmTarget){.width = 1920, .height = 1080};
+    assert(target_extent(&layer).width == 1920 && target_extent(&layer).height == 1080);
+    native_set_reduced_effects(0);
+    layer = (GnmTarget){.width = 1280, .height = 720};
+    assert(target_extent(&layer).height == 720);
+    native_set_raster_height(720);
+    VkExtent2D screen = raster_extent(1920, 1080);
+    assert(screen.width == 1280 && screen.height == 720);
+    assert(raster_extent(1280, 720).width == 854);
+    assert(raster_extent(960, 540).height == 360);
+    assert(raster_extent(1024, 1024).width == 1024);
+    native_set_raster_height(540);
+    assert(raster_extent(1920, 1080).width == 960);
+    native_set_raster_height(900);
+    assert(raster_extent(960, 540).height == 450);
+    native_set_raster_height(0);
+    assert(raster_extent(1920, 1080).width == 1920);
+#endif
+}
+
+static VkImage cleared_image;
+static VkRenderingAttachmentInfo attachment;
+
+VKAPI_ATTR void VKAPI_CALL test_clear_image(VkCommandBuffer cb, VkImage image, VkImageLayout layout,
+        const VkClearColorValue *color, uint32_t n, const VkImageSubresourceRange *ranges) {
+    (void)cb;
+    assert(layout == VK_IMAGE_LAYOUT_GENERAL && n == 1 && ranges->aspectMask == VK_IMAGE_ASPECT_COLOR_BIT);
+    assert(color->float32[2] == 0.5f);
+    cleared_image = image;
+}
+
+VKAPI_ATTR void VKAPI_CALL test_begin_rendering(VkCommandBuffer cb, const VkRenderingInfo *info) {
+    (void)cb;
+    attachment = info->pColorAttachments[0];
+}
+
+VKAPI_ATTR void VKAPI_CALL test_end_rendering(VkCommandBuffer cb) { (void)cb; }
+
+static void test_pending_fill(void) {
+    reset_state();
+    Target a = {0}, b = {0};
+    a.image.image = (VkImage)(uintptr_t)1;
+    b.image.image = (VkImage)(uintptr_t)2;
+    pending_fill.image = a.image.image;
+    pending_fill.color.float32[2] = 0.5f;
+    begin_rendering(&a);
+    assert(!pending_fill.image && !cleared_image);
+    assert(attachment.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR && attachment.clearValue.color.float32[2] == 0.5f);
+    end_rendering();
+    begin_rendering(&a);
+    assert(attachment.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD);
+    end_rendering();
+    pending_fill.image = a.image.image;
+    begin_rendering(&b);
+    assert(cleared_image == a.image.image && !pending_fill.image);
+    assert(attachment.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD);
+    end_rendering();
+    pending_fill.image = b.image.image;
+    flush_fill();
+    assert(cleared_image == b.image.image && !pending_fill.image);
+}
+
 int main(void) {
+    test_pending_fill();
+    test_raster_extent();
+    test_blur_trim();
+    test_compact_blur();
+    test_transparent_sprite();
+    test_sprite_instances();
     if (MOBILE_MEMORY) test_mobile_memory();
     test_pressure();
     test_superseded_texture_and_pitch_identity();

@@ -10,6 +10,12 @@
 
 namespace VwSettings {
 
+#ifdef __ANDROID__
+inline constexpr bool DefaultSharpening = false;
+#else
+inline constexpr bool DefaultSharpening = true;
+#endif
+
 struct Values {
     std::atomic<bool> show_fps{false};
     /// The start program looks for a newer release (scripts/updates.py); it reads vw.ini itself.
@@ -34,7 +40,7 @@ struct Values {
     std::atomic<bool> fsr1{false};
     /// Anime4K preset (VwGraphics::Anime4k), before FSR 1.
     std::atomic<int> anime4k{0};
-    std::atomic<bool> rcas{true};
+    std::atomic<bool> rcas{DefaultSharpening};
     std::atomic<int> rcas_strength{75};
     /// Set by the presenter: sharpening ran on the last frame (it needs FSR 1 when the game's
     /// image is smaller than the window).
@@ -54,6 +60,10 @@ struct Values {
     std::atomic<bool> battle_timer_freeze{false};
     // Startup: run.py turns them into patches and environment variables; "Apply and restart".
     std::atomic<int> render_resolution{0};
+#ifdef __ANDROID__
+    std::atomic<bool> reduced_effects{true};
+    bool startup_reduced_effects = true;
+#endif
     std::atomic<int> aspect_ratio{0};
     /// Index into VwGraphics::TextLanguages; the probe reads text_language= itself.
     std::atomic<int> text_language{0};

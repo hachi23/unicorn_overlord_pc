@@ -551,7 +551,17 @@ void PerformanceTab() {
     if (BeginRows("##restart")) {
         static const char* const resolution_labels[] = {"Native (1080p)", "720p (less GPU work)",
                                                         "900p (less GPU work)", "1800p (supersampling)",
-                                                        "4K (supersampling)"};
+                                                        "4K (supersampling)",
+#ifdef __ANDROID__
+                                                        "540p (lower resolution)",
+#endif
+        };
+#ifdef __ANDROID__
+        CheckRow("Lower resolution effects", s.reduced_effects,
+                 "Draw 720p offscreen layers at 640 x 360. This can soften lighting and shadows. "
+                 "The main image keeps your selected resolution.");
+#endif
+        static_assert(std::size(resolution_labels) == G::Resolutions.size());
         ChoiceRow("Render resolution", s.render_resolution, resolution_labels, nullptr, int(G::Resolutions.size()),
                   "Above 1080p, supersampling: drawn larger and averaged down to the window (smoother "
                   "edges, sharper art, more GPU work). 720p and 900p: less GPU work for weak GPUs, softer image; the "
@@ -797,7 +807,11 @@ void OverlayTab() {
 // Startup options changed since this launch (applied by "Apply and restart").
 int RestartChanges() {
     const auto& s = VwSettings::Get();
-    return (s.render_resolution != s.startup_render_resolution) + (s.aspect_ratio != s.startup_aspect_ratio) +
+    int changes = 0;
+#ifdef __ANDROID__
+    changes += s.reduced_effects != s.startup_reduced_effects;
+#endif
+    return changes + (s.render_resolution != s.startup_render_resolution) + (s.aspect_ratio != s.startup_aspect_ratio) +
            (s.text_language != s.startup_text_language) + (s.renderer != s.startup_renderer);
 }
 
@@ -1466,7 +1480,7 @@ void NotePresent() {
     }
 }
 
-void Render(VkCommandBuffer cmdbuf, VkImageView view, VkExtent2D extent) {
+void Render(VkCommandBuffer cmdbuf, VkImageView view, VkExtent2D extent, bool inside_rendering) {
     const float ms = last_frame_ms;
     ConfirmRestart();
     if (!Visible()) {
@@ -1524,13 +1538,13 @@ void Render(VkCommandBuffer cmdbuf, VkImageView view, VkExtent2D extent) {
         .colorAttachmentCount = 1,
         .pColorAttachments = &attachment,
     };
-    vkCmdBeginRendering(cmdbuf, &rendering);
+    if (!inside_rendering) vkCmdBeginRendering(cmdbuf, &rendering);
     {
         // Font atlas uploads submit to the graphics queue themselves.
         std::scoped_lock submit_lock{Platform::queue_mutex};
         ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmdbuf);
     }
-    vkCmdEndRendering(cmdbuf);
+    if (!inside_rendering) vkCmdEndRendering(cmdbuf);
 }
 
 } // namespace VwOverlay

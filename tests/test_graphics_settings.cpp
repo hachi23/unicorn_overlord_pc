@@ -25,7 +25,19 @@ static std::string Read(const char* path) {
 }
 
 int main() {
+    VwSettings::Values defaults;
+    assert(defaults.render_resolution == G::ParseResolution("native"));
+#ifdef __ANDROID__
+    assert(!defaults.rcas);
+#else
+    assert(defaults.rcas);
+#endif
     assert(G::ParseDisplayMode("borderless") == G::Borderless && G::ParseDisplayMode("bogus") == G::Windowed);
+#ifdef __ANDROID__
+    assert(G::ParseResolution("540p") == 5 && G::ResolutionHeights[5] == 540);
+#else
+    assert(G::ParseResolution("540p") == 0);
+#endif
     assert(G::ParseResolution("720p") == 1 && G::ParseResolution("900p") == 2);
     assert(G::ParseResolution("1800p") == 3 && G::ParseResolution("4K") == 4 && G::ParseResolution("8K") == 0);
     assert(G::ParseResolution("1440p") == 0);  // removed: a vw.ini that still has it starts native
@@ -92,6 +104,13 @@ int main() {
     assert(v.anime4k == G::Anime4kFast);
     assert(v.fps_limit == 0);  // 240 is not one of the choices
     assert(v.text_language == 3 && v.renderer == 1 && !VwSettings::GraphicsNeedRestart());
+#ifdef __ANDROID__
+    assert(v.reduced_effects);
+    v.reduced_effects = false;
+    assert(VwSettings::GraphicsNeedRestart());
+    v.reduced_effects = true;
+    assert(!VwSettings::GraphicsNeedRestart());
+#endif
     v.renderer = 0;  // run.py starts the other game executable: a restart
     assert(VwSettings::GraphicsNeedRestart());
     v.renderer = 1;
@@ -109,6 +128,16 @@ int main() {
 
     VwSettings::Save();
     const std::string saved = Read(path);
+#ifdef __ANDROID__
+    assert(saved.find("reduced_effects=1\n") != std::string::npos);
+    v.reduced_effects = false;
+    VwSettings::Save();
+    v.reduced_effects = true;
+    VwSettings::Load();
+    assert(!v.reduced_effects && !VwSettings::GraphicsNeedRestart());
+#else
+    assert(saved.find("reduced_effects=") == std::string::npos);
+#endif
     for (const char* line : {"display_mode=borderless\n", "screen_fit=stretch\n", "vsync=0\n", "render_resolution=1800p\n",
                              "aspect_ratio=21:9\n", "fsr1=1\n", "anime4k=1\n", "rcas=0\n", "rcas_strength=40\n",
                              "text_language=simplified_chinese\n", "renderer=shadps4\n", "async_shaders=0\n",
