@@ -10,7 +10,7 @@
  * 3840x2160 with its Font_4K/ fonts. Its screen size getters FUN_0003e2b0 (width) and
  * FUN_0003e2d0 (height), and their two inlined copies in FUN_0003cb60 (the MAIN BUFFER color
  * and depth targets), pick the Pro size with `mov ecx, 0xf00` / `mov ecx, 0x870`: a smaller
- * Pro size (1800p, or below 1080p) is those six imm32 operands. */
+ * Pro size (1440p, 1800p, or below 1080p) is those six imm32 operands. */
 static const uint32_t unicorn_width_imm[] = {0x3d9fd, 0x3db77, 0x3e2bd};
 static const uint32_t unicorn_height_imm[] = {0x3da19, 0x3db5b, 0x3e2dd};
 /* Not patched: 3840.0f and 2160.0f at 0xaf31a4, read only by FUN_00233cd0 at 0x2354bb. They are

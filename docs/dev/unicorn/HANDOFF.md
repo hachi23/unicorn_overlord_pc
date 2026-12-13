@@ -64,12 +64,15 @@ sharing `runtime_offline.h`.
 
 ## Render resolution (PS4 Pro path)
 
-`VW_RENDER_SCALE=1800p|4K` (or the launcher's Resolution, `render_resolution=` in vw.ini)
+`VW_RENDER_SCALE=1440p|1800p|4K` (or the launcher's Resolution, `render_resolution=` in vw.ini)
 sets `VW_NEO_MODE=1` (sceKernelIsNeoMode returns 1) and, below 4K, patches the six `mov ecx,
 imm32` operands of the game's width/height getters (`src/unicorn_render_scale.h`). Checked: 4K
 title and battle. Native (1080p) is the base PS4 path. 1440p was removed (2026-10-19): on the
 battle map the foreground blur at the bottom broke into blocks while the camera moved (Windows,
-RX 9070 XT; 4K and 1080p clean). The 3840.0f/2160.0f pair at 0xaf31a4 is left alone: it is the
+RX 9070 XT; 4K and 1080p clean). Restored experimentally for #136. The Windows native
+renderer produced 2560x1440 frames on The Unicorn Ring. Panning across the foreground
+showed no visible blocks in 33 captures on an RX 9070 XT. The original cause is unknown.
+The 3840.0f/2160.0f pair at 0xaf31a4 is left alone: it is the
 rectangle of the World Map's canvas pass (FUN_00233cd0, pass 0x1a), whose target is 3840x2160 at
 every size. Patching it to the render size (2026-10-19 to 2026-11) misplaced the markers (#69).
 The battle map has its own targets of min(screen, 2880x1620), the Pro's limit at any Pro size

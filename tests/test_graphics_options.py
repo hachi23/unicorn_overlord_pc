@@ -33,6 +33,17 @@ class GraphicsOptionsTest(unittest.TestCase):
         self.assertEqual(back['renderer'], 'native')
         self.assertEqual(g.read_ini(self.ini)['renderer'], 'native')
 
+    def test_1440p_survives_restart_recovery(self):
+        g.write_keys(self.ini, {'render_resolution': '1440p'})
+        good, _ = g.prepare(self.ini, self.state)
+        self.assertEqual(good['render_resolution'], '1440p')
+        g.write_keys(self.ini, {'render_resolution': '4K', 'restart_unconfirmed': '1'})
+        g.prepare(self.ini, self.state)
+        recovered, reverted = g.prepare(self.ini, self.state)
+        self.assertTrue(reverted)
+        self.assertEqual(recovered['render_resolution'], '1440p')
+        self.assertEqual(g.read_ini(self.ini)['render_resolution'], '1440p')
+
     def test_write_keys_keeps_other_lines(self):
         self.ini.write_text('# comment\nshow_fps=1\nrcas=1\n', encoding='utf-8')
         g.write_keys(self.ini, {'rcas': '0', 'vsync': '0'})

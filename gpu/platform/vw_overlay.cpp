@@ -345,8 +345,9 @@ void PerformanceTab() {
     ImGui::SeparatorText("Applied on restart");
     if (BeginRows("##restart")) {
         static const char* const resolution_labels[] = {"Native (1080p)", "720p (less GPU work)",
-                                                        "900p (less GPU work)", "1800p (supersampling)",
+                                                        "900p (less GPU work)", "1440p (experimental)", "1800p (supersampling)",
                                                         "4K (supersampling)"};
+        static_assert(std::size(resolution_labels) == G::Resolutions.size());
         ChoiceRow("Render resolution", s.render_resolution, resolution_labels, nullptr, int(G::Resolutions.size()),
                   "Above 1080p, supersampling: drawn larger and averaged down to the window (smoother "
                   "edges, sharper art, more GPU work). 720p and 900p: less GPU work for weak GPUs, softer image; the "

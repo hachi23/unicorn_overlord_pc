@@ -110,8 +110,10 @@ Measured on the test system above, 1080p, with the renderer of v1.6.0 (`VW_VSYNC
 - A render resolution change applies after a restart: the Insert menu has **Apply and
   restart**; in the game's Options screen it takes effect the next time the game starts.
 - Every render resolution other than 1080p uses the game's own PS4 Pro mode at that size.
-  Checked: 720p (logos, the opening, a battle map), 4K (title, menu and battle). 1440p was removed:
-  the foreground blur at the bottom of the battle map broke into blocks while the camera moved.
+  Checked: 720p (logos, the opening, a battle map), 4K (title, menu and battle). 1440p is experimental.
+  Older builds showed blocky foreground blur while panning across battle maps. The issue did
+  not recur on The Unicorn Ring with the native Windows renderer on an RX 9070 XT.
+  If it recurs, switch to 1080p or 4K and report the map, driver and renderer.
   900p and 1800p have not been checked in game.
 - Soft colour steps (banding) in dark fog and sky gradients, for example in the opening: the game
   draws these layers into 8-bit targets, as on a PS4, and the port adds no precision loss

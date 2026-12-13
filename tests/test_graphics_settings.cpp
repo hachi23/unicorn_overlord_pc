@@ -27,8 +27,8 @@ static std::string Read(const char* path) {
 int main() {
     assert(G::ParseDisplayMode("borderless") == G::Borderless && G::ParseDisplayMode("bogus") == G::Windowed);
     assert(G::ParseResolution("720p") == 1 && G::ParseResolution("900p") == 2);
-    assert(G::ParseResolution("1800p") == 3 && G::ParseResolution("4K") == 4 && G::ParseResolution("8K") == 0);
-    assert(G::ParseResolution("1440p") == 0);  // removed: a vw.ini that still has it starts native
+    assert(G::ParseResolution("1800p") == 4 && G::ParseResolution("4K") == 5 && G::ParseResolution("8K") == 0);
+    assert(G::ParseResolution("1440p") == 3 && G::ResolutionHeights[3] == 1440);
     assert(G::ParseTextLanguage("japanese") == 1 && G::ParseTextLanguage("korean") == 4 &&
            G::ParseTextLanguage("english") == 5 && G::ParseTextLanguage("italian") == 9 &&
            G::ParseTextLanguage("klingon") == 0);
@@ -87,7 +87,7 @@ int main() {
     vwgpu_register_true_zenoiran_slot(&live_slot);
     assert(live_slot == 4u);
     assert(v.display_mode == G::Borderless && v.screen_fit == G::ScreenFitStretch && !v.vsync);
-    assert(v.render_resolution == 3 && v.aspect_ratio == 1);
+    assert(v.render_resolution == 4 && v.aspect_ratio == 1);
     assert(v.fsr1 && !v.rcas && v.rcas_strength == 40);
     assert(v.anime4k == G::Anime4kFast);
     assert(v.fps_limit == 0);  // 240 is not one of the choices
@@ -101,7 +101,7 @@ int main() {
     v.render_resolution = 1;  // 720p
     assert(VwSettings::GraphicsNeedRestart());
     v.vsync = false;  // live: no restart because of it
-    v.render_resolution = 3;
+    v.render_resolution = 4;
     assert(!VwSettings::GraphicsNeedRestart());
     v.aspect_ratio = 2;  // 32:9
     assert(VwSettings::GraphicsNeedRestart());
@@ -174,6 +174,10 @@ int main() {
     }
     assert(display > 0 && resolution > 0 && aspect > 0 && strength > 0 && icons > 0 && overlay > 0);
     assert(!std::strcmp(rows[resolution].choices[int(rows[resolution].fallback)], "1080p (native)"));
+    assert(rows[resolution].count == int(G::Resolutions.size()));
+    assert(std::string(rows[resolution].choices[3]).find("1440p") == 0);
+    vwgpu_setting_set(resolution, 3.0f);
+    assert(Read(path).find("render_resolution=1440p\n") != std::string::npos);
     vwgpu_setting_set(display, 2.0f);
     vwgpu_setting_set(resolution, 1.0f);
     vwgpu_setting_set(aspect, 1.0f);

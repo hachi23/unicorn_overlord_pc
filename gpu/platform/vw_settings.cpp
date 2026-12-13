@@ -272,7 +272,7 @@ enum Row {
 };
 
 constexpr const char* DisplayModes[] = {"Windowed", "Borderless", "Fullscreen"};
-constexpr const char* ResolutionNames[] = {"1080p (native)", "720p", "900p", "1800p (supersampling)",
+constexpr const char* ResolutionNames[] = {"1080p (native)", "720p", "900p", "1440p (experimental)", "1800p (supersampling)",
                                            "4K (supersampling)"};
 constexpr const char* IconKeys[] = {"auto", "playstation", "xbox", "nintendo"};
 constexpr const char* IconNames[] = {"Auto", "PlayStation", "Xbox", "Nintendo"};
