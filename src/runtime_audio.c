@@ -8,6 +8,7 @@
  * ports only follow the clock. */
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "audio_meter.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,7 +40,8 @@ typedef struct {
     uint64_t last_output_us;
     pthread_mutex_t lock;
     FILE *dump;                     /* VW_AUDIO_DUMP: raw converted PCM per port */
-    int stats;
+    int stats, music_trace;
+    AudioMeter meter;
     uint64_t stat_start_ns, stat_last_ns, stat_max_gap_ns; /* VW_AUDIO_STATS */
     unsigned stat_starved, stat_buffers; int stat_min_queued;
 } Port;
@@ -137,6 +139,8 @@ static ABI int32_t audio_open(int32_t user, int32_t type, int32_t index, uint32_
         }
         else fprintf(stderr,"Runtime: SDL audio stream failed (%s); port %d uses the timer sink\n",SDL_GetError(),id);
     }
+    const char *trace=getenv("VW_MUSIC_TRACE");
+    p->music_trace=trace && trace[0]=='1' && (type==0 || type==1);
     p->stats=getenv("VW_AUDIO_STATS")!=NULL;
     const char *dump=getenv("VW_AUDIO_DUMP");
     if (dump) {
@@ -176,6 +180,20 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
     size_t samples=(size_t)p->frames*(size_t)p->channels, bytes=samples*(size_t)p->sample_bytes;
     uint64_t period=(uint64_t)p->frames*1000000000u/48000u;
     if (data) {
+        if (p->music_trace) {
+            AudioMeter *m=&p->meter;
+            meter_input(m,data,p->frames,p->channels,p->is_float);
+            if (m->frames>=24000) {
+                printf("Music t=%.3f port=%d input_power=%.8g difference_ratio=%.6g "
+                       "gain=%d,%d,%d,%d,%d,%d,%d,%d\n",
+                       (double)now_ns()/1e9,(int)(p-ports),m->power/(m->frames*(unsigned)p->channels),
+                       m->power>0 ? m->difference/m->power : 0,
+                       p->volume[0],p->volume[1],p->volume[2],p->volume[3],
+                       p->volume[4],p->volume[5],p->volume[6],p->volume[7]);
+                m->frames=0;
+                m->power=m->difference=0;
+            }
+        }
         /* Apply per-channel volume and map PS4 8ch (L R C LFE SL SR BL BR) to SDL 7.1 order. */
         unsigned char converted[2048*8*4];
         static const int remap[8]={0,1,2,3,6,7,4,5};
