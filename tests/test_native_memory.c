@@ -916,13 +916,16 @@ static void test_raster_extent(void) {
 }
 
 static VkImage cleared_image;
+static VkClearColorValue cleared_color;
+static unsigned clear_count;
 static VkRenderingAttachmentInfo attachment;
 
 VKAPI_ATTR void VKAPI_CALL test_clear_image(VkCommandBuffer cb, VkImage image, VkImageLayout layout,
         const VkClearColorValue *color, uint32_t n, const VkImageSubresourceRange *ranges) {
     (void)cb;
     assert(layout == VK_IMAGE_LAYOUT_GENERAL && n == 1 && ranges->aspectMask == VK_IMAGE_ASPECT_COLOR_BIT);
-    assert(color->float32[2] == 0.5f);
+    cleared_color = *color;
+    ++clear_count;
     cleared_image = image;
 }
 
@@ -950,15 +953,94 @@ static void test_pending_fill(void) {
     pending_fill.image = a.image.image;
     begin_rendering(&b);
     assert(cleared_image == a.image.image && !pending_fill.image);
+    assert(cleared_color.float32[2] == 0.5f);
     assert(attachment.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD);
     end_rendering();
     pending_fill.image = b.image.image;
     flush_fill();
     assert(cleared_image == b.image.image && !pending_fill.image);
+    assert(cleared_color.float32[2] == 0.5f);
+}
+
+static void test_repeated_fill(void) {
+    reset_state();
+    Target *target = &targets[0];
+    target->image.image = (VkImage)(uintptr_t)1;
+    assert(map_set(&target_map, 0x1000, 1));
+    struct { NativeCommand cmd; uint32_t words[6]; } fill = {
+        {NC_FILL, 24}, {0x1000, 0, 16, 1, 0x00ff0000, 0}
+    };
+    NativeList list = {.data = (uint8_t *)&fill, .used = sizeof(fill)};
+    clear_count = 0;
+    replay(&list);
+    flush_fill();
+    assert(clear_count == 1);
+    assert(cleared_color.float32[0] == 0.0f && cleared_color.float32[2] == 1.0f);
+    replay(&list);
+    flush_fill();
+    assert(clear_count == (MOBILE_MEMORY ? 1u : 2u));
+
+    /* Changing even one channel must issue the clear. */
+    unsigned before = clear_count;
+    fill.words[4] |= 1;
+    replay(&list);
+    flush_fill();
+    assert(clear_count == before + 1);
+    assert(cleared_color.float32[0] == 1.0f / 255.0f && cleared_color.float32[2] == 1.0f);
+
+    /* A draw dirties the image, even when the clear value stays the same. */
+    begin_rendering(target);
+    end_rendering();
+    replay(&list);
+    flush_fill();
+    assert(clear_count == before + 2);
+
+    if (MOBILE_MEMORY) {
+        /* Repeating A must not lose a pending clear of B. */
+        assert(map_set(&target_map, 0x2000, 2));
+        targets[1].image.image = (VkImage)(uintptr_t)2;
+        fill.words[0] = 0x2000;
+        replay(&list);
+        fill.words[0] = 0x1000;
+        replay(&list);
+        flush_fill();
+        assert(clear_count == before + 3 && cleared_image == targets[1].image.image);
+        before = clear_count;
+    }
+
+    /* Two identical queued fills still initialize a new pass exactly once. */
+    if (MOBILE_MEMORY) {
+        fill.words[4] = 0xffff0000;
+        replay(&list);
+        replay(&list);
+        begin_rendering(target);
+        assert(attachment.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+        assert(attachment.clearValue.color.float32[3] == 1.0f);
+        end_rendering();
+        assert(clear_count == before);
+
+        /* Reusing the guest address must not reuse the old image's clear. */
+        replay(&list);
+        flush_fill();
+        target_slots = 2;
+        available = 1024;
+        memory_properties.memoryTypeCount = 1;
+        memory_properties.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        GnmTarget next = {.address = 0x1000, .width = 4, .height = 4};
+        Target *replacement = target_get(&next);
+        assert(replacement && replacement != target);
+        assert(cleared_color.float32[3] == 0.0f);
+        before = clear_count;
+        replay(&list);
+        flush_fill();
+        assert(clear_count == before + 1 && cleared_image == replacement->image.image);
+        assert(cleared_color.float32[3] == 1.0f);
+    }
 }
 
 int main(void) {
     test_pending_fill();
+    test_repeated_fill();
     test_raster_extent();
     test_blur_trim();
     test_compact_blur();

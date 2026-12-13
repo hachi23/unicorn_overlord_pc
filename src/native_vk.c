@@ -162,6 +162,9 @@ typedef struct Target {
     uint32_t width, height, swap, tiling;
     Image image;
     VkExtent2D raster;
+    /* Per image, including queued fills. Sampling and presentation only read it. */
+    uint32_t clear_rgba;
+    int known_clear;
     struct Target *next;
 } Target;
 /* source: the descriptor it was made from; span: the bytes of game memory it reads; hash: of
@@ -719,6 +722,7 @@ static void begin_rendering(Target *target) {
     const VkRenderingInfo info = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
         .renderArea = {{0, 0}, target->raster}, .layerCount = 1,
         .colorAttachmentCount = 1, .pColorAttachments = &color};
+    target->known_clear = 0;
     vkCmdBeginRendering(cmd, &info);
     state.rendering = target;
 }
@@ -842,6 +846,8 @@ static Target *target_get(const GnmTarget *t) {
     const VkClearColorValue zero = {{0, 0, 0, 0}};
     const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     vkCmdClearColorImage(cmd, target->image.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+    target->clear_rgba = 0;
+    target->known_clear = 1;
     barrier();
     return target;
 }
@@ -1781,6 +1787,13 @@ static void replay(const NativeList *list) {
             if (target) {
                 end_rendering();
                 const uint32_t v = w[4];
+                if (MOBILE_MEMORY) {
+                    /* The original clear still runs (or folds into the next pass).
+                     * No draw has touched this image since that clear. */
+                    if (target->known_clear && target->clear_rgba == v) break;
+                    target->clear_rgba = v;
+                    target->known_clear = 1;
+                }
                 const VkClearColorValue color = {{(v & 0xff) / 255.0f, ((v >> 8) & 0xff) / 255.0f,
                                                   ((v >> 16) & 0xff) / 255.0f, (v >> 24) / 255.0f}};
                 if (pending_fill.image != target->image.image) flush_fill();
