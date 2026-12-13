@@ -89,3 +89,24 @@ holds 1 or 2 in some of them.
 one, import it into a test user folder (`python3 scripts/switch_save.py <folder> run_uo/user`)
 and load each slot: the Load list, Unit Formation, the Overworld menu's gold and renown, the
 world map, and a town's Station a Guard list exercise most blocks.
+
+## Name keys and prior imports (#132)
+
+Switch uses legacy libc++ CityHash while PS4 uses FNV-1a for name lookups.
+A copied key can cause an IsFacilityRegisteredToWM warning before a stage.
+Import translates matching aligned 64-bit keys after the 0x48-byte header.
+It uses the reported examples and NUL-terminated UTF-8 identifiers (4–64 bytes)
+from the save and prepared data/out/eboot.elf. Without that file coverage is
+reduced. Unknown or ambiguous keys stay unchanged. Names only in CPK archives
+may still be missing. This scan matches values, not a complete schema.
+
+For a previously imported slot, close the game and run from the source tree
+(replace data/user with your actual user directory and 1 with the imported slot).
+
+    python3 scripts/switch_save.py --repair data/user 1
+
+Use the user directory next to the prepared out folder. This backs up savedata
+before replacing a changed slot, preserves later progress and prints a count.
+Zero changes means no known matches. It does not guarantee full conversion.
+Test in game by loading a previously affected stage and checking the prompt,
+then saving and reloading. The regression tests use synthetic files.
