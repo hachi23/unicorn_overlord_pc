@@ -1503,12 +1503,24 @@ static uint32_t stream_code(uint32_t format, uint32_t number) {
     return 0;
 }
 
+#define SPRITE_ALPHA_BLEND 0x61010504u
+
+static inline void write_sprite_record(Record *record, uint32_t ps, uint32_t blend, uint64_t tone) {
+    /* With source-alpha blending an alpha-zero pixel contributes nothing.
+     * The fast path uses explicit level zero for the light and tone lookups,
+     * matching the zero LOD clamp in sampler_index even with different min/mag filters. */
+    if (ps == TONE_PS || ps == LIGHT_PS) {
+        record->block[1][14] = tone;
+        record->block[1][15] = blend == SPRITE_ALPHA_BLEND;
+    }
+}
+
 /* These three vertex shaders multiply input 1.w into the exported alpha.
  * Their paired fragment shaders preserve zero alpha. With this blend state
  * both RGB and alpha then leave the destination unchanged. No depth writes. */
 static int transparent_sprite(const NativeDraw *d, const NativeStream *streams, const NativeRange *ranges,
                               uint32_t vs, uint32_t ps, uint32_t blend) {
-    if (blend != 0x61010504u || d->stream_count != 3 || d->index_count != 6 ||
+    if (blend != SPRITE_ALPHA_BLEND || d->stream_count != 3 || d->index_count != 6 ||
         (d->vertex_count != 4 && d->vertex_count != 6))
         return 0;
     if (!((vs == 0xf3b560fdu && ps == MASK_PS) ||
@@ -1663,19 +1675,7 @@ static void draw(const uint8_t *payload) {
         for (int i = 0; i < GAME_SLOTS; ++i)
             record->block[stage][i] = state.constants[stage][i] ? state.constants[stage][i] : constants_ring.address;
 #ifdef __ANDROID__
-    /* With source-alpha blending an alpha-zero pixel contributes nothing.
-     * The optional light and color lookups have one mip. Sampling level 0
-     * after a divergent return also requires identical min/mag filters. */
-    if (state.ps == TONE_PS || state.ps == LIGHT_PS) {
-        const uint32_t light = samplers[state.sampler_index[2]].key[1];
-        const uint32_t filter = samplers[state.sampler_index[4]].key[1];
-        /* Keep both tone constants inline next to the fast-path flag.
-         * These shaders only read PS8 from the guest constant blocks. */
-        record->block[1][14] = state.sprite_tone;
-        record->block[1][15] = state.blend == 0x61010504u &&
-            (state.ps != LIGHT_PS || ((light >> 20) & 3) == ((light >> 22) & 3)) &&
-            ((filter >> 20) & 3) == ((filter >> 22) & 3);
-    }
+    write_sprite_record(record, state.ps, state.blend, state.sprite_tone);
     /* PS14 holds the compact interior kernel. PS15 carries both counts.
      * Keep PS0 intact for the edge path and unrelated draws. */
     if (state.ps == NATIVE_BLUR_PS) {

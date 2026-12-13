@@ -24,6 +24,7 @@
 #define vkCmdPipelineBarrier test_pipeline_barrier
 #define vkCmdCopyBufferToImage test_copy_buffer_to_image
 #define vkCmdCopyImage test_copy_image
+#define vkCreateSampler test_create_sampler
 #define vkCreateShaderModule test_create_shader_module
 #define vkGetBufferDeviceAddress test_buffer_address
 #define vkDestroyBuffer test_destroy_buffer
@@ -756,6 +757,32 @@ static void append_sprite(uint32_t record, uint32_t primitive, const uint16_t *i
     append_draw(record, 6, first, primitive, data, 6, 2, reused);
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL test_create_sampler(VkDevice dev, const VkSamplerCreateInfo *info,
+        const VkAllocationCallbacks *callbacks, VkSampler *sampler) {
+    (void)dev; (void)callbacks;
+    assert(info->minFilter != info->magFilter);
+    assert(info->minLod == 0 && info->maxLod == 0 && !info->anisotropyEnable);
+    *sampler = (VkSampler)(uintptr_t)0x51a1;
+    return VK_SUCCESS;
+}
+
+static void test_sprite_record(void) {
+    const uint32_t shaders[] = {TONE_PS, LIGHT_PS};
+    const uint64_t tone = UINT64_C(0x3d60e5603ecccccd);
+    for (unsigned i = 0; i < 2; ++i) {
+        const uint32_t raw[4] = {0, 0, 1u << (20 + 2 * i), 0};
+        assert(sampler_index((const uint8_t *)raw) == i);
+        Record record = {0};
+        write_sprite_record(&record, shaders[i], 0x61010504u, tone);
+        assert(record.block[1][14] == tone && record.block[1][15] == 1);
+        write_sprite_record(&record, shaders[i], 0, tone);
+        assert(record.block[1][15] == 0);
+        write_sprite_record(&record, MASK_PS, 0x61010504u, 0);
+        assert(record.block[1][14] == tone && record.block[1][15] == 0);
+    }
+    sampler_count = 0;
+}
+
 static void test_transparent_sprite(void) {
     struct {
         NativeDraw draw;
@@ -1044,6 +1071,7 @@ int main(void) {
     test_raster_extent();
     test_blur_trim();
     test_compact_blur();
+    test_sprite_record();
     test_transparent_sprite();
     test_sprite_instances();
     if (MOBILE_MEMORY) test_mobile_memory();
