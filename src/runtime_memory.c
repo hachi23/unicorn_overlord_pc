@@ -239,6 +239,11 @@ static int pool(void) {
     if (backing_base) return 0;
     runtime_memory_reserve();
     uint64_t bytes=POOL_SIZE+FLEX_SPAN;
+    MEMORYSTATUSEX ms = {.dwLength = sizeof(ms)};
+    if (GlobalMemoryStatusEx(&ms) && ms.ullAvailPageFile < bytes) {
+        fprintf(stderr,"Runtime: low Windows commit headroom (%" PRIu64 " MiB available, requesting %" PRIu64 " MiB guest memory)\n",
+                (uint64_t)(ms.ullAvailPageFile >> 20), bytes >> 20);
+    }
     section=CreateFileMapping2(INVALID_HANDLE_VALUE,NULL,FILE_MAP_ALL_ACCESS,PAGE_EXECUTE_READWRITE,SEC_COMMIT,bytes,NULL,NULL,0);
     /* Stop here: the game cannot run without it, and failing inside it ended in a crash (issue #35).
      * The launcher recognises "of guest memory" and explains it (launcher/vw_launcher.py). */
@@ -271,7 +276,16 @@ static int host_map(uintptr_t address, uint64_t size, int prot, int reserved, ui
 static int host_unmap(uintptr_t address, uint64_t size) { return munmap((void *)address,size); }
 static int host_protect(uintptr_t address, uint64_t size, int prot) { return mprotect((void *)address,size,prot); }
 static void host_discard(uint64_t phys, uint64_t size) {
-    fallocate(pool_fd,FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE,(off_t)phys,(off_t)size);
+    int r;
+    do {
+        r = fallocate(pool_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)phys, (off_t)size);
+    } while (r < 0 && errno == EINTR);
+    if (r < 0) {
+        static int warned;
+        if (!warned++)
+            fprintf(stderr, "Runtime: guest memory hole-punch failed (errno %d); falling back to zero-fill\n", errno);
+        if (backing_base) memset(backing_base + phys, 0, size);
+    }
 }
 #endif
 static void queue_hook(int kind, uintptr_t address, uint64_t size) {

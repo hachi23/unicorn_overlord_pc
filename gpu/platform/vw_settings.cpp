@@ -273,7 +273,7 @@ enum Row {
 
 constexpr const char* DisplayModes[] = {"Windowed", "Borderless", "Fullscreen"};
 constexpr const char* ResolutionNames[] = {"1080p (native)", "720p", "900p", "1800p (supersampling)",
-                                           "4K (supersampling)"};
+                                           "4K (supersampling)", "1440p (experimental)"};
 constexpr const char* IconKeys[] = {"auto", "playstation", "xbox", "nintendo"};
 constexpr const char* IconNames[] = {"Auto", "PlayStation", "Xbox", "Nintendo"};
 constexpr const char* AspectNames[] = {"16:9", "21:9 (ultrawide)", "32:9 (super ultrawide)", "16:10 (Steam Deck)"};

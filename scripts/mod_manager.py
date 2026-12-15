@@ -179,6 +179,8 @@ def run_gui(mods_dir, config_path, game_dir=None, title='Unicorn Overlord — Mo
             return
         parts = []
         manifest = info.get('manifest') or {}
+        for component in manifest.get('skipped_switch_patches', []):
+            parts.append(f'Skipped: {component}')
         if manifest.get('description'):
             parts.append(manifest['description'])
         if manifest.get('author'):
@@ -247,7 +249,11 @@ def run_gui(mods_dir, config_path, game_dir=None, title='Unicorn Overlord — Mo
             if 'already exists' in str(exc):
                 if not messagebox.askyesno('Overwrite Mod?', f'{exc}\n\nReplace existing mod?', parent=root):
                     return
-                res = model.import_mod(source, overwrite=True)
+                try:
+                    res = model.import_mod(source, overwrite=True)
+                except Exception as error:
+                    messagebox.showerror('Import Failed', str(error), parent=root)
+                    return
             else:
                 messagebox.showerror('Import Failed', str(exc), parent=root)
                 return
@@ -265,7 +271,11 @@ def run_gui(mods_dir, config_path, game_dir=None, title='Unicorn Overlord — Mo
                 lines.append(f'Auto-translated exefs: {ep["file"]} -> {tr["name"]}')
             else:
                 lines.append(f'Warning: Switch ARM64 exefs {ep["file"]} cannot run directly on PS4.')
-        messagebox.showinfo('Mod Imported', '\n'.join(lines), parent=root)
+        lines.extend(res.get('warnings', ()))
+        if res.get('warnings') or any(not ep.get('translated') or ep['translated'].get('warning') for ep in res.get('exefs_patches', ())):
+            messagebox.showwarning('Partial import', '\n'.join(lines), parent=root)
+        else:
+            messagebox.showinfo('Mod Imported', '\n'.join(lines), parent=root)
         refresh(Path(res['dest']).name)
 
     def do_validate():
@@ -273,7 +283,8 @@ def run_gui(mods_dir, config_path, game_dir=None, title='Unicorn Overlord — Mo
         if not name:
             return
         res = model.validate_mod(name)
-        lines = [f'Status: {"OK" if res["ok"] else "FAILED"} (layout: {res["layout"]})']
+        status = ('WARNINGS' if res['warnings'] else 'OK') if res['ok'] else 'FAILED'
+        lines = [f'Status: {status} (layout: {res["layout"]})']
         for w in res['warnings']:
             lines.append(f'WARNING: {w}')
         for e in res['errors']:

@@ -19,7 +19,7 @@ mkdir -p "$appdir/usr/bin"
 cp -r "dist/$title PC/$title" "dist/$title PC/_internal" "$appdir/usr/bin/"
 cp LICENSE "$appdir/"
 cp -r "dist/$title PC/licenses" "$appdir/"
-cp "dist/$title PC/README.txt" "$appdir/"
+cp "dist/$title PC/"{README.txt,MODDING_GUIDE.md,MODS.md,LANGUAGE_MODS.md} "$appdir/"
 cp out/icon.png "$appdir/vwport.png"
 cat > "$appdir/AppRun" <<EOF
 #!/bin/sh

@@ -226,6 +226,8 @@ def main():
     dist.mkdir(parents=True)
     shutil.copytree(launcher, dist, dirs_exist_ok=True)
     shutil.copy2(ROOT / 'LICENSE', dist)
+    for guide in ('MODDING_GUIDE.md', 'MODS.md', 'LANGUAGE_MODS.md'):
+        shutil.copy2(ROOT / 'docs' / guide, dist)
     notices.collect(dist / 'licenses', python)
     edition = shadps4_root()
     if edition:

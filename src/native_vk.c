@@ -34,7 +34,7 @@ static NativeProgram programs[MAX_PROGRAMS];
 static uint32_t program_count;
 static char shader_dir[1024];
 /* Bumped when the converter's output changes: old conversions are then redone. */
-#define CONVERTER_VERSION 4   /* 4: own translator (src/native_shader_spirv.c) */
+#define CONVERTER_VERSION 5   /* 5: discover shaders larger than 64 KiB */
 
 /* VW_NATIVE_SHADERS=<dir> uses converted shaders from there as they are; otherwise they live in
  * <user>/native_shaders, converted from the dump's eboot.bin when the stamp there does not
@@ -64,9 +64,9 @@ static int shaders_prepare(void) {
 
 static uint32_t max_memory_allocations;
 
-enum { MAX_TARGETS = 1024, MAX_TEXTURES = 2048, MAX_PIPELINES = 4096, MAX_SAMPLERS = 64, MAX_STAGING = 256,
+enum { MAX_TARGETS = 1024, MAX_TEXTURES = 2048, MAX_PIPELINES = 4096, MAX_SAMPLERS = 64,
        LOCATIONS = 16, CONSTANT_RANGE = 4096, GAME_SLOTS = NATIVE_GAME_SLOTS, TEXTURE_SLOTS = NATIVE_TEXTURE_SLOTS,
-       FRAMES = 2, MAX_IMAGES = MAX_TARGETS + MAX_TEXTURES + 16 };
+       FRAMES = 2, MAX_IMAGES = MAX_TARGETS + MAX_TEXTURES + 16, OVERFLOW_COOLDOWN_FRAMES = 120 };
 static int has_mirror_clamp_to_edge = 1;
 static int has_dual_src_blend = 1;
 static uint32_t max_image_dim = 16384;
@@ -140,6 +140,7 @@ typedef struct Ring {
     uint8_t *mapped;
     VkDeviceSize size, used;
     VkDeviceAddress address;
+    uint64_t last_used_frame;
     struct Ring *next;
 } Ring;
 /* Draw record and push constants: shared binary contract with src/native_shader_spirv.c (native_abi.h). */
@@ -258,13 +259,11 @@ typedef struct {
     Ring constants, vertex, index, records, indirect;
     Ring *constants_chunk, *vertex_chunk, *index_chunk;
     Target *retired_targets;
-    /* Texture uploads: kept between frames, so its pages fault in only once (a new allocation
-     * per texture spent as long in page faults as in detiling). Grown at the slot's
-     * next use when a frame needed more; what does not fit goes to one-off staging buffers. */
+    /* Texture uploads: fixed base ring kept between frames so pages fault in once;
+     * bursts spill into fence-owned overflow chunks reclaimed after cooldown. */
     Ring upload;
-    VkDeviceSize upload_wanted;
-    uint32_t staging_count, record_count, retired_present_count;
-    struct { VkBuffer buffer; VkDeviceMemory memory; VkDeviceSize bytes; } staging[MAX_STAGING];
+    Ring *upload_chunk;
+    uint32_t record_count, retired_present_count;
     struct { VkImage image; VkDeviceMemory memory; VkDeviceSize bytes; } retired_presents[16];
 } Frame;
 static Frame frames[FRAMES];
@@ -279,7 +278,11 @@ static Pipeline pipelines[MAX_PIPELINES];
 static struct { uint32_t key[2]; VkSampler sampler; } samplers[MAX_SAMPLERS];
 static uint32_t target_slots, texture_slots, target_count, texture_count, pipeline_count, sampler_count;
 static uint64_t targets_created, textures_created;
-static VkDeviceSize texture_bytes, target_bytes;
+static VkDeviceSize texture_bytes, target_bytes, ring_bytes, ring_peak_bytes;
+static uint32_t overflow_chunk_count;
+static int low_memory_mode;
+static VkDeviceSize texture_soft_budget;
+static uint64_t texture_trim_backoff_until, texture_trim_created_mark;
 static Image dummy_texture;
 static VkSampler dummy_sampler;     /* sampler index 0 */
 static uint64_t frame_number, completed_frame, skipped_draws, drawn_draws, replay_ns, wait_ns, texture_reloads, texture_evictions;
@@ -407,30 +410,52 @@ static void buffer_create(VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer 
     CHECK(vkMapMemory(device, *memory, 0, size, 0, &p));
     *mapped = p;
 }
-static void ring_create(Ring *ring, VkDeviceSize size, VkBufferUsageFlags usage);
-enum { UPLOAD_START = 32 << 20, UPLOAD_MAX = 256 << 20 };
-/* The frame slot's texture upload ring, empty, and grown first if its last frame wanted more. */
-static void upload_ring_reset(Frame *f) {
-    f->upload.used = 0;
-    if (f->upload.buffer && (f->upload_wanted <= f->upload.size || f->upload.size >= UPLOAD_MAX)) return;
-    VkDeviceSize size = f->upload.size ? f->upload.size : UPLOAD_START;
-    while (size < f->upload_wanted && size < UPLOAD_MAX) size *= 2;
-    if (f->upload.buffer) {
-        vkDestroyBuffer(device, f->upload.buffer, NULL);
-        vkFreeMemory(device, f->upload.memory, NULL);
-    }
-    ring_create(&f->upload, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);   /* pages fault in once, on first use */
-    f->upload_wanted = 0;
+static int detect_low_memory_mode(void) {
+    const char *env = getenv("VW_LOW_MEMORY");
+    return env && *env && atoi(env) != 0;
 }
 static void ring_create(Ring *ring, VkDeviceSize size, VkBufferUsageFlags usage) {
     ring->size = size;
     ring->used = 0;
+    ring->last_used_frame = frame_number;
     buffer_create(size, usage, &ring->buffer, &ring->memory, &ring->mapped);
+    ring_bytes += size;
+    if (ring_bytes > ring_peak_bytes) ring_peak_bytes = ring_bytes;
     ring->address = 0;
     if (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) {
         const VkBufferDeviceAddressInfo info = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = ring->buffer};
         ring->address = vkGetBufferDeviceAddress(device, &info);
     }
+}
+static VkDeviceSize ring_reclaim_overflow(Ring *head, uint64_t cooldown) {
+    VkDeviceSize freed_bytes = 0;
+    Ring **pp = &head->next;
+    while (*pp) {
+        Ring *c = *pp;
+        const int idle = !cooldown || (frame_number > c->last_used_frame && frame_number - c->last_used_frame >= cooldown);
+        if (idle) {
+            *pp = c->next;
+            if (c->buffer) {
+                vkDestroyBuffer(device, c->buffer, NULL);
+                vkFreeMemory(device, c->memory, NULL);
+                freed_bytes += c->size;
+                if (ring_bytes >= c->size) ring_bytes -= c->size;
+                if (overflow_chunk_count) --overflow_chunk_count;
+            }
+            free(c);
+        } else {
+            pp = &c->next;
+        }
+    }
+    return freed_bytes;
+}
+static VkDeviceSize frame_reclaim_idle_chunks(Frame *f, uint64_t cooldown) {
+    VkDeviceSize freed_bytes = 0;
+    freed_bytes += ring_reclaim_overflow(&f->constants, cooldown);
+    freed_bytes += ring_reclaim_overflow(&f->vertex, cooldown);
+    freed_bytes += ring_reclaim_overflow(&f->index, cooldown);
+    freed_bytes += ring_reclaim_overflow(&f->upload, cooldown);
+    return freed_bytes;
 }
 /* Copies bytes into the ring, leaving `slack` readable bytes after them; the offset. */
 static VkDeviceSize ring_put(Ring *ring, const void *data, size_t bytes, size_t align, size_t slack) {
@@ -455,34 +480,51 @@ static Ring *chunk_advance(Ring **cursor, size_t bytes, size_t align, size_t sla
             if (!chunk->next) { fprintf(stderr, "Native: cannot allocate a %s chunk\n", name); abort(); }
         }
         chunk = *cursor = chunk->next;
-        if (chunk->size < bytes + slack) {
+        if (!chunk->buffer || chunk->size < bytes + slack) {
             if (chunk->buffer) {
                 vkDestroyBuffer(device, chunk->buffer, NULL);
                 vkFreeMemory(device, chunk->memory, NULL);
+                if (ring_bytes >= chunk->size) ring_bytes -= chunk->size;
+                if (overflow_chunk_count) --overflow_chunk_count;
+                chunk->buffer = VK_NULL_HANDLE;
+                chunk->memory = VK_NULL_HANDLE;
+                chunk->size = 0;
             }
             const VkDeviceSize size = (bytes + slack + chunk_size - 1) & ~(VkDeviceSize)(chunk_size - 1);
             ring_create(chunk, size, usage);
+            ++overflow_chunk_count;
         }
         chunk->used = 0;
     }
+    chunk->last_used_frame = frame_number;
     return chunk;
 }
 static VkDeviceAddress vertex_put(const void *data, size_t bytes) {
-    enum { CHUNK_SIZE = 16 << 20, SLACK = 64 };
+    enum { CHUNK_SIZE = 8 << 20, SLACK = 64 };
     Ring *chunk = chunk_advance(&frame->vertex_chunk, bytes, 4, SLACK, CHUNK_SIZE,
                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, "vertex");
     return chunk->address + ring_put(chunk, data, bytes, 4, SLACK);
 }
 static VkDeviceAddress constants_put(const void *data, size_t bytes) {
-    enum { CHUNK_SIZE = 16 << 20 };
+    enum { CHUNK_SIZE = 4 << 20 };
     Ring *chunk = chunk_advance(&frame->constants_chunk, bytes, 256, CONSTANT_RANGE, CHUNK_SIZE,
                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, "constant");
     return chunk->address + ring_put(chunk, data, bytes, 256, CONSTANT_RANGE);
 }
 static VkDeviceSize index_reserve(size_t bytes, VkBuffer *buffer, uint8_t **mapped) {
-    enum { CHUNK_SIZE = 8 << 20 };
+    enum { CHUNK_SIZE = 2 << 20 };
     Ring *chunk = chunk_advance(&frame->index_chunk, bytes, 4, 0, CHUNK_SIZE, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, "index");
     const VkDeviceSize at = ring_put(chunk, NULL, 0, 4, bytes);
+    chunk->used = at + bytes;
+    *buffer = chunk->buffer;
+    *mapped = chunk->mapped + at;
+    return at;
+}
+static VkDeviceSize upload_reserve(size_t bytes, VkBuffer *buffer, uint8_t **mapped) {
+    enum { CHUNK_SIZE = 8 << 20 };
+    if (!frame->upload_chunk) frame->upload_chunk = &frame->upload;
+    Ring *chunk = chunk_advance(&frame->upload_chunk, bytes, 16, 0, CHUNK_SIZE, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, "upload");
+    const VkDeviceSize at = (chunk->used + 15) & ~(VkDeviceSize)15;
     chunk->used = at + bytes;
     *buffer = chunk->buffer;
     *mapped = chunk->mapped + at;
@@ -633,12 +675,6 @@ static VkDeviceSize targets_collect(Frame *completed) {
 static void present_scrub(VkImage image);
 static VkDeviceSize staging_collect(Frame *completed) {
     VkDeviceSize bytes = 0;
-    for (uint32_t i = 0; i < completed->staging_count; ++i) {
-        vkDestroyBuffer(device, completed->staging[i].buffer, NULL);
-        vkFreeMemory(device, completed->staging[i].memory, NULL);
-        bytes += completed->staging[i].bytes;
-    }
-    completed->staging_count = 0;
     for (uint32_t i = 0; i < completed->retired_present_count; ++i) {
         const VkImage old_img = completed->retired_presents[i].image;
         present_scrub(old_img);
@@ -821,20 +857,8 @@ static void texture_fill(Texture *x) {
     x->used = frame_number;
     uint8_t *mapped;
     VkBuffer from;
-    VkDeviceSize offset = 0;
     const uint64_t t0 = clock_ns();
-    Ring *up = &frame->upload;
-    const VkDeviceSize at = (up->used + 15) & ~(VkDeviceSize)15;   /* a multiple of every texel size */
-    if (at + size <= up->size) {
-        from = up->buffer, offset = at, mapped = up->mapped + at;
-        up->used = at + size;
-    } else {
-        if (at + size > frame->upload_wanted) frame->upload_wanted = at + size;
-        buffer_create(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &frame->staging[frame->staging_count].buffer,
-                      &frame->staging[frame->staging_count].memory, &mapped);
-        frame->staging[frame->staging_count].bytes = size;
-        from = frame->staging[frame->staging_count++].buffer;
-    }
+    const VkDeviceSize offset = upload_reserve(size, &from, &mapped);
     const uint64_t t1 = clock_ns();
     if (t->tiling == 13) {
         untile(source, mapped, width, height, pitch, bytes);
@@ -857,7 +881,7 @@ static void textures_check(void) {
     static uint32_t cursor;
     size_t hashed = 0;
     int barrier_done = 0;
-    for (uint32_t n = 0; n < texture_slots && hashed < BUDGET && frame->staging_count < MAX_STAGING; ++n) {
+    for (uint32_t n = 0; n < texture_slots && hashed < BUDGET; ++n) {
         if (cursor >= texture_slots) cursor = 0;
         Texture *x = &textures[cursor++];
         if (!x->image.image) continue;
@@ -907,11 +931,23 @@ static Texture *texture_slot(void) {
      * allocation headroom instead of aborting on VK_ERROR_TOO_MANY_OBJECTS. */
     if (max_memory_allocations > 512 && completed_frame) {
         for (int tries = 0; tries < 4; ++tries) {
-            const uint32_t frame_allocs = frames[0].staging_count + frames[1].staging_count +
+            const uint32_t frame_allocs = overflow_chunk_count +
                                           frames[0].retired_present_count + frames[1].retired_present_count;
             const uint32_t approx_allocs = texture_count + target_count + frame_allocs + 32;
             if (approx_allocs + 256 < max_memory_allocations) break;
             if (!texture_evict(completed_frame)) break;
+        }
+    }
+    /* When VW_NATIVE_TEX_BUDGET_MB is set, softly trim idle textures above texture_soft_budget
+     * with a per-call cap and a thrashing guard if recreations surge. Active/in-flight textures are never evicted. */
+    if (texture_soft_budget && texture_bytes > texture_soft_budget && completed_frame &&
+        frame_number >= texture_trim_backoff_until) {
+        if (textures_created >= texture_trim_created_mark + 32) {
+            texture_trim_backoff_until = frame_number + 300;
+            texture_trim_created_mark = textures_created;
+        } else {
+            for (int tries = 0; tries < 4 && texture_bytes > texture_soft_budget; ++tries)
+                if (!texture_evict(completed_frame)) break;
         }
     }
     if (texture_count == MAX_TEXTURES && (!completed_frame || !texture_evict(completed_frame))) return NULL;
@@ -954,6 +990,7 @@ static void allocate_device_memory(const VkMemoryAllocateInfo *allocate, VkDevic
                     if (&frames[i] == frame) continue;
                     batch += targets_collect(&frames[i]);
                     batch += staging_collect(&frames[i]);
+                    batch += frame_reclaim_idle_chunks(&frames[i], 0);
                 }
                 if (!batch) continue;
             }
@@ -991,7 +1028,7 @@ static uint32_t texture_index(const uint8_t raw[32]) {
     const uint32_t bytes = texture_format(t.format, t.number, &format, &block);
     static int warned;
     Texture *x = NULL;
-    if (!bytes || (t.tiling != 13 && t.tiling != 8) || frame->staging_count == MAX_STAGING || !(x = texture_slot())) {
+    if (!bytes || (t.tiling != 13 && t.tiling != 8) || !(x = texture_slot())) {
         if (warned++ < 8)
             printf("Native: texture %" PRIx64 " %ux%u format %u/%u tiling %u not handled yet%s\n", t.address, t.width,
                    t.height, t.format, t.number, t.tiling, bytes && !x ? " (all textures in use)" : "");
@@ -1823,7 +1860,9 @@ static void render_frame(NativeList *lists) {
     CHECK(vkResetFences(device, 1, &frame->fence));
     targets_collect(frame);
     staging_collect(frame);
-    upload_ring_reset(frame);
+    frame_reclaim_idle_chunks(frame, OVERFLOW_COOLDOWN_FRAMES);
+    frame->upload.used = 0;
+    frame->upload_chunk = &frame->upload;
     /* Offset 0 of the constants (zeros) is what a shader reads when the game bound nothing. */
     vertex_ring.used = index_ring.used = 0;
     frame->constants_chunk = &constants_ring;
@@ -1893,9 +1932,12 @@ static void render_frame(NativeList *lists) {
         printf("Native: renderer drew %.0f and skipped %.0f draws per frame (", drawn_draws / 600.0, skipped_draws / 600.0);
         for (int i = 0; i < SKIP_COUNT; ++i)
             if (skips[i]) printf("%s %.1f, ", skip_names[i], skips[i] / 600.0);
-        printf("); %u targets, %u textures (%" PRIu64 " reloaded, %" PRIu64 " replaced), %u pipelines; replay %.3f ms, GPU wait %.3f ms per frame\n",
-               target_count, texture_count, texture_reloads, texture_evictions, pipeline_count, replay_ns / 600e6, wait_ns / 600e6);
+        printf("); %u targets (%.1f MiB), %u textures (%.1f MiB, %" PRIu64 " reloaded, %" PRIu64 " replaced), rings %.1f MiB (peak %.1f, %u overflow), %u pipelines; replay %.3f ms, GPU wait %.3f ms per frame\n",
+               target_count, (double)target_bytes / (1 << 20), texture_count, (double)texture_bytes / (1 << 20),
+               texture_reloads, texture_evictions, (double)ring_bytes / (1 << 20), (double)ring_peak_bytes / (1 << 20),
+               overflow_chunk_count, pipeline_count, replay_ns / 600e6, wait_ns / 600e6);
         replay_ns = wait_ns = texture_reloads = texture_evictions = 0;
+        texture_trim_created_mark = textures_created;
         /* VW_NATIVE_PEEK=<hex address>: how much of the 256 KiB there is non-zero (debugging aid). */
         const char *peek = getenv("VW_NATIVE_PEEK");
         if (peek) {
@@ -1963,18 +2005,29 @@ static int render_init(uint32_t family) {
     const VkDescriptorSetAllocateInfo bindless_allocate = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .descriptorPool = bindless_pool, .descriptorSetCount = 1, .pSetLayouts = &bindless_layout};
     CHECK(vkAllocateDescriptorSets(device, &bindless_allocate, &bindless_set));
+    VkPhysicalDeviceProperties properties;
+    vkGetPhysicalDeviceProperties(physical, &properties);
+    low_memory_mode = detect_low_memory_mode();
+    const char *tex_budget_env = getenv("VW_NATIVE_TEX_BUDGET_MB");
+    const unsigned long long tex_budget_mb = (tex_budget_env && *tex_budget_env) ? strtoull(tex_budget_env, NULL, 10) : 0;
+    texture_soft_budget = tex_budget_mb ? (VkDeviceSize)tex_budget_mb << 20 : 0;
+    const VkDeviceSize const_init = low_memory_mode ? (4u << 20) : (32u << 20);
+    const VkDeviceSize vertex_init = low_memory_mode ? (8u << 20) : (64u << 20);
+    const VkDeviceSize index_init = low_memory_mode ? (2u << 20) : (16u << 20);
+    const VkDeviceSize upload_init = low_memory_mode ? (8u << 20) : (32u << 20);
     for (int i = 0; i < FRAMES; ++i) {
         Frame *f = &frames[i];
         f->cmd = buffers[i];
         const VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT};
         CHECK(vkCreateFence(device, &fence_info, NULL, &f->fence));
-        ring_create(&f->constants, 32u << 20, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
-        ring_create(&f->vertex, 64u << 20, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+        ring_create(&f->constants, const_init, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+        ring_create(&f->vertex, vertex_init, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
         ring_create(&f->records, MAX_RECORDS * sizeof(Record), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
         ring_create(&f->indirect, MAX_RECORDS * sizeof(VkDrawIndexedIndirectCommand), VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
-        ring_create(&f->index, 16u << 20, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+        ring_create(&f->index, index_init, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+        ring_create(&f->upload, upload_init, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        f->upload_chunk = &f->upload;
         memset(f->constants.mapped, 0, CONSTANT_RANGE);
-        upload_ring_reset(f);
     }
     frame = &frames[0];
     const VkSamplerCreateInfo sampler_info = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
@@ -1995,8 +2048,8 @@ static int render_init(uint32_t family) {
     once_end();
     pipeline_cache_open();
     pipeline_warm_start();
-    VkPhysicalDeviceProperties properties;
-    vkGetPhysicalDeviceProperties(physical, &properties);
-    printf("Native: renderer on %s\n", properties.deviceName);
+    printf("Native: renderer on %s (low_memory=%d, rings=%.1f MiB, tex_budget=%llu MiB)\n",
+           properties.deviceName, low_memory_mode, (double)ring_bytes / (1 << 20),
+           (unsigned long long)(texture_soft_budget >> 20));
     return 1;
 }

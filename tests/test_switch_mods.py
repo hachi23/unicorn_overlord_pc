@@ -281,6 +281,22 @@ class SwitchModTests(unittest.TestCase):
         manifest = json.loads((dest / 'mod.json').read_text(encoding='utf-8'))
         self.assertEqual(manifest['native_env'], {'VW_BATTLE_PREVIEW': '1'})
 
+    def test_custom_mission_import_preserves_patch_and_clears_on_disable(self):
+        import gameplay
+        source = self.root / 'mission' / 'exefs' / 'main.pchtxt'
+        source.parent.mkdir(parents=True)
+        data = f'@nsobid-{gameplay.BUILD}\n@flag offset_shift 0x100\n@enabled\n02774C70 6801\n'.encode()
+        source.write_bytes(data)
+        dest = self.root / 'imported'
+        switch_mods.convert_mod(source.parent.parent, dest)
+        installed, = (dest / 'exefs').rglob('*.pchtxt')
+        self.assertEqual(installed.read_bytes(), data)
+        out = self.root / 'mission_out'
+        mods.build_overlay(self.game, out, [('First', dest)])
+        self.assertEqual(json.loads(mods.TRANSLATED_ENV['VW_GAMEPLAY_FILES']), [str(installed.resolve())])
+        mods.build_overlay(self.game, out, [])
+        self.assertNotIn('VW_GAMEPLAY_FILES', mods.TRANSLATED_ENV)
+
     def test_exefs_only_and_native_env_mods_discovered_and_applied(self):
         game = self.game
         names = mods.game_names(game)

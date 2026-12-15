@@ -1,26 +1,10 @@
-# Unicorn Overlord PC — Beginner's Modding & Switch Mod Guide
+# Unicorn Overlord PC modding guide
 
-Welcome! Whether you just want to **install existing Nintendo Switch mods** in 30 seconds or **build your very first custom mod** from scratch, this guide walks you through every step in plain English.
+This guide covers the PC modding release candidate and its source tree. The published v1.7.0 tools lack the gameplay translator, gameplay JSON and the XML fix described here. The tests used Linux x86-64, CUSA36381 01.04 and the English patch. Back up your saves before changing progression or party data. The loader builds an overlay and applies patches at launch. Disabling a mod leaves changes already saved in your campaign.
 
-> **Your game files are always safe.** The port **never** modifies your original game dump. Every time you launch, it creates a temporary overlay in `out/mod-game-*` and cleans it up when you exit. If a mod ever misbehaves, just uncheck it in the Mod Manager (or delete its folder from `data/mods/`).
+## Part 1 — Installing mods
 
----
-
-## What Can You Accomplish?
-
-| What you want to do | Difficulty | How it works on Unicorn Overlord PC |
-|---|---|---|
-| **Install Switch overhauls & AI mods** (*True Overlord*, *Smart Enemies*, *Unicorn Overlord +*, `melisand.re` Fort/Shop/Mine editors) | Beginner (1 min) | Drop the Switch `.zip` into the **Mod Manager** (or extract to `data/mods/`). Data files are identical to PS4 and merge automatically. |
-| **Install Switch translations & text fixes** (*UnicornOverlordTextFixes*, fan translations) | Beginner (1 min) | Drop into `data/mods/`. Text sheets merge entry-by-entry and Switch fonts auto-convert to PS4 format. |
-| **Use `melisand.re` gameplay tweaks** (*Imperfect Battle Preview*, *Hide Battle Forecast*, *Battle Timer Freeze*) | Beginner (10 sec) | Built directly into the in-game menu (**Insert** or **R3+L2**) — and Switch `melisand.re` bundles auto-activate them too! |
-| **Edit dialogue, skill descriptions, or item names** | Beginner (5 min) | Export text to plain UTF-8 `.json` files, edit in Notepad/VS Code, and launch. |
-| **Replace character portraits, UI icons, or fonts** | Intermediate (10 min) | Convert PS4 `.ftx` → `.dds`, edit in GIMP / Paint.NET / Photoshop / Krita, and convert `.dds` → `.ftx` losslessly. |
-| **Rebalance stats, shops, forts, or battle scripts** | Intermediate | Extract loose `.otm` / `.asb` / `DbReg` files, edit them, and ship only the changed files (no huge CPK repacking needed). |
-| **Write executable code patches** | Advanced | Use shadPS4/GoldHEN XML patches (`data/patches/*.xml`) targeting PS4 x86-64 `eboot.bin`. |
-
----
-
-## Part 1: Installing Mods (No Coding Required)
+Use the `mods/` folder under your active data directory. The examples use `data/mods/`. For a source checkout, set `VW_DATA_DIR` to the absolute path of that `data` folder before running `run.py`, or use `mods/` and `mods.json` in the checkout instead. Replace `path/to/CUSA36381` with your merged game folder. Extract RAR or 7z archives first.
 
 ### Option A — Use the GUI Mod Manager (Recommended)
 
@@ -30,51 +14,50 @@ Open the built-in Mod Manager:
 - **From source:** Run `python3 scripts/mod_manager.py --mods-dir data/mods --config data/mods.json`.
 
 Inside the Mod Manager:
-1. Click **Import Mod (.zip)…** (or **Import Mod Folder…**) and select any PC mod or Nintendo Switch mod (from GameBanana, GitHub, or `melisand.re`).
+1. Click **Import Mod (.zip)…** (or **Import Mod Folder…**) and select a PC or Switch mod (from GameBanana, GitHub, or `melisand.re`).
 2. Toggle mods on or off with **Enable / Disable** (or double-click a mod).
-3. If two mods edit the same file, use **Move Up / Move Down** to set load order — **later mods in the list win**.
-4. Click **Validate** to check for any warnings, then click **Launch Game**!
+3. Use **Move Up / Move Down** to order file replacements. Later files win within a layer. Conflicting gameplay values stop launch.
+4. Click **Validate** to check for any warnings, then click **Launch Game** if available. A standalone manager saves your selections for the next launch.
 
 ### Option B — Manual Drag-and-Drop
 
-Extract any PC mod or Switch mod straight into `data/mods/<Mod Name>/` (or `mods/<Mod Name>/` when running from source). All standard Switch layouts are recognized automatically:
+Extract one mod per folder under `data/mods/<Mod Name>/` (or `mods/<Mod Name>/` when running from source). Examples include
 
 ```text
 data/mods/
-  True Overlord/
+  Example data mod/
     romfs/
       UnicornPatch.CPK
   My Atmosphere Mod/
     atmosphere/contents/010069401ADB8000/romfs/
-      Script/UcBattle.asb
+      Script/Tu_MockBattle.asb
   Melisandre Bundle/
     emulator/contents/010069401ADB8000/my_patch/
       romfs/UnicornPatch.CPK
       exefs/main.pchtxt
 ```
 
-When you start the game, the port automatically:
-- Merges `UnicornPatch.CPK`, `Unicorn.CPK`, and loose folders (`Script/`, `OTM/`, `DbReg/`, `GUI/`, `Chara/`, `CharaImg/`, `Sound/`, etc.) in load order.
-- Converts Switch `.ftx` textures (NVT) to PS4 `.ftx` (GNF) and caches them in `out/switch_textures/`.
-- Caches the merged `UnicornPatch.CPK` in `out/mod_cache/` so subsequent launches are instant.
-- Auto-translates supported Switch `exefs` patches (such as *Imperfect Battle Preview*) to native PS4 hooks.
+### Which Switch mods work?
 
-### Switch Mod Compatibility Matrix
+Compatible game data needs no ARM conversion. The loader merges files from CPK archives and loose folders. It converts Switch NVT textures when a compatible PS4 GNF template is available and logs skipped textures. A file with the right path can still contain incompatible data.
 
-| Switch mod content | Status | Notes |
-|---|---|---|
-| `UnicornPatch.CPK` / `Unicorn.CPK` (partial or full) | **Supported** | Merged cleanly in load order; multiple mods stack |
-| `Unicorn_US/FR/DE/IT/ES.CPK` (text / translations) | **Supported** | Merged into language archives & Western language slots |
-| Loose `Script/*.asb`, `OTM/*.otm`, `DbReg/*`, `GUI/*.mbs`, `NodeNetworkData/*.nnd`, `Sound/*` | **Supported** | Binary formats are identical between Switch and PS4 |
-| Switch `.ftx` textures (NVT `.texI` / `.texM`) | **Auto-converted** | Converted to PS4 GNF when a PS4 template exists; otherwise safely skipped |
-| `melisand.re` *Imperfect Battle Preview*, *Hide Battle Forecast*, *Battle Timer Freeze* | **Built-in & Auto-translated** | Also toggleable live in the in-game menu (**Insert / R3+L2**) |
-| Other `exefs/*.ips` / `.pchtxt` and `cheats/*.txt` | **Not runnable directly** | Target Switch ARM64 instructions; detected and logged while any `romfs/` files in the same mod still apply |
+For executable patches, the loader recognizes selected Switch US 1.05 exports (build `C841FFE2717FF03A13990480C51DA73F091C04FA`). It maps known fields to verified CUSA36381 01.04 executables or enables a native gameplay hook. HK 1.05 has a different executable layout. Unknown ARM64 logic needs a separate PC implementation.
 
----
+| Download or export | Result on this PC source tree |
+|---|---|
+| [True Overlord 1.1.2](https://gamebanana.com/mods/725798) | Extract the RAR and import the folder. The launcher applied 1,856 writes including six accessory placement changes. Josef's shield record was checked. |
+| [Smart Enemies 2, 261103](https://gamebanana.com/mods/718970) | ZIP import. The launcher applied 6,894 writes. It preserves PC name pointers where the editor emitted 30 padding words. |
+| [Unicorn Overlord + Lite Overhaul 1.1](https://gamebanana.com/mods/750091) | US archive and Imperfect Preview plus 74 class, 52 skill, seven shop and two fort writes. The class edits include base stamina 9 for Hoplite and Legionnaire. Check fresh units for the effect. |
+| [TextFixes 2.10](https://github.com/ChthonVII/UnicornOverlordTextFixes/releases/tag/uo1.05_mod2.10) and [2.11 source](https://github.com/ChthonVII/UnicornOverlordTextFixes/tree/uo1.05_mod2.11) | Import the release CPK ZIP or use Import for the two loose Uc*.fms sheets in the source ZIP. For manual setup put those sheets in `MsgSheet/`. |
+| [melisand.re](https://melisand.re/) Imperfect Preview, Hide Forecast and Timer Freeze | Recognized exports activate the PC hooks. Choose a single preview mode. |
+| Custom editor exports | Supported fields include gear, unit members, tactics, classes and selected skill and price fields. Coverage for stock, forts and mines is limited to five Handmirror stock locations, two fort slots and the Cornia Corsite Stone record. |
+| [Enemy Scaling](https://gamebanana.com/mods/712410), [Unit Limit Increase](https://gamebanana.com/mods/713033), [Unlimited Battle Start](https://gamebanana.com/mods/713055), [21:9](https://gamebanana.com/mods/501880), six-member units, infinite battle stamina | Tested Switch patches unsupported. Atmosphere cheat codes, save-editor files and editor project JSON also need separate tools or a PC implementation. |
+
+**Read the import warnings and launch log.** An unsupported-only import fails before replacing a working mod. A mixed download can still install usable components. Unsupported fields normally reject the whole patch component. The recognized Lite stamina helper maps to PC base stamina. Normal game modifiers still apply. The loader deduplicates matching IPS32 and PCHTXT exports. Test large overhauls individually on a separate save. Write counts show what reached the PC image. Campaign outcomes, AI decisions and battle effects still need playtesting.
 
 ## Part 2: Creating Your First Mod (Step-by-Step)
 
-All mod-creation commands live in `scripts/mod_tools.py` (or `"Unicorn Overlord.exe" --mod-tools <command> ...` in packaged builds, no Python install needed).
+In the examples, replace `python3 scripts/mod_tools.py` with `"Unicorn Overlord.exe" --mod-tools` on Windows or `./Unicorn-Overlord-x86_64.AppImage --mod-tools` on Linux. The packages include Python.
 
 ### Walkthrough A — Your First Text Mod (5 Minutes)
 
@@ -87,16 +70,15 @@ python3 scripts/mod_tools.py new "My First Text Mod" --mods-dir data/mods --auth
 
 **2. Export the game's text to readable JSON files:**
 ```sh
-python3 scripts/mod_tools.py export-text path/to/CUSA36381 "data/mods/My First Text Mod"
+python3 scripts/mod_tools.py export-text path/to/CUSA36381 vanilla_text
 ```
-This fills `data/mods/My First Text Mod/MsgSheet/` with UTF-8 JSON files (e.g. `UcSysMsg.json`, `UcOption.json`, `UcScriptMsgConv.json`).
+This fills `vanilla_text/MsgSheet/` with UTF-8 JSON files (e.g. `UcSysMsg.json`, `UcOption.json`, `UcScriptMsgConv.json`).
 
 **3. Edit only the lines you want to change:**
-Open a file like `MsgSheet/UcSysMsg.json` in any text editor. Each line maps an ID number to its text:
+Find New Game in the exported `UcSysMsg.json`. Confirm its ID on your version. On the tested dump New Game was 1312 and Continue was 1311. Create `data/mods/My First Text Mod/MsgSheet/UcSysMsg.json` with just the edited entry.
 ```json
 {
-  "0": "New Game",
-  "1": "Continue"
+  "1312": "Start Adventure"
 }
 ```
 > **Tip:** Delete the entries you didn't change so your JSON only contains your edits! That keeps your mod tiny and lets it stack cleanly with other text mods. Keep control codes like `\n`, `#(2)`, and `%.0f` intact.
@@ -105,13 +87,13 @@ Open a file like `MsgSheet/UcSysMsg.json` in any text editor. Each line maps an 
 ```sh
 python3 scripts/mod_tools.py validate "data/mods/My First Text Mod" --game path/to/CUSA36381
 ```
-Launch the game — your edited text appears immediately!
+Check the title screen in the active language. JSON merges by entry. A loose FMS or a sheet inside a CPK replaces a whole sheet. Loose sheets load after archive edits.
 
 ---
 
 ### Walkthrough B — Your First Texture / Portrait / UI Mod (10 Minutes)
 
-Want to edit a character portrait, HUD icon, or font? Unicorn Overlord stores textures in PS4 `.ftx` (GNF tile mode 13) format. Our tools convert `.ftx` to standard `.dds` (lossless, no quality loss) so you can edit it in **GIMP**, **Paint.NET**, **Photoshop** (Intel Texture Works / NVIDIA plugin), or **Krita**.
+Want to edit a character portrait, HUD icon, or font? Unicorn Overlord stores textures in PS4 `.ftx` (GNF tile mode 13) format. Our tools convert `.ftx` to standard `.dds` for supported formats so you can edit it in **GIMP**, **Paint.NET**, **Photoshop** (Intel Texture Works / NVIDIA plugin), or **Krita**.
 
 **1. Find the texture inside the game's archives:**
 ```sh
@@ -135,11 +117,43 @@ python3 scripts/mod_tools.py ftx-to-dds vanilla_extract/CharaImg/CharaImgADL.ftx
 python3 scripts/mod_tools.py dds-to-ftx CharaImgADL.dds vanilla_extract/CharaImg/CharaImgADL.ftx "data/mods/My Portrait Mod/CharaImg/CharaImgADL.ftx"
 ```
 
-Launch the game — your custom texture loads automatically!
+Check the portrait in game. Keep the original dimensions and compression format. Recompressing changed pixels can lose detail.
 
 ---
 
 ### Walkthrough C — Your First Gameplay / Balance Mod
+
+#### Edit gameplay fields with JSON
+
+Run these commands from the checkout to create and check a working example.
+
+```sh
+python3 scripts/mod_tools.py new Josef --mods-dir data/mods --template gameplay
+python3 scripts/mod_tools.py validate data/mods/Josef --game path/to/CUSA36381
+```
+
+The starter writes `data/mods/Josef/gameplay.json`. This edits the shield slot in Josef's starting record. Check a fresh unit initialization because an existing save can retain its own equipment.
+
+```json
+{"version":1,"edits":[{"table":"gear","id":7,"slot":1,"value":671}]}
+```
+
+Use integer row IDs from a matching editor export. Slots are zero-based. These are bounds for the loader. Check that a referenced item, skill or character actually belongs in the selected slot.
+
+| Table | Row IDs | Slots | Value |
+|---|---|---|---|
+| `gear` | 2–1387 | 0–3 | Item ID 0–982 |
+| `default_gear` | 0–55 | 0–2 | Item ID 0–982 |
+| `character`, `tactics` | 1–2099 | 0–5 | Character ID 0–1387 or preset ID 0–202 respectively |
+| `skill`, `level` | 0–73 | 0–7 | Class skill ID 0–468 or unlock level 0–50 respectively |
+| `stat` | 1–73 | 0–9 | Integer 0–999, stored as a float |
+| `stamina` | 1–73 | 0 | Class base stamina 1–9 |
+| `condition` | 0–467 | 0–1 | Condition ID 0–202 |
+| `price` | 1–982 | 0–1 | Integer 0–65535 |
+
+Stat slots in order are HP, physical attack, physical defense, magic attack, magic defense, accuracy, evasion, critical rate, guard rate and initiative. Use 1–32,768 edits with no duplicate fields. Optional top-level `"fixed_accessories": true` enables indexed accessory placement globally. Omit it for normal placement. Conflicting gameplay values across files or an XML write overlapping gameplay data stop launch. Look for `Gameplay:` and `Patches:` in the log.
+
+#### Edit loose binary files
 
 **1. Scaffold a data mod:**
 ```sh
@@ -149,10 +163,10 @@ python3 scripts/mod_tools.py new "My Balance Mod" --mods-dir data/mods --author 
 **2. Browse and extract the files you want to edit** (CRILAYLA compression is automatically decompressed):
 ```sh
 python3 scripts/mod_tools.py list path/to/CUSA36381 --filter "OTM/*.otm" --limit 50
-python3 scripts/mod_tools.py extract path/to/CUSA36381 "Script/UcBattle*.asb" "data/mods/My Balance Mod"
+python3 scripts/mod_tools.py extract path/to/CUSA36381 "Script/Tu_MockBattle.asb" "data/mods/My Balance Mod"
 ```
 
-**3. Edit the extracted files in place.** You do **not** need to repack them into a `.CPK` — leaving them as loose files (`Script/...`, `OTM/...`, `DbReg/...`) makes your mod tiny and compatible with other mods.
+**3. Check the extraction count.** ASB scripts are compiled binaries and require a compatible editor or knowledge of their format. You do **not** need to repack them into a `.CPK` — leaving them as loose files (`Script/...`, `OTM/...`, `DbReg/...`) keeps the download small. Two replacements of the same script still conflict.
 
 **4. Review your changes and validate:**
 ```sh
@@ -192,7 +206,7 @@ Scaffold a ready-to-edit shadPS4/GoldHEN XML patch for PS4 `eboot.bin` (`CUSA363
 ```sh
 python3 scripts/mod_tools.py new-patch "My Code Mod" --patches-dir data/patches --author "YourName"
 ```
-Addresses are PS4 virtual addresses (`0x400000` base + file/vaddr offset). Supported `<Line Type="...">` values: `bytes`, `bytes16`, `bytes32`, `bytes64`, `float32`, `float64`, `utf8`, `utf16`.
+Use trusted patches only. The template contains a commented example. Set the address to `0x400000` plus the PS4 virtual offset. Each line must fit a mapped segment and write 1–4096 bytes. See [XML selection](MODS.md#third-party-patches-shadps4-xml). Supported `<Line Type="...">` values: `bytes`, `bytes16`, `bytes32`, `bytes64`, `float32`, `float64`, `utf8`, `utf16`.
 
 ---
 
@@ -204,18 +218,20 @@ Package your mod into a clean `.zip` (automatically skipping `.git`, `__pycache_
 # For Unicorn Overlord PC players (extract to data/mods/ or import in Mod Manager):
 python3 scripts/mod_tools.py pack "data/mods/My Balance Mod" dist/MyBalanceMod-PC.zip --format pc
 
-# Cross-platform Switch Atmosphere layout (for data/text mods shared with Switch players):
+# Only for files already in Switch format. This arranges folders only.
 python3 scripts/mod_tools.py pack "data/mods/My Balance Mod" dist/MyBalanceMod-Switch.zip --format switch
 ```
 
 ---
+
+Switch packing does not compile JSON sheets, convert GNF textures to NVT or port PC hooks. Use PC packaging for gameplay JSON and native hooks. Inspect ZIP contents and test a clean import before sharing.
 
 ## Internal Game Archive Reference
 
 | Folder inside CPK | File types | What's inside |
 |---|---|---|
 | `Script/` | `.asb` | Compiled game scripts, events, and battle logic |
-| `OTM/` | `.otm` | Object, map, stage, fort, and shop data tables |
+| `OTM/` | `.otm` | Object and map data. Some fort and shop fields live in the executable |
 | `DbReg/` | `.drg` | Core database registries |
 | `NodeNetworkData/` | `.nnd` | Overworld and stage node graphs |
 | `MsgSheet/` | `.fms` (or `.json` in mods) | All dialogue, menus, skills, item names, and UI strings |

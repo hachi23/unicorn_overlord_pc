@@ -28,7 +28,7 @@ sceVideoOut* (gpu/platform/video_out.cpp) -> flip thread: vblank, flip events, p
    prologue (`push rbp; mov rbp, rsp; push reg`) before patching; a mismatch stops the start
    with a `Native:` line naming the entry.
 2. **Shaders.** `native_render_init` translates every vertex and pixel shader in the player's
-   `eboot.bin` into `<user>/native_shaders/<hash>.spv` (about 1.5 s for 1726 shaders) with
+   `eboot.bin` into `<user>/native_shaders/<hash>.spv` (about 1.5 s for 1728 shaders) with
    `ns_convert_all`. A `stamp` file (translator version, eboot size and time) skips it on
    later starts. Converted shaders are game data: **never commit or ship them.**
 3. **Recording** (`src/native_rec.c`, game thread). The hooks append fixed-size commands to the
@@ -84,8 +84,10 @@ sceVideoOut* (gpu/platform/video_out.cpp) -> flip thread: vblank, flip events, p
 ## 3. The shader translator
 
 The game has 1743 shader blobs (1731 unique; 620 VS, 1120 PS, 3 CS); `ns_find_shaders` finds
-1726 VS/PS containers. `e041714c` and `546af9ea` have no container the scan recognises and are
-not translated; nothing seen so far draws with them (the renderer logs a missing shader once).
+1728 VS/PS containers. Two pixel shaders (`e041714c` and `546af9ea`) exceed 64 KiB.
+The scanner includes the declared code length in the search window and verifies the
+footer displacement. The translator supports reciprocal square root and median of three
+floats. Cache version 5 regenerates shaders on the next launch.
 
 The model (`src/native_shader_spirv.c` top comment has the details):
 
@@ -196,8 +198,12 @@ the HK 1.05 title. Performance: the opening at 60 FPS (v1.5.2: 36-54) on the RX 
    0x11) are not drawn; compute shaders other than the fill are not run; render targets are
    assumed RGBA8.
 4. **CPU reads of rendered memory** other than the thumbnail path return nothing.
-5. **Long sessions**: target, texture and pipeline caches are not bounded; textures are checked
-   for new content round robin (64 MiB per frame) and never freed.
+5. **Long sessions & memory**: textures are checked for new content round robin (64 MiB per frame)
+   and idle textures are evicted under allocation pressure (`texture_evict()`) or when the opt-in
+   `VW_NATIVE_TEX_BUDGET_MB` soft cap is enabled. Texture uploads and vertex/constant/index rings
+   spill into fence-owned overflow chunks reclaimed after 120 idle frames; opt-in `VW_LOW_MEMORY=1`
+   starts with smaller per-frame rings (`61.6 MiB` vs `305.6 MiB`). Target and pipeline caches
+   remain bounded by fixed slot limits.
 6. **Recording** runs on the game thread (~0.6 µs per draw); replay could move to its own thread.
 7. Small cleanups found in review: the presenter's `ChooseFormat` falls back to R8G8B8A8 even
    when the surface does not list it; the record layout is defined in two files (a shared
@@ -298,7 +304,7 @@ the analysis scripts read the linked image from `UO_ELF` (`eboot_ghidra.elf`).
 - 2026-11-12: hooks and recorder; replay beside shadPS4 for comparison; then "own" mode (the
   hooks stop calling Gnmx) shared shadPS4's device and beat it (60 vs 36-54 FPS in the opening).
 - 2026-11-13: own GCN → SPIR-V translator (decoder opcode-identical to shadPS4's over 422,968
-  instructions, all 1726 shaders through `spirv-val`); own Vulkan device, presenter and overlay;
+  instructions, all 1728 shaders through `spirv-val`); own Vulkan device, presenter and overlay;
   own GnmDriver, VideoOut and event queues without PM4 emulation; shadPS4 deleted; HK 1.05
   mapped; feature parity checked against v1.5.2; released in v1.6.0 as experimental.
 - Notes of the shadPS4 era (the threaded draw pipeline, readback options) are in git history

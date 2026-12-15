@@ -11,7 +11,7 @@ restart" confirms the one before it: that one reached the game, its menu asked f
 import json
 from pathlib import Path
 
-RESOLUTIONS = ('native', '720p', '900p', '1800p', '4K')
+RESOLUTIONS = ('native', '720p', '900p', '1800p', '4K', '1440p')
 ASPECT_RATIOS = ('16:9', '21:9', '32:9', '16:10')
 # native: the port's own renderer (bin/vwport); shadps4: the shadPS4 edition's game executable,
 # packaged beside it in bin/shadps4/ (run.py picks the one to start).

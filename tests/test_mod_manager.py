@@ -5,6 +5,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 sys.path.insert(0, str(ROOT / 'scripts'))
@@ -60,6 +61,51 @@ class ModManagerModelTests(unittest.TestCase):
         self.model.remove_mod('Alpha')
         self.assertEqual([r['name'] for r in self.model.list_mods()], ['Gamma', 'Beta'])
         self.assertFalse((self.mods_dir / 'Alpha').exists())
+
+    def test_untranslated_patch_alone_has_no_runnable_content(self):
+        patch = self.mods_dir / 'Unknown' / 'exefs' / 'main.pchtxt'
+        patch.parent.mkdir(parents=True)
+        patch.write_text('@nsobid-C841FFE2717FF03A13990480C51DA73F091C04FA\n'
+                         '@enabled\n00000008 AABBCCDD\n@stop\n')
+        result = self.model.validate_mod('Unknown')
+        self.assertEqual(result['stats']['exefs_patches'], 1)
+        self.assertFalse(result['ok'])
+        self.assertIn('untranslated', result['errors'][0])
+
+    def test_failed_mod_replacement_restores_existing_install(self):
+        self._add_dummy_mod('Existing')
+        self._add_dummy_mod('Replacement', b'new')
+        dest = self.mods_dir / 'Existing'
+        rename = Path.rename
+
+        def fail_install(path, target):
+            if target == dest and path.parent.name.startswith('.import-'):
+                raise OSError('simulated storage failure')
+            return rename(path, target)
+
+        with patch.object(Path, 'rename', fail_install):
+            with self.assertRaisesRegex(OSError, 'storage failure'):
+                self.model.import_mod(self.mods_dir / 'Replacement', name='Existing', overwrite=True)
+        self.assertEqual((dest / 'Script' / 'UcBattle.asb').read_bytes(), b'test')
+        self.assertEqual(sorted(p.name for p in self.mods_dir.iterdir()), ['Existing', 'Replacement'])
+
+    def test_unsupported_patch_does_not_replace_working_mod(self):
+        self._add_dummy_mod('Existing')
+        source = self.root / 'Existing.zip'
+        with zipfile.ZipFile(source, 'w') as zf:
+            zf.writestr('exefs/main.pchtxt',
+                        '@nsobid-C841FFE2717FF03A13990480C51DA73F091C04FA\n'
+                        '@enabled\n00000008 AABBCCDD\n@stop\n')
+            zf.writestr('mission_editor_edits.json', '{}')
+        with self.assertRaisesRegex(ValueError, 'untranslated'):
+            self.model.import_mod(source, overwrite=True)
+        target = self.mods_dir / 'Existing' / 'Script' / 'UcBattle.asb'
+        self.assertEqual(target.read_bytes(), b'test')
+        with zipfile.ZipFile(source, 'a') as zf:
+            zf.writestr('romfs/Script/UcBattle.asb', b'mixed')
+        result = self.model.import_mod(source, overwrite=True)
+        self.assertFalse(result['exefs_patches'][0]['translated'])
+        self.assertEqual(target.read_bytes(), b'mixed')
 
     def test_import_switch_exefs_zip_into_manager(self):
         zip_path = self.root / 'ImperfectPreview.zip'

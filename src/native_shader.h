@@ -2,7 +2,7 @@
 /* The native renderer's shader translator: the game's GCN (PS4, Sea Islands) vertex and pixel
  * shaders to SPIR-V for src/native_vk.c, on the player's machine from their own eboot.bin.
  *
- * It covers what Unicorn Overlord's 1726 shaders use (63 instructions, docs/dev/NATIVE_RENDERER.md
+ * It covers what Unicorn Overlord's 1728 shaders use (65 instructions, docs/dev/NATIVE_RENDERER.md
  * "Own shader translator") and fails a shader, by name, on anything else. */
 #ifndef NATIVE_SHADER_H
 #define NATIVE_SHADER_H
@@ -71,11 +71,11 @@ enum {
     X(V_MADMK_F32, NS_VOP2, 32) X(V_MADAK_F32, NS_VOP2, 33) X(V_ADD_I32, NS_VOP2, 37) \
     X(V_CVT_PKRTZ_F16_F32, NS_VOP2, 47) \
     X(V_MOV_B32, NS_VOP1, 1) X(V_CVT_F32_I32, NS_VOP1, 5) X(V_FRACT_F32, NS_VOP1, 32) X(V_FLOOR_F32, NS_VOP1, 36) \
-    X(V_EXP_F32, NS_VOP1, 37) X(V_LOG_F32, NS_VOP1, 39) X(V_RCP_F32, NS_VOP1, 42) X(V_SQRT_F32, NS_VOP1, 51) \
+    X(V_EXP_F32, NS_VOP1, 37) X(V_LOG_F32, NS_VOP1, 39) X(V_RCP_F32, NS_VOP1, 42) X(V_RSQ_F32, NS_VOP1, 46) X(V_SQRT_F32, NS_VOP1, 51) \
     X(V_SIN_F32, NS_VOP1, 53) X(V_COS_F32, NS_VOP1, 54) \
     X(V_CMP_LT_F32, NS_VOPC, 1) X(V_CMP_EQ_F32, NS_VOPC, 2) X(V_CMP_LE_F32, NS_VOPC, 3) X(V_CMP_GT_F32, NS_VOPC, 4) \
     X(V_CMP_LG_F32, NS_VOPC, 5) X(V_CMP_GE_F32, NS_VOPC, 6) \
-    X(V_MAD_F32, NS_VOP3, 321) X(V_FMA_F32, NS_VOP3, 331) X(V_SAD_U32, NS_VOP3, 349) \
+    X(V_MAD_F32, NS_VOP3, 321) X(V_FMA_F32, NS_VOP3, 331) X(V_MED3_F32, NS_VOP3, 343) X(V_SAD_U32, NS_VOP3, 349) \
     X(V_INTERP_P1_F32, NS_VINTRP, 0) X(V_INTERP_P2_F32, NS_VINTRP, 1) \
     X(TBUFFER_LOAD_FORMAT_X, NS_MTBUF, 0) X(TBUFFER_LOAD_FORMAT_XY, NS_MTBUF, 1) \
     X(TBUFFER_LOAD_FORMAT_XYZ, NS_MTBUF, 2) X(TBUFFER_LOAD_FORMAT_XYZW, NS_MTBUF, 3) \

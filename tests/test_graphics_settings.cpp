@@ -28,7 +28,7 @@ int main() {
     assert(G::ParseDisplayMode("borderless") == G::Borderless && G::ParseDisplayMode("bogus") == G::Windowed);
     assert(G::ParseResolution("720p") == 1 && G::ParseResolution("900p") == 2);
     assert(G::ParseResolution("1800p") == 3 && G::ParseResolution("4K") == 4 && G::ParseResolution("8K") == 0);
-    assert(G::ParseResolution("1440p") == 0);  // removed: a vw.ini that still has it starts native
+    assert(G::ParseResolution("1440p") == 5 && G::ResolutionHeights[5] == 1440);
     assert(G::ParseTextLanguage("japanese") == 1 && G::ParseTextLanguage("korean") == 4 &&
            G::ParseTextLanguage("english") == 5 && G::ParseTextLanguage("italian") == 9 &&
            G::ParseTextLanguage("klingon") == 0);

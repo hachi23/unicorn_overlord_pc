@@ -31,7 +31,7 @@ def eboot_segments(elf):
     segments=[]
     for i in range(phnum):
         kind,_,_,vaddr,_,_,memsz,_=struct.unpack_from('<IIQQQQQQ',elf,phoff+i*phentsize)
-        if kind==1: segments.append((vaddr,vaddr+memsz))
+        if kind in (1, 0x61000010): segments.append((vaddr,vaddr+memsz))
     return segments
 
 
@@ -109,12 +109,15 @@ SUPPORTED_EBOOTS={'CUSA36381':('de8e4970ae6ab39278bd61cd7818d7844adf934e1909e135
                                '67c1d56190a242720fa73d5061f5c9f49bfea1763091305da1049c95f207db5e')}
 
 
-def eboot_supported(game):
+def eboot_supported(game, *, gameplay=False):
     """True for the eboot.bin the PC features were made for, False for another build, None when
     the game has no known build or eboot.bin cannot be read."""
     expected=SUPPORTED_EBOOTS.get(game_title_id(game))
     if not expected:
         return None
+    if gameplay:
+        # Exclude the HK executable even with a mismatched param.sfo.
+        expected = (expected[0], expected[2])
     import hashlib
     try:
         return hashlib.sha256((Path(game)/'eboot.bin').read_bytes()).hexdigest() in expected
@@ -150,7 +153,7 @@ def external_patches(directory, app_version, exclude, ids):
     found=[]
     directory=Path(directory)
     for path in sorted(directory.glob('*.xml')) if directory.is_dir() else []:
-        if path.resolve()==Path(exclude).resolve(): continue  # the built-in file (patches/ in a checkout)
+        if exclude and path.resolve()==Path(exclude).resolve(): continue  # the built-in file (patches/ in a checkout)
         try:
             root=ET.parse(path).getroot()
         except ET.ParseError as error:
@@ -186,8 +189,10 @@ def compile_external(selected, segments):
                 data=encode(line)
                 if not any(start<=offset and offset+len(data)<=end for start,end in segments):
                     raise ValueError(f'address {line.get("Address")} is outside the eboot')
+                if not 1 <= len(data) <= 4096:
+                    raise ValueError('expected 1 to 4096 bytes per line')
                 ours.append((offset,data))
-        except ValueError as error:
+        except (ValueError, OverflowError, TypeError, AttributeError, struct.error) as error:
             print(f'Patches: skipped {key}: {error}',file=sys.stderr)
             continue
         writes+=ours
@@ -198,7 +203,7 @@ def compile_external(selected, segments):
 def write_patches(out, writes):
     # G3PATCH2: the patch base, so the loader can rebase pointers the patches write into
     # relocated slots.
-    blob=struct.pack('<8sQQ',b'G3PATCH2',EBOOT_BASE,len(writes))
+    blob=bytearray(struct.pack('<8sQQ',b'G3PATCH2',EBOOT_BASE,len(writes)))
     for offset,data in writes: blob+=struct.pack('<QQ',offset,len(data))+data
     (out/'patches.bin').write_bytes(blob)
 
@@ -228,6 +233,33 @@ def glyph_writes(a):
     return writes
 
 
+def compile_unicorn(args, title):
+    """External patches work even when this title ships no built-in XML."""
+    import gameplay
+    files = json.loads(os.environ.get('VW_GAMEPLAY_FILES', '[]'))
+    version = game_app_version(args.game_dir)
+    if files and version != '01.04':
+        raise ValueError('Switch gameplay translations require CUSA36381 01.04')
+    if not version or not eboot_supported(args.game_dir, gameplay=bool(files)):
+        if files:
+            raise ValueError('Unverified executable. Disable gameplay mods.')
+        print('Patches: unknown game build, external patches skipped')
+        return []
+    selected = []
+    if args.patches_dir:
+        found = external_patches(args.patches_dir, version, None, {title})
+        selected = external_selection(found, args.patches_config)
+    if not files and not selected:
+        return []
+    segments = eboot_segments((args.out/'eboot.elf').read_bytes())
+    data = gameplay.compile_files(files, segments)
+    xml = compile_external(selected, segments)
+    changed = {at+i for at, raw in data for i in range(len(raw))}
+    if any(at+i in changed for at, raw in xml for i in range(len(raw))):
+        raise ValueError('External XML overlaps a Switch gameplay edit. Disable one of the conflicting mods.')
+    return data + xml
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--patches-dir',type=Path,help='third-party patch XML files (shadPS4 format)')
@@ -238,6 +270,11 @@ def main():
     a=p.parse_args()
     title=game_title_id(a.game_dir)
     profile=game_profile(title)
+    if title == 'CUSA36381' and not profile:
+        writes = compile_unicorn(a, title)
+        write_patches(a.out, writes + glyph_writes(a))
+        print(f'Patches: {title}, {len(writes)} gameplay and external writes')
+        return
     if not profile:
         write_patches(a.out,glyph_writes(a))
         print(f'Patches: no patch profile for {title}: none applied')

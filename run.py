@@ -330,6 +330,23 @@ def main():
 
         from patches import (eboot_matches, game_app_version, game_profile, game_title_id,
                              patch_requirements, selected_patches)
+        helper = PORT / 'bin' / ('shader-convert.exe' if WINDOWS else 'shader-convert')
+        if renderer == 'native' and helper.is_file() and not env.get('VW_PROBE'):
+            if graphics['render_resolution'] == '1440p' and 'VW_RENDER_SCALE' not in env:
+                env['VW_RENDER_SCALE'] = '1.333333333'
+                derived.append('VW_RENDER_SCALE')
+            if ('VW_NATIVE_SHADERS' not in env and game_title_id(game) == 'CUSA36381'
+                    and game_app_version(game) == '01.04'):
+                import shader_cache
+                try:
+                    cache = shader_cache.prepare(helper, game, out,
+                        lambda args: LOG.run(args, creationflags=no_console()))
+                    if cache:
+                        env['VW_NATIVE_SHADERS'] = str(cache.resolve())
+                        derived.append('VW_NATIVE_SHADERS')
+                        LOG.write(f'Using verified shader set from {cache}')
+                except OSError as error:
+                    LOG.write(f'Shader helper failed ({error}), using built-in conversion')
         profile = game_profile(game_title_id(game))
         LOG.write(f'Game: {game_title_id(game)} v{game_app_version(game)} · {original_game}')
         support.update(game=game_title_id(game), game_version=game_app_version(game))

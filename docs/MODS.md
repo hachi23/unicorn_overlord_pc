@@ -1,6 +1,6 @@
 # File mods and third-party patches
 
-Both work for every game and are applied by `run.py` at each start. The game folder is never
+The launcher applies file mods and compatible patches at startup. The game folder is never
 changed. For a step-by-step walkthrough of importing Switch mods and creating new mods with
 `scripts/mod_tools.py`, see [MODDING_GUIDE.md](MODDING_GUIDE.md).
 
@@ -76,10 +76,9 @@ mods/
   intact.
 - **Merged archive caching:** the merged `UnicornPatch.CPK` is cached in `out/mod_cache/` and
   reused on subsequent starts until a mod file or load order changes.
-- **Switch `exefs` code patches (`.ips` / `.pchtxt`)**: Nintendo Switch executable patches target
-  ARM64 instructions and cannot run directly on the PS4 x86-64 `eboot.bin`. When a mod contains
-  `exefs/` patches, the log reports them clearly while still converting and applying any `romfs/`
-  files in the same mod.
+- **Switch executable patches** can activate a known PC hook or supply mapped gameplay fields.
+  See the [tested mods and PC gameplay JSON format](MODDING_GUIDE.md#which-switch-mods-work).
+  Unrecognized instructions are skipped. Review warnings on mixed imports.
 - **Standalone converter:** to inspect or pre-convert a Switch mod folder or `.zip` archive into a
   PS4-ready mod folder:
   - From the source: `python3 scripts/switch_mods.py inspect <mod_or_zip>` and
@@ -111,7 +110,7 @@ later one in the order wins.
 - Switch textures (`.ftx`: NVT on the Switch, GNF on the PS4) are converted when a PS4 template
   matches, and otherwise left out so a mod's unconvertible pictures keep the PS4 ones.
 - Switch `exefs` code patches (`.ips`, `.pchtxt`) cannot run directly on the PS4 x86-64 executable
-  (they are detected and reported in the log).
+  (the loader translates recognized components and reports skipped ones).
 - The mod replaces the Traditional and Simplified Chinese text. With the text language
   `japanese` or `korean` neither is read, so the mod has no effect.
 - The Switch story text (`UcScriptMsgConv`) mostly has no line breaks, and the PS4 dialogue
@@ -182,8 +181,7 @@ comes from its `isEnabled` attribute; `patches.json` overrides it:
 
 Supported line types are `bytes`, `bytes16/32/64`, `float32/64`, `utf8` and `utf16`. A patch with
 `mask` lines or an address outside the eboot is skipped entirely, with a warning in the log.
-Third-party patches are applied after the built-in ones (`patches/<game>.xml`); where both write,
-the third-party patch wins.
+For Unicorn Overlord the launcher checks the executable and version even without a built-in XML profile. An overlap with a translated gameplay field stops launch.
 
 ```sh
 VW_PATCHES_DIR=/path VW_PATCHES_CONFIG=/path/patches.json python run.py

@@ -81,6 +81,13 @@ def content_root(folder, names):
     return roots[0] if roots else None
 
 
+NATIVE_VALUES = {
+    'VW_BATTLE_PREVIEW': ('0', '1', '2'),
+    'VW_UNLOCK_TRUE_ZENOIRAN': ('0', '1'),
+    'VW_BATTLE_TIMER_FREEZE': ('0', '1'),
+}
+
+
 def _has_native_env_manifest(folder):
     manifest = Path(folder) / 'mod.json'
     if not manifest.is_file():
@@ -89,12 +96,12 @@ def _has_native_env_manifest(folder):
         meta = json.loads(manifest.read_text(encoding='utf-8'))
     except (OSError, json.JSONDecodeError):
         return False
-    return isinstance(meta.get('native_env'), dict) and bool(meta['native_env'])
+    return isinstance(meta, dict) and isinstance(meta.get('native_env'), dict) and bool(meta['native_env'])
 
 
 def is_mod_folder(folder, names):
     """True if `folder` has game files, Switch exefs patches, or a `mod.json` with `native_env`."""
-    if content_roots(folder, names):
+    if (Path(folder) / 'gameplay.json').is_file() or content_roots(folder, names):
         return True
     if switch_mods.find_switch_layout(folder).exefs_dirs:
         return True
@@ -107,7 +114,8 @@ def discover(root, names):
     root = Path(root)
     if not root.is_dir():
         return []
-    return sorted((p.name for p in root.iterdir() if p.is_dir() and is_mod_folder(p, names)),
+    return sorted((p.name for p in root.iterdir() if p.is_dir()
+                   and not p.name.startswith(('.import-', '.previous-')) and is_mod_folder(p, names)),
                   key=lambda name: (name.casefold(), name))
 
 
@@ -149,6 +157,8 @@ def mod_files(folder, names):
                 top = relative.parts[0].casefold()
                 if top in SYSTEM:
                     raise ValueError(f'Executable/system replacement is unsupported: {source}')
+                if top == 'msgsheet' and (len(relative.parts) != 2 or relative.suffix.casefold() not in ('.json', '.fms')):
+                    continue
                 if top not in names:
                     continue
                 if not source.is_file():
@@ -817,6 +827,8 @@ def build_overlay(game, out, mods, languages=None, text_language=None):
     owners = {}
     slot_sources = language_files(languages, merge.get('slots', {}).values())
     TRANSLATED_ENV.clear()
+    gameplay_paths = []
+    gameplay_seen = set()
     mod_order = [name for name, _ in mods]
     for name, root in mods:
         count = 0
@@ -826,10 +838,24 @@ def build_overlay(game, out, mods, languages=None, text_language=None):
                   f'(ARM64 memory codes — not supported on PS4)', file=sys.stderr)
         exefs_patches = switch_mods.discover_exefs_patches(root)
         seen_exefs_ids = set()
+        custom = Path(root) / 'gameplay.json'
+        gameplay_data = custom.is_file()
+        if gameplay_data:
+            import gameplay
+            changes = gameplay.read_json(custom)
+            gameplay_paths.append(str(custom.resolve()))
+            print(f'Mods: {name}: gameplay.json ({len(changes)} writes)', file=sys.stderr)
         for patch in exefs_patches:
             tr = switch_mods.match_known_exefs(patch)
             if tr:
-                if tr['id'] not in seen_exefs_ids:
+                if tr.get('gameplay'):
+                    gameplay_data = True
+                    signature = tuple(patch.entries)
+                    if signature not in gameplay_seen:
+                        gameplay_paths.append(str(patch.path.resolve()))
+                        gameplay_seen.add(signature)
+                        print(f'Mods: {name}: {switch_mods.component_name(patch)}: {tr["name"]}', file=sys.stderr)
+                elif tr['id'] not in seen_exefs_ids:
                     seen_exefs_ids.add(tr['id'])
                     TRANSLATED_ENV.update(tr['env'])
                     print(f'Mods: {name}: translated Switch exefs patch {patch.path.name} -> '
@@ -844,15 +870,21 @@ def build_overlay(game, out, mods, languages=None, text_language=None):
         if manifest.is_file():
             try:
                 meta = json.loads(manifest.read_text(encoding='utf-8'))
+                if not isinstance(meta, dict):
+                    raise ValueError(f'{name}: expected a mod.json object')
+                for component in meta.get('skipped_switch_patches') or []:
+                    print(f'Mods: {name}: skipped {component}', file=sys.stderr)
                 if isinstance(meta.get('native_env'), dict):
                     for k, v in meta['native_env'].items():
-                        if isinstance(k, str) and isinstance(v, str):
-                            TRANSLATED_ENV[k] = v
-                            has_native_env = True
+                        if v not in NATIVE_VALUES.get(k, ()):
+                            raise ValueError(f'{name}: unsupported native hook or value for {k}')
+                        TRANSLATED_ENV[k] = v
+                        has_native_env = True
             except (OSError, json.JSONDecodeError):
                 pass
-        if not content_roots(root, names) and (exefs_patches or has_native_env):
-            print(f'Mods: {name}: 0 files', file=sys.stderr)
+        if not content_roots(root, names) and (exefs_patches or has_native_env or gameplay_data):
+            if not gameplay_data:
+                print(f'Mods: {name}: 0 files', file=sys.stderr)
             continue
         for relative, source in mod_files(root, names):
             top = relative.name.casefold() if len(relative.parts) == 1 else None
@@ -884,6 +916,8 @@ def build_overlay(game, out, mods, languages=None, text_language=None):
             replacements.append((relative, source))
             count += 1
         print(f'Mods: {name}: {count} files', file=sys.stderr)
+    if gameplay_paths:
+        TRANSLATED_ENV['VW_GAMEPLAY_FILES'] = json.dumps(gameplay_paths)
     # Only the chosen language's slot: a view makes the start prepare the game image again.
     # 'auto' (the game's default) is English with the fan English patch: Chinese mode would show
     # its text in the Chinese fonts, and chapter title cards as one box (#49).
@@ -969,6 +1003,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('game', type=Path)
     parser.add_argument('--out', required=True, type=Path)
+    parser.add_argument('--android-pack', type=Path, help='Export the merged CPK changes for Android')
     parser.add_argument('--mods-dir', required=True, type=Path)
     parser.add_argument('--config', type=Path)
     parser.add_argument('--enabled', choices=('0', '1'), default='1')
@@ -991,12 +1026,30 @@ def main():
             layers.append((legacy.name, legacy))
         # A directly selected loose overlay is also accepted.
         names = game_names(args.game)
-        if args.mods_dir.is_dir() and any(e.name.casefold() in names for e in args.mods_dir.iterdir()):
+        # Accept the extracted mod itself as --mods-dir. Do not unwrap named
+        # subfolders here because that would bypass their disabled state.
+        if args.mods_dir.is_dir() and any(e.name.casefold() in names or
+                (e.name.casefold() in ('romfs', 'exefs') and e.is_dir())
+                for e in args.mods_dir.iterdir()):
             layers.append((args.mods_dir.name, args.mods_dir))
         else:
             for name in selected(args.mods_dir, args.config, names):
                 layers.append((name, args.mods_dir / name))
-    result_dir = build_overlay(args.game, args.out, layers, args.languages_dir, args.text_language)
+    # Android uses the installed language. Leave out the extra Western slot that
+    # the desktop launcher generates automatically from the unmodified game.
+    language = args.text_language or ('game' if args.android_pack else '')
+    result_dir = build_overlay(args.game, args.out, layers, args.languages_dir, language)
+    if args.android_pack:
+        import android_mod_pack
+        try:
+            if TRANSLATED_ENV:
+                raise ValueError('Disable gameplay hooks and mission patches before exporting data mods')
+            android_mod_pack.export(args.game, result_dir, args.android_pack)
+            print(args.android_pack)
+        finally:
+            if not Path(result_dir).samefile(args.game):
+                shutil.rmtree(result_dir)
+        return
     env_file = Path(args.out) / 'mod_env.json'
     if TRANSLATED_ENV:
         Path(args.out).mkdir(parents=True, exist_ok=True)

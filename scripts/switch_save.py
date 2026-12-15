@@ -4,7 +4,7 @@
 UCSAVEFILE.DATA and puts it in a save slot.
 
 Both files are the game's save struct as it is in memory, with the same "UCSD" header and
-layout version (0x1C50D5). The Switch build lays out a few arrays differently; everything else
+layout version (0x1C50D5). The Switch build lays out a few arrays differently; apart from name hashes (#132), the rest
 is the same bytes, moved. Found by comparing the two builds' save init code (PS4 v01.04
 0x24cf59, Switch 1.05 0x2c8854) and checked on a real Switch save (docs/dev/SWITCH_SAVES.md):
 
@@ -15,7 +15,8 @@ is the same bytes, moved. Found by comparing the two builds' save init code (PS4
   (only the low 20 and 8 bits are used).
 - The Switch pads its arrays more: the rest of the file is 0x20E0-0x2CF0 bytes later there.
 
-usage: switch_save.py <Switch save folder or file> <user folder (data/user)> [slot]
+usage: switch_save.py --repair <user folder> <slot>
+       switch_save.py <Switch save folder or file> <user folder (data/user)> [slot]
 A folder imports UCSAVEFILE00_AUTOSAVE.DAT to slot 0 (Auto) and UCSAVEFILE0n.DAT to slot n;
 a single file goes to the slot given. A UCGLOBALDATA.DAT next to the saves brings the clear
 record (True Zenoiran at New Game, issue #110) and the Library. Close the game first. The saves are backed up first
@@ -24,7 +25,10 @@ record (True Zenoiran at New Game, issue #110) and the Library. Close the game f
 import re
 import struct
 import sys
+import tempfile
 from pathlib import Path
+
+import switch_names
 
 PS4_SIZE, SWITCH_SIZE = 0x4DF720, 0x4E2410
 MAGIC, VERSION = b'UCSD', 0x1C50D5
@@ -50,7 +54,7 @@ def is_switch_save(data):
     return len(data) == SWITCH_SIZE and data[4:8] == MAGIC and struct.unpack_from('<I', data, 8)[0] == VERSION
 
 
-def convert(switch):
+def convert(switch, keys=None):
     """The PS4 save for a Switch save (bytes)."""
     if not is_switch_save(switch):
         raise ValueError('not a Switch Unicorn Overlord save (expected %d bytes with a UCSD header)' % SWITCH_SIZE)
@@ -71,6 +75,7 @@ def convert(switch):
         if any(v & ~mask for v in values):
             raise ValueError('table at 0x%X has values the PS4 save cannot hold' % s)
         struct.pack_into('<%dI' % count, ps4, p, *values)
+    switch_names.translate(ps4, switch_names.dictionary() if keys is None else keys, switch)
     return bytes(ps4)
 
 
@@ -164,7 +169,7 @@ def switch_files(source):
     return sorted(found.items())
 
 
-def import_all(source, user_dir, slot=None):
+def import_all(source, user_dir, slot=None, eboot=None):
     """Converts and imports the Switch saves at `source`; returns [(slot, Switch file)]."""
     files = switch_files(source)
     if not files:
@@ -173,7 +178,8 @@ def import_all(source, user_dir, slot=None):
         files = [(slot, files[0][1])]
     if any(s is None for s, _ in files):
         raise ValueError('give the slot for %s' % files[0][1].name)
-    converted = [(s, path, convert(path.read_bytes())) for s, path in files]  # all, before writing
+    keys = switch_names.dictionary(eboot or Path(user_dir).resolve().parent / 'out' / 'eboot.elf')
+    converted = [(s, path, convert(path.read_bytes(), keys)) for s, path in files]  # all, before writing
     records = switch_global(source)
     if not title_dir(user_dir).joinpath('GLOBALDATA', 'UCGLOBALDATA.DAT').is_file():
         raise NoGlobalData('Start the game once and reach the title screen first: '
@@ -187,12 +193,44 @@ def import_all(source, user_dir, slot=None):
     return [(s, path) for s, path, _ in converted]
 
 
+def repair(user_dir, slot, eboot=None):
+    """Repair a previously imported slot without resetting subsequent progress."""
+    from save_backup import backup
+    if not 0 <= slot < SLOTS:
+        raise ValueError('slot must be 0..99')
+    path = title_dir(user_dir) / f'SAVEDATA{slot}' / 'UCSAVEFILE.DATA'
+    data = bytearray(path.read_bytes())
+    if len(data) != PS4_SIZE or struct.unpack_from('<4sII', data, 4) != (MAGIC, VERSION, PS4_SIZE):
+        raise ValueError(f'{path}: unexpected PS4 save header or size')
+    eboot_path = Path(eboot) if eboot else Path(user_dir).resolve().parent / 'out' / 'eboot.elf'
+    if not eboot_path.is_file():
+        print(f'Warning: {eboot_path} not found; using reduced built-in name dictionary', file=sys.stderr)
+    keys = switch_names.dictionary(eboot_path)
+    count = switch_names.translate(data, keys)
+    if count:
+        backup(user_dir)
+        f = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+        temp = Path(f.name)
+        try:
+            with f:
+                f.write(data)
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+    return count
+
+
 def main(argv):
     if len(argv) not in (3, 4):
         raise SystemExit(__doc__)
     try:
+        if argv[1] == '--repair':
+            if len(argv) != 4:
+                raise SystemExit(__doc__)
+            print('Name keys updated:', repair(argv[2], int(argv[3])))
+            return
         done = import_all(argv[1], argv[2], int(argv[3]) if len(argv) == 4 else None)
-    except ValueError as error:
+    except (ValueError, OSError) as error:
         raise SystemExit(str(error))
     for slot, path in done:
         print('slot %d%s: %s' % (slot, ' (Auto)' if slot == 0 else '', path))

@@ -16,6 +16,7 @@ CLI:
   python3 scripts/switch_mods.py convert <mod folder or .zip> <out folder> [--game <ps4 game dir>]
 """
 import argparse
+import hashlib
 from dataclasses import dataclass, field
 import json
 import os
@@ -29,6 +30,7 @@ import tempfile
 import zipfile
 
 import cpk
+import gameplay
 import ftx
 
 # Known Nintendo Switch Title IDs for Unicorn Overlord (uppercase).
@@ -296,6 +298,8 @@ def parse_ips(data, path=Path('unknown.ips')):
                 raise ValueError(f'{path.name}: truncated IPS payload at byte {pos}')
             entries.append((offset, data[pos:pos + length]))
             pos += length
+    if not data.startswith(eof_marker, pos):
+        raise ValueError(f'{path.name}: missing IPS end marker')
     return SwitchCodePatch(
         path=Path(path),
         fmt=fmt,
@@ -310,7 +314,7 @@ def parse_pchtxt(text, path=Path('unknown.pchtxt')):
     """Parse an Atmosphere/IPS Switch .pchtxt patch file."""
     build_id = ''
     offset_shift = 0
-    enabled = False
+    enabled = True
     entries = []
     comments = []
     for raw_line in text.splitlines():
@@ -331,11 +335,12 @@ def parse_pchtxt(text, path=Path('unknown.pchtxt')):
             continue
         if line.startswith('@flag'):
             parts = line.split()
-            if len(parts) >= 3 and parts[1].lower() == 'offset_shift':
-                try:
-                    offset_shift = int(parts[2], 0)
-                except ValueError:
-                    pass
+            if len(parts) != 3 or parts[1].lower() != 'offset_shift':
+                raise ValueError(f'Unsupported patch flag {line}')
+            try:
+                offset_shift = int(parts[2], 0)
+            except ValueError as exc:
+                raise ValueError("Invalid offset shift") from exc
             continue
         if line == '@enabled':
             enabled = True
@@ -346,15 +351,19 @@ def parse_pchtxt(text, path=Path('unknown.pchtxt')):
         if line == '@stop':
             break
         if line.startswith('@'):
+            raise ValueError(f'Unsupported patch directive {line}')
+        if not enabled:
             continue
         parts = line.split()
         if len(parts) >= 2:
             try:
                 offset = int(parts[0], 16)
                 payload = bytes.fromhex(''.join(parts[1:]))
-            except ValueError:
-                continue
+            except ValueError as exc:
+                raise ValueError("Invalid patch entry") from exc
             entries.append((offset + offset_shift, payload))
+        else:
+            raise ValueError("Incomplete patch entry")
     return SwitchCodePatch(
         path=Path(path),
         fmt='pchtxt',
@@ -382,10 +391,35 @@ KNOWN_EXEFS_TRANSLATIONS = (
 )
 
 
+# Friendly names only. Recognition uses the fields and values, including custom edits.
+MISSION_MODS = {
+    'facf4630d4241af77aa94ee16c7ecaabac71d5cd6ea53e16c91cb7ac5293ad8f':
+        ('true_overlord', 'True Overlord 1.1.2'),
+    'b919683b453cfa989874f20897489e561a4594633c1729164123b4531c7237a9':
+        ('smart_enemies', 'Smart Enemies 2 (261103)'),
+}
+
+
 def match_known_exefs(patch):
     """If `patch` (SwitchCodePatch) matches a known Switch exefs mod with a native PS4 hook,
     return its translation descriptor dict; otherwise None."""
-    entry_map = {off: data for off, data in patch.entries}
+    if not patch.enabled or patch.build_id.upper() != gameplay.BUILD:
+        return None
+    entry_map = dict(patch.entries)
+    if patch.entries == [(0x269840, bytes.fromhex('1F2003D5'))]:
+        return dict(id='battle_timer_freeze', name='Battle Timer Freeze', env={'VW_BATTLE_TIMER_FREEZE': '1'})
+    hidden = (0x52D050, 0x52D214, 0x52D314, 0x52D3B4, 0x52DA84, 0x52DB28, 0x52E2B0, 0x52E30C)
+    if patch.entries == [(key, bytes.fromhex('08BD40F9')) for key in hidden]:
+        return dict(id='hide_forecast', name='Hide Battle Forecast', env={'VW_BATTLE_PREVIEW': '2'})
+    try:
+        writes = gameplay.translate(patch)
+    except ValueError:
+        pass
+    else:
+        digest = hashlib.sha256(patch.path.read_bytes()).hexdigest() if patch.path.is_file() else ''
+        key, name = MISSION_MODS.get(digest, ('gameplay', 'Custom gameplay'))
+        label = f'{name} ({len(writes)} writes)'
+        return dict(id=key, name=label, gameplay=True, env={})
     for spec in KNOWN_EXEFS_TRANSLATIONS:
         if patch.build_id.upper() != spec['build_id']:
             continue
@@ -396,6 +430,19 @@ def match_known_exefs(patch):
                 'env': dict(spec['env']),
             }
     return None
+
+
+def read_patch(path):
+    if path.suffix.casefold() == '.ips':
+        return parse_ips(path.read_bytes(), path)
+    return parse_pchtxt(path.read_text(encoding='utf-8-sig', errors='replace'), path)
+
+
+def component_name(patch):
+    parent = patch.path.parent
+    if parent.name.lower() == 'exefs':
+        parent = parent.parent
+    return f'{parent.name}/{patch.path.name}'
 
 
 def discover_exefs_patches(folder):
@@ -415,12 +462,10 @@ def discover_exefs_patches(folder):
             seen.add(resolved)
             suffix = entry.suffix.casefold()
             try:
-                if suffix == '.ips':
-                    patches.append(parse_ips(entry.read_bytes(), entry))
-                elif suffix == '.pchtxt':
-                    patches.append(parse_pchtxt(entry.read_text(encoding='utf-8', errors='replace'), entry))
+                if suffix in ('.ips', '.pchtxt'):
+                    patches.append(read_patch(entry))
             except (OSError, ValueError):
-                continue
+                patches.append(SwitchCodePatch(entry, 'invalid', '', enabled=False))
     return patches
 
 
@@ -528,7 +573,7 @@ def inspect_mod(source):
         'cheat_files': [p.name for p in layout.cheat_files],
         'exefs_patches': [
             {
-                'file': p.path.name,
+                'file': component_name(p),
                 'format': p.fmt,
                 'build_id': p.build_id,
                 'entries': len(p.entries),
@@ -637,18 +682,31 @@ def convert_mod(source, dest, game_dir=None):
     exefs_patches = discover_exefs_patches(source)
     native_env = {}
     exefs_summary = []
+    saved = set()
     for p in exefs_patches:
         tr = match_known_exefs(p)
+        if tr and tr.get('gameplay'):
+            # Dual-platform bundles supply the same records as both IPS and text.
+            signature = tuple(p.entries)
+            if signature not in saved:
+                target = dest / 'exefs' / f'{len(saved)}-{p.path.parent.parent.name}'
+                target.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(p.path, target / p.path.name)
+                saved.add(signature)
         if tr:
             native_env.update(tr['env'])
         exefs_summary.append({
-            'file': p.path.name,
+            'file': component_name(p),
             'format': p.fmt,
             'build_id': p.build_id,
             'entries': len(p.entries),
             'translated': tr,
         })
-    if native_env:
+    skipped = [ep['file'] for ep in exefs_summary if not ep['translated']]
+    # Partial components keep their source patch. Its warning is recomputed
+    # during validation and launch, including after a PC pack round trip.
+    skipped.extend(path.name for path in layout.cheat_files)
+    if native_env or skipped:
         manifest_path = dest / 'mod.json'
         manifest = {}
         if manifest_path.is_file():
@@ -656,8 +714,13 @@ def convert_mod(source, dest, game_dir=None):
                 manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
             except (OSError, json.JSONDecodeError):
                 manifest = {}
+        if not isinstance(manifest, dict) or not isinstance(manifest.get('native_env', {}), dict):
+            raise ValueError('Expected a mod.json object with optional native_env object')
         manifest.setdefault('name', dest.name)
-        manifest['native_env'] = {**manifest.get('native_env', {}), **native_env}
+        if native_env:
+            manifest['native_env'] = {**manifest.get('native_env', {}), **native_env}
+        if skipped:
+            manifest['skipped_switch_patches'] = skipped
         manifest_path.write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
     return {
         'dest': str(dest),

@@ -57,7 +57,11 @@ static void reset_state(void) {
     shown_seq = 0;
     present_pending = -1;
     targets_created = textures_created = 0;
-    texture_bytes = target_bytes = 0;
+    texture_bytes = target_bytes = ring_bytes = ring_peak_bytes = 0;
+    overflow_chunk_count = 0;
+    low_memory_mode = 0;
+    texture_soft_budget = 0;
+    texture_trim_backoff_until = texture_trim_created_mark = 0;
     frame_number = completed_frame = texture_reloads = texture_evictions = skipped_draws = drawn_draws = 0;
     available = freed = 0;
     waits = destroyed_images = destroyed_buffers = buffers_created = images_created = 0;
@@ -229,10 +233,13 @@ static void test_pressure(void) {
     Target *old = &targets[0];
     *old = (Target){.image = test_image(3, 20)};
     frames[9 % FRAMES].retired_targets = old;
-    frames[9 % FRAMES].staging_count = 1;
-    frames[9 % FRAMES].staging[0].buffer = (VkBuffer)(uintptr_t)5;
-    frames[9 % FRAMES].staging[0].memory = (VkDeviceMemory)(uintptr_t)5;
-    frames[9 % FRAMES].staging[0].bytes = 5;
+    Ring *spill = calloc(1, sizeof(*spill));
+    spill->buffer = (VkBuffer)(uintptr_t)5;
+    spill->memory = (VkDeviceMemory)(uintptr_t)5;
+    spill->size = 5;
+    frames[9 % FRAMES].upload.next = spill;
+    ring_bytes = 5;
+    overflow_chunk_count = 1;
     target_count = 1;
     target_bytes = 20;
 
@@ -244,13 +251,13 @@ static void test_pressure(void) {
     assert(map_get(&texture_map, textures[0].address) == 0);
     assert(map_get(&texture_map, textures[2].address) == 3);
 
-    /* Needs 35 bytes: waits on frame 9, reclaims retired target (20) + staging (5) + texture[1] (10). */
+    /* Needs 35 bytes: waits on frame 9, reclaims retired target (20) + upload overflow (5) + texture[1] (10). */
     info.allocationSize = 35;
     allocate_device_memory(&info, &memory, "image");
     assert(freed == 45 && destroyed_images == 3 && destroyed_buffers == 1 && waits == 1);
     assert(completed_frame == 9);
     assert(target_count == 0 && !target_bytes && free_targets == old);
-    assert(frames[9 % FRAMES].staging_count == 0);
+    assert(frames[9 % FRAMES].upload.next == NULL && overflow_chunk_count == 0 && ring_bytes == 0);
     assert(texture_count == 1 && texture_bytes == 10 && textures[2].image.image);
     assert(map_get(&texture_map, textures[2].address) == 3);
 }
@@ -704,6 +711,78 @@ static void test_nvidia_allocation_headroom_and_stale_rt_guard(void) {
     assert(blend_factor(15) == VK_BLEND_FACTOR_SRC1_COLOR);
 }
 
+static void test_upload_overflow_chunks_and_cooldown_reclaim(void) {
+    reset_state();
+    memory_properties = (VkPhysicalDeviceMemoryProperties){
+        .memoryTypeCount = 1,
+        .memoryTypes = {{.propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT}},
+    };
+    static uint8_t base_mem[1024];
+    static uint8_t overflow_mem[8 << 20];
+    mapped_buffer = overflow_mem;
+    available = 64u << 20;
+    frame_number = 10;
+    frame = &frames[0];
+    frame->upload = (Ring){.buffer = (VkBuffer)(uintptr_t)1, .mapped = base_mem, .size = sizeof(base_mem), .used = 0};
+    frame->upload_chunk = &frame->upload;
+
+    /* Spill well past the old MAX_STAGING=256 limit (320 uploads of 4 KiB each = 1.25 MiB). */
+    for (uint32_t i = 0; i < 320; ++i) {
+        VkBuffer buf = VK_NULL_HANDLE;
+        uint8_t *dst = NULL;
+        const VkDeviceSize off = upload_reserve(4096, &buf, &dst);
+        assert(buf != VK_NULL_HANDLE && dst != NULL);
+        dst[0] = (uint8_t)(i & 0xff);
+        dst[4095] = (uint8_t)((i ^ 0x5a) & 0xff);
+        (void)off;
+    }
+    assert(overflow_chunk_count == 1);
+    assert(frame->upload.next != NULL);
+    assert(ring_bytes == (8u << 20));
+    assert(ring_peak_bytes == (8u << 20));
+    assert(frame->upload.next->last_used_frame == 10);
+
+    /* Before OVERFLOW_COOLDOWN_FRAMES elapses, idle overflow chunks must NOT be freed (no thrashing). */
+    frame_number = 10 + OVERFLOW_COOLDOWN_FRAMES - 1;
+    assert(frame_reclaim_idle_chunks(frame, OVERFLOW_COOLDOWN_FRAMES) == 0);
+    assert(overflow_chunk_count == 1 && frame->upload.next != NULL);
+
+    /* Once cooldown elapses, idle overflow chunks are cleanly reclaimed after fence wait. */
+    frame_number = 10 + OVERFLOW_COOLDOWN_FRAMES;
+    const VkDeviceSize reclaimed = frame_reclaim_idle_chunks(frame, OVERFLOW_COOLDOWN_FRAMES);
+    assert(reclaimed == (8u << 20));
+    assert(overflow_chunk_count == 0 && frame->upload.next == NULL && ring_bytes == 0);
+}
+
+static void test_texture_soft_budget_and_thrash_guard(void) {
+    reset_state();
+    frame_number = 50;
+    completed_frame = 48;
+    texture_soft_budget = 100;
+    texture_slots = texture_count = 8;
+    texture_bytes = 200;
+    /* Textures 0..5 are idle (used <= 48), textures 6..7 are active/in-flight (used >= 49). */
+    for (uint32_t i = 0; i < 8; ++i) {
+        textures[i] = (Texture){.address = 0x2000 + i * 0x100, .used = i < 6 ? 40 + i : 49 + (i - 6),
+                                .image = test_image(i + 1, 25)};
+        map_set(&texture_map, textures[i].address, i + 1);
+    }
+    /* One texture_slot() call evicts at most 4 idle textures (200 -> 100), leaving active textures untouched. */
+    Texture *slot = texture_slot();
+    assert(slot != NULL);
+    assert(texture_count == 4 && texture_bytes == 100);
+    assert(textures[6].image.image && textures[7].image.image);
+
+    /* Push bytes over budget again and simulate a recreation surge: thrash guard must back off trimming. */
+    texture_bytes = 150;
+    textures_created = 40;
+    texture_trim_created_mark = 0;
+    const uint64_t evictions_before = texture_evictions;
+    (void)texture_slot();
+    assert(texture_evictions == evictions_before);
+    assert(texture_trim_backoff_until == frame_number + 300);
+}
+
 int main(void) {
     test_pressure();
     test_superseded_texture_and_pitch_identity();
@@ -719,6 +798,8 @@ int main(void) {
     test_small_texture_hash_and_constants_unbind_and_topology();
     test_present_resize_retires_old_image_without_leaking();
     test_nvidia_allocation_headroom_and_stale_rt_guard();
+    test_upload_overflow_chunks_and_cooldown_reclaim();
+    test_texture_soft_budget_and_thrash_guard();
     puts("Native renderer memory tests passed");
     return 0;
 }

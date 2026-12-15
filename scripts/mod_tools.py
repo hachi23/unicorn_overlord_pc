@@ -115,7 +115,7 @@ def cmd_new_patch(name, patches_dir, author='', app_ver='01.04', title_id='CUSA3
         f'  <TitleID><ID>{title_id}</ID></TitleID>\n'
         f'  <Metadata Title="Unicorn Overlord" Name="{name}" Author="{author or "YourName"}"\n'
         f'            AppVer="{app_ver}" AppElf="eboot.bin" isEnabled="true">\n'
-        '    <!-- Addresses are PS4 virtual addresses (eboot base 0x400000 + file/vaddr offset).\n'
+        '    <!-- Addresses are PS4 virtual addresses (eboot base 0x400000 + virtual offset).\n'
         '         Supported Line Type values: bytes, bytes16, bytes32, bytes64, float32, float64, utf8, utf16. -->\n'
         '    <PatchList>\n'
         '      <!-- Example: <Line Type="bytes" Address="0x009ADEDF" Value="05"/> -->\n'
@@ -158,11 +158,15 @@ def cmd_new(name, mods_dir, author='', description='', version='0.1.0', template
     dest.mkdir(parents=True)
 
     dirs_by_template = {
+        'gameplay': (),
         'basic': ('Script', 'MsgSheet'),
         'text': ('MsgSheet',),
         'data': ('Script', 'OTM', 'DbReg'),
         'full': ('Script', 'OTM', 'DbReg', 'GUI', 'MsgSheet', 'CharaImg'),
     }
+    if template == 'gameplay':
+        example = {'version': 1, 'edits': [{'table': 'gear', 'id': 7, 'slot': 1, 'value': 671}]}
+        (dest / 'gameplay.json').write_text(json.dumps(example, indent=2) + '\n', encoding='utf-8')
     for sub in dirs_by_template[template]:
         (dest / sub).mkdir(exist_ok=True)
 
@@ -229,34 +233,91 @@ def cmd_import(source, mods_dir, name=None, game_dir=None, overwrite=False):
     if not source.exists():
         raise ValueError(f'Mod source not found: {source}')
     mod_name = name or (source.stem if source.is_file() else source.name)
-    if not mod_name or '/' in mod_name or '\\' in mod_name or mod_name in ('.', '..'):
+    if not mod_name or mod_name.startswith(('.import-', '.previous-')) or '/' in mod_name or '\\' in mod_name or mod_name in ('.', '..'):
         raise ValueError(f'Invalid mod name: {mod_name!r}')
     dest = Path(mods_dir) / mod_name
-    if dest.exists():
-        if not overwrite:
-            raise ValueError(f'Destination already exists (use --overwrite): {dest}')
-        shutil.rmtree(dest)
-
-    info = switch_mods.inspect_mod(source)
-    if info['is_switch_layout']:
-        res = switch_mods.convert_mod(source, dest, game_dir=game_dir)
-        res['kind'] = 'switch'
+    if dest.exists() and not overwrite:
+        raise ValueError(f'Destination already exists (use --overwrite): {dest}')
+    if dest.is_symlink() or (dest.exists() and not dest.is_dir()):
+        raise ValueError(f'Expected a mod directory: {dest}')
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if source.is_dir() and source.resolve() in (dest.parent.resolve(), *dest.parent.resolve().parents):
+        raise ValueError('The source cannot contain the mods directory.')
+    with tempfile.TemporaryDirectory(dir=dest.parent, prefix='.import-') as tmp:
+        staged = Path(tmp) / mod_name
+        res = _stage_mod(source, staged, game_dir)
+        report = cmd_validate(staged, game_dir)
+        if not report['ok']:
+            raise ValueError('; '.join(report['errors']))
+        res['warnings'] = report['warnings']
+        _publish_mod(staged, dest)
+        res['dest'] = str(dest)
         return res
 
-    # PC / generic mod folder or .zip
+
+def _publish_mod(staged, dest):
+    if not dest.exists():
+        staged.rename(dest)
+        return
+    # Keep the backup outside the staging cleanup in case rollback fails.
+    backup = Path(tempfile.mkdtemp(dir=dest.parent, prefix='.previous-'))
+    previous = backup / dest.name
+    try:
+        dest.rename(previous)
+        try:
+            staged.rename(dest)
+        except OSError:
+            previous.rename(dest)
+            raise
+        shutil.rmtree(previous, ignore_errors=True)
+    finally:
+        if not previous.exists():
+            try:
+                backup.rmdir()
+            except OSError:
+                pass
+
+
+def _stage_mod(source, dest, game_dir):
     if source.is_file() and source.suffix.casefold() == '.zip':
         with tempfile.TemporaryDirectory(prefix='pc-mod-import-') as tmp:
             switch_mods.safe_extract_zip(source, tmp)
-            names = _names_for(game_dir)
-            root = mods.content_root(Path(tmp), names) or Path(tmp)
-            shutil.copytree(root, dest)
-    elif source.is_dir():
-        names = _names_for(game_dir)
-        root = mods.content_root(source, names) or source
-        shutil.copytree(root, dest)
-    else:
+            return _stage_mod(Path(tmp), dest, game_dir)
+    if not source.is_dir():
         raise ValueError(f'Expected a mod folder or .zip archive: {source}')
 
+    names = _names_for(game_dir)
+    children = list(source.iterdir())
+    wrapper = children[0] if len(children) == 1 and children[0].is_dir() else source
+    # A PC pack may already include translated exefs beside loose archives
+    # and native settings. Reconverting just exefs would discard those files.
+    layout = switch_mods.find_switch_layout(source)
+    pc_root = not layout.romfs_dirs and (
+        (wrapper / 'gameplay.json').is_file() or (wrapper / 'mod.json').is_file()
+        or mods.content_root(wrapper, names) == wrapper)
+    if layout.is_switch_layout and not pc_root:
+        res = switch_mods.convert_mod(source, dest, game_dir=game_dir)
+        # Conversion skips untranslated executable patches. Check the output
+        # before replacing an existing mod with an empty directory.
+        if res['exefs_patches'] and not res['native_env'] and not mods.is_mod_folder(dest, _names_for(game_dir)):
+            raise ValueError('Only untranslated Switch executable patches were found. '
+                             'No compatible game data or native hooks to install.')
+        res['kind'] = 'switch'
+        return res
+
+    root = wrapper if pc_root else (mods.content_root(source, names) or source)
+    shutil.copytree(root, dest)
+
+    # TextFixes source archives have loose, top-level FMS sheets.
+    if not mods.is_mod_folder(dest, _names_for(game_dir)):
+        sheets = list(dest.rglob('*.fms'))
+        if sheets and len({p.parent for p in sheets}) == 1 and all(p.name.startswith('Uc') for p in sheets):
+            import fms
+            folder = dest / 'MsgSheet'
+            folder.mkdir(exist_ok=True)
+            for sheet in sheets:
+                fms.parse(sheet.read_bytes())
+                sheet.rename(folder / sheet.name)
     file_count = sum(1 for p in dest.rglob('*') if p.is_file())
     return {
         'kind': 'pc',
@@ -289,39 +350,65 @@ def cmd_validate(mod_dir, game_dir=None):
             meta = json.loads(manifest_path.read_text(encoding='utf-8'))
             if not isinstance(meta, dict):
                 errors.append('mod.json must be a JSON object')
-            elif 'native_env' in meta:
+            if isinstance(meta, dict):
+                skipped = meta.get('skipped_switch_patches', [])
+                if not isinstance(skipped, list) or not all(isinstance(name, str) for name in skipped):
+                    errors.append('mod.json: skipped_switch_patches must be a list of strings')
+                else:
+                    warnings.extend(f'Skipped Switch component: {name}' for name in skipped)
+            if isinstance(meta, dict) and 'native_env' in meta:
                 if not isinstance(meta['native_env'], dict) or not all(
                     isinstance(k, str) and isinstance(v, str) for k, v in meta['native_env'].items()
                 ):
                     errors.append('mod.json: native_env must map string env vars to string values')
+                elif any(v not in mods.NATIVE_VALUES.get(k, ()) for k, v in meta['native_env'].items()):
+                    errors.append('mod.json: unsupported native hook or value. See mod_tools.py hooks.')
                 elif meta['native_env']:
                     has_native_env = True
         except json.JSONDecodeError as exc:
             errors.append(f'mod.json: invalid JSON ({exc})')
 
+    custom = mod_dir / 'gameplay.json'
+    if custom.is_file():
+        import gameplay
+        try:
+            stats['gameplay_writes'] = len(gameplay.read_json(custom))
+        except (ValueError, OSError) as exc:
+            errors.append(str(exc))
     sw_layout = switch_mods.find_switch_layout(mod_dir)
     for cf in sw_layout.cheat_files:
         warnings.append(f'Switch Atmosphere cheat file {cf.name} (ARM64 memory codes — not supported on PS4)')
     exefs = switch_mods.discover_exefs_patches(mod_dir)
     stats['exefs_patches'] = len(exefs)
+    translated = False
+    has_gameplay = custom.is_file()
     for patch in exefs:
         tr = switch_mods.match_known_exefs(patch)
+        translated |= bool(tr)
+        if tr and tr.get('gameplay'):
+            has_gameplay = True
+        if tr and tr.get('warning'):
+            warnings.append(f'{switch_mods.component_name(patch)}: {tr["warning"]}')
         if not tr:
             warnings.append(
                 f'Switch ARM64 exefs patch {patch.path.name} ({patch.fmt}, Build ID {patch.build_id}, '
                 f'{len(patch.entries)} writes) cannot run directly on PS4 x86-64'
             )
 
+    if game_dir and has_gameplay:
+        import patches
+        if patches.game_app_version(game_dir) != '01.04' or not patches.eboot_supported(game_dir, gameplay=True):
+            errors.append('Gameplay edits require a verified CUSA36381 01.04 game folder')
     names = _names_for(game_dir)
     root = mods.content_root(mod_dir, names)
-    layout_kind = 'switch' if sw_layout.is_switch_layout else ('pc' if (root or has_native_env) else 'unknown')
+    layout_kind = 'switch' if sw_layout.is_switch_layout else ('pc' if (root or has_native_env or custom.is_file()) else 'unknown')
     if not root:
-        if has_native_env:
+        if has_native_env or custom.is_file():
             return {'ok': not errors, 'layout': layout_kind, 'errors': errors,
                     'warnings': warnings, 'stats': stats}
         if exefs:
-            if not any(switch_mods.match_known_exefs(p) for p in exefs):
-                warnings.append('Mod has only untranslated Switch exefs patches and no romfs/ data files')
+            if not translated:
+                errors.append('Mod has only untranslated Switch exefs patches and no romfs/ data files')
         else:
             errors.append('No recognized game files, CPK archives, or romfs/ folders found')
         return {'ok': not errors, 'layout': layout_kind, 'errors': errors,
@@ -403,6 +490,8 @@ def cmd_validate(mod_dir, game_dir=None):
             except ValueError as exc:
                 warnings.append(f'{rel.as_posix()}: {exc}')
 
+    if not stats['files'] and not has_native_env and not custom.is_file() and not translated:
+        errors.append('No game files to load. Check the extraction pattern.')
     return {'ok': not errors, 'layout': layout_kind, 'errors': errors,
             'warnings': warnings, 'stats': stats}
 
@@ -448,6 +537,8 @@ def cmd_pack(mod_dir, out_zip, fmt='pc', title_id='010069401ADB8000'):
     mod_dir = Path(mod_dir).resolve()
     if not mod_dir.is_dir():
         raise ValueError(f'Not a directory: {mod_dir}')
+    if fmt == 'switch' and ((mod_dir / 'gameplay.json').is_file() or mods._has_native_env_manifest(mod_dir)):
+        raise ValueError('PC gameplay edits and native hooks require --format pc')
     out_zip = Path(out_zip)
     out_zip.parent.mkdir(parents=True, exist_ok=True)
     mod_name = mod_dir.name
@@ -546,7 +637,7 @@ def main():
     p.add_argument('--author', default='')
     p.add_argument('--description', default='')
     p.add_argument('--version', default='0.1.0')
-    p.add_argument('--template', choices=('basic', 'text', 'data', 'full'), default='basic')
+    p.add_argument('--template', choices=('basic', 'text', 'data', 'full', 'gameplay'), default='basic')
 
     p = sub.add_parser('list', help='List internal files in game CPK archives')
     p.add_argument('game', type=Path)
@@ -669,18 +760,21 @@ def main():
         switch_mods._print_inspect(switch_mods.inspect_mod(args.source))
     elif args.command == 'import':
         res = cmd_import(args.source, args.mods_dir, args.name, args.game, args.overwrite)
-        print(f'Imported ({res["kind"]}) to {res["dest"]}: {res["files_copied"]} files, '
+        print(f'Imported ({res["kind"]}) to {res["dest"]}: {res["files_copied"]} data files, '
               f'{res["cpks_converted"]} CPKs converted, {res["ftx_converted"]} Switch textures converted')
+        for warning in res.get('warnings', ()):
+            print(f'  Warning: {warning}')
         for patch in res['exefs_patches']:
             tr = patch.get('translated')
             if tr:
-                print(f'  Auto-translated: {patch["file"]} -> {tr["name"]} (PS4 native hook)')
+                print(f'  Auto-translated: {patch["file"]} -> {tr["name"]}')
             else:
                 print(f'  Warning: Switch ARM64 exefs patch {patch["file"]} ({patch["format"]}, '
                       f'Build ID {patch["build_id"]}) cannot run directly on PS4 x86-64')
     elif args.command == 'validate':
         res = cmd_validate(args.mod, args.game)
-        print(f'Status: {"OK" if res["ok"] else "FAILED"} (layout: {res["layout"]})')
+        status = ('WARNINGS' if res['warnings'] else 'OK') if res['ok'] else 'FAILED'
+        print(f'Status: {status} (layout: {res["layout"]})')
         print(f'Stats: {res["stats"]}')
         for w in res['warnings']:
             print(f'  WARNING: {w}')

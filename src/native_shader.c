@@ -47,7 +47,9 @@ int ns_find_shaders(const uint32_t *words, size_t size, void (*found)(const NsSh
         }
         seen[seen_count++] = hash;
         size_t start = 0, header = 0;
-        for (size_t c = o - 8; c > 0 && c + 0x10000 > o; c -= 4) {
+        /* Code length excludes the usage metadata between the code and footer. */
+        const size_t scan = (size_t)footer.length + 0x10000;
+        for (size_t c = o - 8; c > 0 && o - c < scan; c -= 4) {
             const uint32_t *w = (const uint32_t *)(d + c);
             if (w[0] == 0xbeeb03ffu && c + ((size_t)w[1] + 1) * 8 == o) { start = c; break; }
         }

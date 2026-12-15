@@ -99,7 +99,7 @@ enum {   /* opcodes */
     OpDemoteToHelperInvocation = 5380,
 };
 enum {   /* GLSL.std.450 */
-    GlslFloor = 8, GlslFract = 10, GlslSin = 13, GlslCos = 14, GlslExp2 = 29, GlslLog2 = 30, GlslSqrt = 31,
+    GlslFloor = 8, GlslFract = 10, GlslSin = 13, GlslCos = 14, GlslExp2 = 29, GlslLog2 = 30, GlslSqrt = 31, GlslInverseSqrt = 32,
     GlslFAbs = 4, GlslFClamp = 43, GlslFma = 50, GlslPackHalf2x16 = 58, GlslUnpackHalf2x16 = 62,
     GlslUnpackUnorm4x8 = 64, GlslNMin = 79, GlslNMax = 80,
 };
@@ -634,6 +634,15 @@ static void vector_alu(Ctx *c, const NsInst *n) {
     case NS_V_MUL_F32: write_float(c, n, precise(c, OpFMul, float_src(c, n, 0), float_src(c, n, 1))); return;
     case NS_V_MIN_F32: write_float(c, n, ext2(c, c->t_f32, GlslNMin, float_src(c, n, 0), float_src(c, n, 1))); return;
     case NS_V_MAX_F32: write_float(c, n, ext2(c, c->t_f32, GlslNMax, float_src(c, n, 0), float_src(c, n, 1))); return;
+    case NS_V_MED3_F32: {
+        a = float_src(c, n, 0);
+        b = float_src(c, n, 1);
+        const uint32_t z = float_src(c, n, 2);
+        const uint32_t lo = ext2(c, c->t_f32, GlslNMin, a, b);
+        const uint32_t hi = ext2(c, c->t_f32, GlslNMax, a, b);
+        write_float(c, n, ext3(c, c->t_f32, GlslFClamp, z, lo, hi));
+        return;
+    }
     case NS_V_MAC_F32:
         r = precise(c, OpFMul, float_src(c, n, 0), float_src(c, n, 1));
         write_float(c, n, precise(c, OpFAdd, r, bitcast(c, c->t_f32, read_vgpr(c, d))));
@@ -657,6 +666,7 @@ static void vector_alu(Ctx *c, const NsInst *n) {
     case NS_V_EXP_F32: write_float(c, n, ext1(c, c->t_f32, GlslExp2, float_src(c, n, 0))); return;
     case NS_V_LOG_F32: write_float(c, n, ext1(c, c->t_f32, GlslLog2, float_src(c, n, 0))); return;
     case NS_V_SQRT_F32: write_float(c, n, ext1(c, c->t_f32, GlslSqrt, float_src(c, n, 0))); return;
+    case NS_V_RSQ_F32: write_float(c, n, ext1(c, c->t_f32, GlslInverseSqrt, float_src(c, n, 0))); return;
     case NS_V_RCP_F32: write_float(c, n, emit2(c, &c->body, OpFDiv, c->t_f32, const_f32(c, 1.0f), float_src(c, n, 0))); return;
     case NS_V_SIN_F32: case NS_V_COS_F32:   /* the input is in revolutions */
         r = precise(c, OpFMul, float_src(c, n, 0), const_f32(c, 6.28318530717958647692f));
