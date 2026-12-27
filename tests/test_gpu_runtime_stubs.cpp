@@ -37,5 +37,6 @@ const char* vw_trophy_pop(int*) { return nullptr; }
 int vw_trophy_list(const char**, uint64_t*, int, int) { return 0; }
 int vw_trophy_grade(int) { return 0; }
 const char* vw_trophy_desc(int, int) { return ""; }
+int vw_trophy_scan_all_saves() { return 0; }
 }
 

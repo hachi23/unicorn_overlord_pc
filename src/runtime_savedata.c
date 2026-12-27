@@ -73,6 +73,7 @@ static struct { int used; char host[700], meta[700]; } slots[SLOTS];
 static char memory_path[720];
 static uint64_t memory_size;
 static size_t mounts_done, memory_writes;
+extern int vw_trophy_sync_save(const char *save_path, const char *global_path);
 
 void runtime_savedata_configure(const char *title) {
     if (title && *title) snprintf(title_id,sizeof(title_id),"%s",title);
@@ -172,6 +173,17 @@ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint32
     pthread_mutex_unlock(&lock);
     printf("Runtime: save data '%s' mounted at %s (%s%s)\n",dir->data,result->point.data,
            exists ? "existing" : "created",(mode & MODE_RDONLY) ? ", read-only" : "");
+    /* VW_TROPHY_SAVE_SYNC: set to 0 to disable automatic retroactive trophy sync
+     * when loading an existing CUSA36381 SAVEDATA<n> slot (enabled by default). */
+    const char *active_title = (title && *title) ? title : title_id;
+    const char *sync_env = getenv("VW_TROPHY_SAVE_SYNC");
+    if (exists && (mode & MODE_RDONLY) && (!sync_env || strcmp(sync_env, "0") != 0) &&
+        strcmp(active_title, "CUSA36381") == 0 && strncmp(dir->data, "SAVEDATA", 8) == 0) {
+        char save_file[700], global_file[700];
+        snprintf(save_file, sizeof(save_file), "%s/UCSAVEFILE.DATA", host);
+        snprintf(global_file, sizeof(global_file), "%s/GLOBALDATA/UCGLOBALDATA.DAT", base);
+        vw_trophy_sync_save(save_file, global_file);
+    }
     return 0;
 }
 static ABI int32_t save_mount(const Mount1 *m, MountResult *result) {

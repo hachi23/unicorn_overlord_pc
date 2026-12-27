@@ -19,6 +19,7 @@ const char* vw_trophy_pop(int* id);
 int vw_trophy_list(const char** names, uint64_t* ticks, int capacity, int reveal);
 int vw_trophy_grade(int id);
 const char* vw_trophy_desc(int id, int reveal);
+int vw_trophy_scan_all_saves(void);
 }
 
 constexpr const char* trophy_grade_names[] = {"", "Platinum", "Gold", "Silver", "Bronze"};
@@ -296,7 +297,7 @@ void TrophiesTab() {
     }
     ImGui::Dummy({avail, sum_h + 6.f * u});
 
-    // Action row: Preview PS4 Notification + Show Hidden + Filter
+    // Action row: Preview PS4 Notification + Scan Saves + Show Hidden + Filter
     if (ImGui::Button("Preview PS4 Notification")) {
         static constexpr int sample_ids[] = {17, 11, 16, 0}; // Bronze, Silver, Gold, Platinum
         preview_trophy_id.store(sample_ids[preview_trophy_cycle % 4], std::memory_order_relaxed);
@@ -304,6 +305,13 @@ void TrophiesTab() {
     }
     if (ImGui::IsItemHovered()) {
         footer_help = "Tests the PS4-style trophy notification banner and chime (cycles Bronze, Silver, Gold, Platinum) without unlocking anything.";
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Scan Saves")) {
+        vw_trophy_scan_all_saves();
+    }
+    if (ImGui::IsItemHovered()) {
+        footer_help = "Scans existing PS4 and imported Switch saves to unlock already-earned trophies.";
     }
     ImGui::SameLine();
     ImGui::Checkbox("Show hidden trophies", &reveal_hidden);

@@ -17,6 +17,7 @@
 #endif
 
 extern const char *runtime_file_user_dir(void);
+#include "unicorn_trophy_sync.h"
 
 static const char *const trophy_names[] = {
     "Almighty Unicorn", "The Unicorn Ring", "The Priestess, Abducted", "Another Prince",
@@ -184,6 +185,13 @@ const char *vw_trophy_pop(int *id) {
     return trophy_names[*id];
 }
 
+static int trophy_all_regular_earned_locked(void) {
+    if (trophy_ticks[0]) return 0;
+    for (int i = 1; i < TROPHY_COUNT; ++i)
+        if (!trophy_ticks[i]) return 0;
+    return 1;
+}
+
 static ABI int32_t trophy_unlock(int32_t ctx, int32_t handle, int32_t id, int32_t *platinum) {
     if (platinum) *platinum = -1;
     if (ctx <= 0 || handle <= 0) return TROPHY_INVALID;
@@ -195,9 +203,7 @@ static ABI int32_t trophy_unlock(int32_t ctx, int32_t handle, int32_t id, int32_
     else if (trophy_ticks[id]) result = (int32_t)0x8055160c;
     else {
         trophy_ticks[id] = trophy_now_ticks();
-        int complete = !trophy_ticks[0];
-        for (int i = 1; i < TROPHY_COUNT; ++i)
-            if (!trophy_ticks[i]) complete = 0;
+        int complete = trophy_all_regular_earned_locked();
         if (complete) trophy_ticks[0] = trophy_ticks[id];
         if (!trophy_save_locked()) {
             trophy_ticks[id] = 0;
@@ -297,4 +303,68 @@ const char *vw_trophy_desc(int id, int reveal) {
     pthread_mutex_unlock(&trophy_lock);
     if (!reveal && !earned && trophy_hidden(id)) return "Details hidden until unlocked.";
     return trophy_descs[id];
+}
+
+/* Batch-unlock all trophies set in `mask` (bits 1..TROPHY_COUNT-1), persisting once
+ * and enqueueing newly unlocked trophies sequentially (Steam-style, Platinum last). */
+int vw_trophy_sync_mask(uint64_t mask) {
+    int added_ids[TROPHY_COUNT];
+    int added = 0, total_earned = 0;
+    pthread_mutex_lock(&trophy_lock);
+    if (!trophy_load_locked()) {
+        pthread_mutex_unlock(&trophy_lock);
+        return 0;
+    }
+    uint64_t now = trophy_now_ticks();
+    for (int i = 1; i < TROPHY_COUNT; ++i) {
+        if ((mask & (1ULL << i)) && !trophy_ticks[i]) {
+            trophy_ticks[i] = now;
+            added_ids[added++] = i;
+        }
+    }
+    if (!added) {
+        pthread_mutex_unlock(&trophy_lock);
+        return 0;
+    }
+    int complete = trophy_all_regular_earned_locked();
+    if (complete) {
+        trophy_ticks[0] = now;
+        added_ids[added++] = 0;
+    }
+    if (!trophy_save_locked()) {
+        for (int i = 0; i < added; ++i) trophy_ticks[added_ids[i]] = 0;
+        pthread_mutex_unlock(&trophy_lock);
+        return 0;
+    }
+    int tail = __atomic_load_n(&trophy_tail, __ATOMIC_RELAXED);
+    for (int i = 0; i < added; ++i) {
+        if (tail < TROPHY_COUNT) trophy_queue[tail++] = added_ids[i];
+    }
+    __atomic_store_n(&trophy_tail, tail, __ATOMIC_RELEASE);
+    for (int i = 0; i < TROPHY_COUNT; ++i)
+        if (trophy_ticks[i]) ++total_earned;
+    pthread_mutex_unlock(&trophy_lock);
+    printf("Runtime: synced %d trophies from save (%d/%d earned)\n", added, total_earned, TROPHY_COUNT);
+    return added;
+}
+
+int vw_trophy_sync_save(const char *save_path, const char *global_path) {
+    uint64_t mask = uo_trophy_mask_from_files(save_path, global_path);
+    return mask ? vw_trophy_sync_mask(mask) : 0;
+}
+
+int vw_trophy_scan_all_saves(void) {
+    const char *user_dir = runtime_file_user_dir();
+    if (!user_dir || !*user_dir) return 0;
+    char global_path[1024];
+    int n = snprintf(global_path, sizeof global_path, "%s/savedata/1/CUSA36381/GLOBALDATA/UCGLOBALDATA.DAT", user_dir);
+    if (n <= 0 || (size_t)n >= sizeof global_path) return 0;
+    uint64_t mask = uo_trophy_mask_from_files(NULL, global_path);
+    for (int slot = 0; slot < 100; ++slot) {
+        char save_path[1024];
+        n = snprintf(save_path, sizeof save_path, "%s/savedata/1/CUSA36381/SAVEDATA%d/UCSAVEFILE.DATA", user_dir, slot);
+        if (n > 0 && (size_t)n < sizeof save_path)
+            mask |= uo_trophy_mask_from_files(save_path, NULL);
+    }
+    return mask ? vw_trophy_sync_mask(mask) : 0;
 }
