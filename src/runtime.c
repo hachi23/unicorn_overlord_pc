@@ -199,6 +199,14 @@ static ABI int32_t heap_trace_info(HeapTraceInfo *info) {
     info->mstate_table=mstate_table;
     return 0;
 }
+#if defined(__linux__) && defined(__x86_64__)
+static ABI int sampled_compare(const char *a,const char *b) {
+    static _Thread_local unsigned calls;
+    if (!(++calls & 32767u))
+        printf("String sample: %u caller %p\n",calls,__builtin_return_address(0));
+    return strcmp(a,b);
+}
+#endif
 uintptr_t runtime_resolve(const char *name, int is_data) {
     if (!(capabilities & 1)) return 0;
     char canonical[128];
@@ -226,6 +234,15 @@ uintptr_t runtime_resolve(const char *name, int is_data) {
     if (!strcmp(name, "Q3VBxCXhUHs#libc")) return (uintptr_t)guest_memcpy;
     if (!strcmp(name, "+P6FRGH4LfA#libc")) return (uintptr_t)guest_memmove;
     if (!strcmp(name, "DfivPArhucg#libc")) return (uintptr_t)guest_memcmp;
+#if defined(__linux__) && defined(__x86_64__)
+    /* VW_HOST_STRCMP=1 uses Linux x86-64 strcmp (same ABI). The trace
+     * mode samples caller addresses only, every 32768 comparisons. */
+    if (!strcmp(name, "Ovb2dSJOAuE#libc")) {
+        const char *opt=getenv("VW_HOST_STRCMP");
+        if (opt && !strcmp(opt,"1")) return (uintptr_t)strcmp;
+        if (opt && !strcmp(opt,"trace")) return (uintptr_t)sampled_compare;
+    }
+#endif
     if (!strcmp(name, "j4ViWNHEgww#libc")) return (uintptr_t)guest_strlen;
     if (!strcmp(name, "vNe1w4diLCs#libkernel")) return (uintptr_t)guest_tls_get_addr;
     if (!strcmp(name, "959qrazPIrg#libkernel")) return (uintptr_t)guest_procparam;

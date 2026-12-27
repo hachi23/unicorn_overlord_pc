@@ -21,6 +21,8 @@ struct Values {
     std::atomic<int> overlay_scale{100}, overlay_corner{1}, overlay_opacity{50}, overlay_layout{0};
     std::atomic<int> menu_tab{0};
     // Graphics (vw_graphics.h). Live: applied on the next frame.
+    // Only affects first-launch and reset defaults.
+    bool deck = false;
     std::atomic<int> display_mode{0};
     /// Index into VwGraphics::WindowSizes: the window's size in Windowed mode.
     std::atomic<int> window_size{0};
@@ -77,6 +79,8 @@ void SetText(const std::string& key, const std::string& value);
 
 /// Reads the file, then the environment overrides. Called once at start.
 void Load();
+/// Count only successful game presentations, including frames with the overlay hidden.
+void NotePresentedFrame();
 /// A startup option (graphics, text language) differs from the one this launch started with.
 bool GraphicsNeedRestart();
 /// Writes the file (menu changes).

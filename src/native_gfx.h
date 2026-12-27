@@ -67,6 +67,8 @@ typedef struct NativeList {
     size_t used, capacity;
     uint64_t context;                    /* the game's context the list was recorded on */
     uint32_t draws, flip;                /* flip: the list ended a frame */
+    uint32_t commands;
+    uint64_t copied_bytes, draw_ns, record_start_ns;
     /* Recording state: the vertex streams bound for the vertex stage. */
     uint8_t stream_raw[32][16];
     uint32_t stream_mask, index_bytes;

@@ -7,7 +7,9 @@
 #include <inttypes.h>
 #include <time.h>
 #include "runtime.h"
+#include "cpu_compat.h"
 #include "unicorn_build.h"
+#include "unicorn_refresh.h"
 #include "unicorn_true_zenoiran.h"
 #include "unicorn_battle_preview.h"
 #include "unicorn_battle_timer.h"
@@ -51,6 +53,17 @@ static int entered_game;
 static int gpu_enabled;
 int vulkan_smoke(void);
 int gpu_device(void);
+
+static void check_cpu_features(void) {
+    const CpuCompatCaps c = cpu_compat_detect();
+    if (!c.has_avx) {
+        fprintf(stderr,
+                "STOP: CPU lacks required x86-64 AVX instruction set.\n"
+                "PS4 game binaries require AVX (Intel Sandy Bridge 2nd-gen Core / AMD Bulldozer, 2011+).\n");
+        fflush(stderr);
+        exit(1);
+    }
+}
 
 static void fail(const char *message) { fprintf(stderr, "ERROR: %s\n", message); exit(1); }
 static uint64_t read64(FILE *f) {
@@ -160,6 +173,7 @@ static LONG fatal_exception(EXCEPTION_POINTERS *info) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
+    if (cpu_compat_handle_win32(info)) return EXCEPTION_CONTINUE_EXECUTION;
     const EXCEPTION_RECORD *record=info->ExceptionRecord;
     DWORD code=record->ExceptionCode;
     if (code==EXCEPTION_ACCESS_VIOLATION && record->NumberParameters>=2) {
@@ -212,6 +226,8 @@ static uint64_t patch_tcb_loads(const Segment *segments, uint64_t count) {
 #endif
 #ifndef _WIN32
 static void fault(int sig, siginfo_t *info, void *context) {
+    /* Pre-Haswell CPU instruction emulation & lazy JIT patching (BMI1 / MOVBE / LZCNT). */
+    if ((sig == SIGILL || sig == SIGTRAP) && cpu_compat_handle_linux(sig, context)) return;
     /* GPU page tracking (write-protected guest pages) is resolved first. */
     if (gpu_enabled && sig == SIGSEGV && vwgpu_handle_fault(context, info->si_addr)) return;
     /* A speculative guest memory read (runtime_memory.c) failed: resume its recovery point. */
@@ -604,6 +620,345 @@ static uint64_t monotonic_ns(void) {
 #endif
 }
 
+/* CUSA36381 01.04. The normal update runs input and all five object
+ * passes. On intermediate frames run only the final-frame draw traversal.
+ * Never run object cleanup, controller polling or the end pass twice. */
+typedef void (ABI *RefreshUpdate)(unsigned char *);
+typedef void (ABI *RefreshDraw)(void *, void *);
+typedef void (ABI *RefreshSample)(unsigned char *, unsigned);
+static _Thread_local uint64_t refresh_elapsed;
+static _Thread_local unsigned refresh_samples;
+
+typedef void (ABI *RefreshAdvance)(unsigned char *, int);
+static void advance_track(unsigned char *track, int speed) {
+    ((RefreshAdvance)(uintptr_t)(image + 0x16c00))(track, speed);
+}
+
+#include "unicorn_tracks.h"
+
+static ABI void unicorn_variable_advance(unsigned char *track, int speed) {
+    split_advance(track, speed);
+}
+
+static ABI void unicorn_variable_sample(unsigned char *track, unsigned flags) {
+    if (track_active) {
+        TrackAdvance *a = track_slot(track);
+        advance_pending(track, a->epoch == track_epoch ? track_phase : 1000000000);
+    }
+    ((RefreshSample)(uintptr_t)(image + 0x16a40))(track, flags);
+}
+
+/* UcStCursor consumes a target velocity. The 60 Hz recurrence damps the
+ * velocity first and then adds it to position. Integrate the same recurrence
+ * between input reads. Never retain an object reference for dereferencing. */
+typedef void (ABI *CursorMove)(unsigned char *, const float *);
+static _Thread_local struct {
+    uintptr_t id;
+    float target[3], position[3];
+    double dt;
+    unsigned moves, extra;
+} motion;
+
+static unsigned char *refresh_ptr(const unsigned char *base, unsigned offset) {
+    unsigned char *ptr;
+    memcpy(&ptr, base + offset, sizeof(ptr));
+    return ptr;
+}
+
+static int move_cursor(unsigned char *cursor, const float *target, double dt) {
+    unsigned char *settings = refresh_ptr(image, 0x162d570);
+    unsigned char *values = settings ? refresh_ptr(settings, 8) : NULL;
+    if (!values || dt <= 0) return 0;
+    int idle = !target[0] && !target[1] && !target[2];
+    float rate;
+    memcpy(&rate, values + 4 * (idle ? 0x70c : 0x70b), 4);
+    if (!(rate > 0 && rate <= 1)) return 0;
+    float pos[3], vel[3];
+    memcpy(pos, cursor + 0xa0, sizeof(pos));
+    memcpy(vel, cursor + 0xc0, sizeof(vel));
+    double length = 0;
+    for (int i = 0; i < 3; ++i) {
+        double x = pos[i], v = vel[i];
+        unicorn_motion(&x, &v, target[i], rate, dt);
+        vel[i] = (float)v;
+        pos[i] = (float)x;
+        length += v * v;
+    }
+    if (idle && length < 0.01) {
+        memset(vel, 0, sizeof(vel));
+        memcpy(pos, cursor + 0xa0, sizeof(pos));
+    }
+    unsigned char *field = refresh_ptr(image, 0x234eed0);
+    unsigned char *map = field ? refresh_ptr(field, 0xaef0) : NULL;
+    if (map) {
+        float bounds[4];
+        memcpy(bounds, map + 0x710, sizeof(bounds));
+        for (int i = 0; i < 2; ++i) {
+            if (pos[i*2] < bounds[i]) pos[i*2] = bounds[i];
+            if (pos[i*2] > bounds[i+2]) pos[i*2] = bounds[i+2];
+        }
+    }
+    if (memcmp(cursor + 0xa0, pos, sizeof(pos))) {
+        ++motion.moves;
+        if (track_between) ++motion.extra;
+    }
+    memcpy(cursor + 0xa0, pos, sizeof(pos));
+    memcpy(cursor + 0xc0, vel, sizeof(vel));
+    memcpy(motion.position, pos, sizeof(pos));
+    return 1;
+}
+
+static ABI void unicorn_variable_cursor(unsigned char *cursor, const float *target) {
+    if (track_active && move_cursor(cursor, target, motion.dt)) {
+        motion.id = (uintptr_t)cursor;
+        memcpy(motion.target, target, sizeof(motion.target));
+        motion.dt = 1;
+    } else {
+        motion.id = 0;
+        ((CursorMove)(uintptr_t)(image + 0x457980))(cursor, target);
+    }
+}
+
+static void continue_cursor(void) {
+    if (!motion.id) return;
+    unsigned char *manager = refresh_ptr(image, 0x234eec0);
+    unsigned char *cursor = manager ? refresh_ptr(manager, 0xab8) : NULL;
+    if ((uintptr_t)cursor != motion.id || refresh_ptr(cursor, 0) != image + CURSOR_VTABLE ||
+        memcmp(cursor + 0xa0, motion.position, sizeof(motion.position)) ||
+        !move_cursor(cursor, motion.target, motion.dt))
+        motion.id = 0;
+}
+
+/* The game calls the final target clamp at 0x3cbeaa only for cursor
+ * follow. Free pan, scripted moves and zoom all share the same camera. */
+typedef void (ABI *CameraVector)(float *, const float *, float *, float, float, float);
+typedef void (ABI *CameraView)(unsigned char *, unsigned);
+static _Thread_local struct {
+    uintptr_t pending, live;
+    double dt;
+    float rate, position[3];
+    unsigned ticks, moves, views;
+} follow;
+
+static void clamp_camera(unsigned char *base) {
+    ((RefreshUpdate)(uintptr_t)(image + 0x3cf5f0))(base);
+}
+
+static ABI void unicorn_follow_target(unsigned char *base) {
+    clamp_camera(base);
+    if (!track_active) return;
+    follow.pending = follow.live = 0;
+    unsigned char *field = refresh_ptr(image, 0x234eed0);
+    unsigned char *camera = field ? refresh_ptr(field, 0xae38) : NULL;
+    if (camera && camera + 0xa0 == base && refresh_ptr(camera, 0) == image + 0x14ef048 &&
+        unicorn_follow_allowed(camera, field))
+        follow.pending = (uintptr_t)base;
+}
+
+static void camera_vector(float *pos, const float *target, float *out,
+                          float rate, float maximum, float minimum) {
+    ((CameraVector)(uintptr_t)(image + 0x12dc0))(pos, target, out, rate, maximum, minimum);
+}
+
+static ABI void unicorn_follow_step(float *pos, const float *target, float *out,
+                                    float rate, float maximum, float minimum) {
+    uintptr_t base = follow.pending;
+    follow.pending = 0;
+    if (track_active && base && !out && rate > 0 && rate <= 1 && follow.dt > 0) {
+        follow.live = base;
+        follow.rate = rate;
+        ++follow.ticks;
+        rate = (float)unicorn_follow_rate(rate, follow.dt);
+        maximum *= (float)follow.dt;
+        minimum *= (float)follow.dt;
+        follow.dt = 1;
+    }
+    camera_vector(pos, target, out, rate, maximum, minimum);
+    if (base && base == follow.live) memcpy(follow.position, pos, sizeof(follow.position));
+}
+
+/* Reacquire both objects. A change of camera, mode or position cancels
+ * continuation. The view builder consumes shake timers, so leave active
+ * shake sequences entirely on the original path. */
+static void continue_camera(void) {
+    if (!follow.live || !(follow.dt > 0)) return;
+    unsigned char *field = refresh_ptr(image, 0x234eed0);
+    unsigned char *camera = field ? refresh_ptr(field, 0xae38) : NULL;
+    unsigned char *manager = refresh_ptr(image, 0x234eec0);
+    unsigned char *cursor = manager ? refresh_ptr(manager, 0xab8) : NULL;
+    if (!camera || (uintptr_t)(camera + 0xa0) != follow.live ||
+        refresh_ptr(camera, 0) != image + 0x14ef048 ||
+        !cursor || refresh_ptr(cursor, 0) != image + CURSOR_VTABLE) return;
+    unsigned mode;
+    memcpy(&mode, manager + 0xab0, 4);
+    if (mode > 1 || memcmp(camera + 0xb0, follow.position, 4) ||
+        memcmp(camera + 0xb8, follow.position + 2, 4)) return;
+    if (!unicorn_follow_allowed(camera, field)) return;
+
+    unsigned char *base = camera + 0xa0;
+    memcpy(base + 0x20, cursor + 0xa0, 4);
+    memcpy(base + 0x28, cursor + 0xa8, 4);
+    clamp_camera(base);
+    float pos[4] = {follow.position[0], 0, follow.position[2], 1};
+    float target[4] = {0, 0, 0, 1};
+    memcpy(target, base + 0x20, 4);
+    memcpy(target + 2, base + 0x28, 4);
+    if (pos[0] == target[0] && pos[2] == target[2]) return;
+    camera_vector(pos, target, NULL, (float)unicorn_follow_rate(follow.rate, follow.dt),
+                  1000 * (float)follow.dt, (float)follow.dt);
+    if (pos[0] == follow.position[0] && pos[2] == follow.position[2]) return;
+    memcpy(base + 0x10, pos, 4);
+    memcpy(base + 0x18, pos + 2, 4);
+    memcpy(follow.position, pos, sizeof(follow.position));
+    ++follow.moves;
+    unsigned short state;
+    memcpy(&state, camera + 0x14, 2);
+    unsigned char corners[64];
+    memcpy(corners, camera + 0x470, sizeof(corners));
+    ((CameraView)(uintptr_t)(image + 0x3cc420))(camera, state);
+    if (memcmp(corners, camera + 0x470, sizeof(corners))) ++follow.views;
+}
+
+static ABI void unicorn_refresh_sample(unsigned char *track, unsigned flags) {
+    RefreshSample sample = (RefreshSample)(uintptr_t)(image + 0x16a40);
+    if (!refresh_elapsed) {
+        sample(track, flags);
+        return;
+    }
+    unsigned char *owner;
+    int32_t remaining, speed;
+    uint16_t duration;
+    memcpy(&owner, track + 0xb0, sizeof(owner));
+    memcpy(&remaining, track + 0xb8, sizeof(remaining));
+    memcpy(&duration, track + 0xd0, sizeof(duration));
+    memcpy(&speed, owner + 0x260, sizeof(speed));
+    const int32_t at = unicorn_sample_time(remaining, duration, speed, refresh_elapsed);
+    if (at == remaining) {
+        sample(track, flags);
+        return;
+    }
+    /* Keep the game's interpolation curve. Restore its input and its
+     * cached curve coefficients before the next simulation step. */
+    unsigned char cache[24];
+    memcpy(cache, track + 0xdc, sizeof(cache));
+    memcpy(track + 0xb8, &at, sizeof(at));
+    sample(track, flags);
+    memcpy(track + 0xb8, &remaining, sizeof(remaining));
+    memcpy(track + 0xdc, cache, sizeof(cache));
+    ++refresh_samples;
+}
+
+static ABI void unicorn_refresh_update(unsigned char *state) {
+    static UnicornClock clock;
+    static unsigned frames, updates, redraws;
+    const uint64_t now = monotonic_ns();
+    const unsigned steps = track_table ? unicorn_variable_steps(&clock, now, &motion.dt)
+                                       : unicorn_steps(&clock, now);
+    if (track_table) {
+        follow.dt = motion.dt;
+        follow.pending = 0;
+        if (steps) {
+            motion.id = 0;
+            follow.live = 0;
+        }
+        track_phase = (unsigned)clock.phase;
+        track_epoch += steps != 0;
+    }
+    uint32_t planned;
+    memcpy(&planned, state + 0x328, sizeof(planned));
+    track_active = track_table && planned;
+    if (planned) memcpy(state + 0x328, &steps, sizeof(steps));
+    ((RefreshUpdate)(uintptr_t)(image + 0xaae0))(state);
+    if (planned && !steps) {
+        unsigned char *engine, *objects, *root;
+        memcpy(&engine, image + 0x1603220, sizeof(engine));
+        memcpy(&objects, engine + 0x50, sizeof(objects));
+        memcpy(&root, objects + 0x10, sizeof(root));
+        track_between = 1;
+        if (track_active) {
+            runtime_pad_between_updates();
+            continue_cursor();
+            continue_camera();
+        }
+        refresh_elapsed = now - clock.last_update;
+        ((RefreshDraw)(uintptr_t)(image + 0x2b200))(objects, root);
+        track_between = 0;
+        refresh_elapsed = 0;
+        ++redraws;
+    }
+    track_active = 0;
+    updates += planned ? steps : 0;
+    if (++frames == 600) {
+        if (track_table && getenv("VW_FRAME_STATS"))
+            printf("Variable: %u logic ticks, %u intermediate frames, %u track advances (%u intermediate) in %u frames\n",
+                   updates, redraws, track_writes, track_extra, frames);
+        else if (getenv("VW_FRAME_STATS"))
+            printf("Refresh: %u updates, %u redraws, %u fractional track samples in %u frames\n",
+                   updates, redraws, refresh_samples, frames);
+        if (motion.moves && getenv("VW_FRAME_STATS"))
+            printf("Variable: %u cursor moves (%u intermediate)\n", motion.moves, motion.extra);
+        if (follow.ticks && getenv("VW_FRAME_STATS"))
+            printf("Variable: %u follow ticks, %u intermediate camera moves, %u view changes\n",
+                   follow.ticks, follow.moves, follow.views);
+        follow.ticks = follow.moves = follow.views = 0;
+        motion.moves = motion.extra = 0;
+        track_extra = track_writes = 0;
+        frames = updates = redraws = refresh_samples = 0;
+    }
+}
+
+static void install_unicorn_refresh(uint64_t size) {
+    const char *rate = getenv("VW_VARIABLE_FPS");
+    int variable = rate && *rate && strcmp(rate, "0");
+    if (!variable) rate = getenv("VW_HIGH_REFRESH");
+    if (!rate || !*rate || !strcmp(rate, "0")) return;
+    if (variable && (strlen(rate) > 3 || strspn(rate, "0123456789") != strlen(rate) ||
+                     atoi(rate) < 61 || atoi(rate) > 240)) {
+        printf("Variable: supply an integer rate from 61 to 240 Hz\n");
+        return;
+    }
+    if ((!variable && strcmp(rate, "90") && strcmp(rate, "120")) ||
+        unicorn_build != UNICORN_V0104 || !unicorn_refresh_supported(image, size)) {
+        printf("Refresh: unsupported rate or game build (requires original CUSA36381 v01.04 timing functions)\n");
+        return;
+    }
+    if (variable && !unicorn_variable_supported(image, size)) {
+        printf("Variable: unsupported animation or cursor code\n");
+        return;
+    }
+    const unsigned count = variable ? 6 : 2;
+    const uint32_t calls[] = {0x41d54, 0x1a312, 0x1a016, 0x45697d, 0x3cbeaa, 0x3cf4ea};
+    const uintptr_t hooks[] = {(uintptr_t)unicorn_refresh_update, (uintptr_t)(variable ?
+        unicorn_variable_sample : unicorn_refresh_sample), (uintptr_t)unicorn_variable_advance,
+        (uintptr_t)unicorn_variable_cursor, (uintptr_t)unicorn_follow_target,
+        (uintptr_t)unicorn_follow_step};
+    unsigned char *stubs = allocate(page_size);
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned char *stub = stubs + i * 16;
+        if (!jump_reaches(calls[i], stub)) {
+            printf("Refresh: hook out of range\n");
+            return;
+        }
+        stub[0] = 0x48; stub[1] = 0xb8; memcpy(stub + 2, &hooks[i], 8);
+        stub[10] = 0xff; stub[11] = 0xe0;
+    }
+    if (variable) {
+        track_table = calloc(TRACK_SLOTS, sizeof(*track_table));
+        if (!track_table) {
+            printf("Variable: track allocation failed\n");
+            return;
+        }
+    }
+    protect(stubs, page_size, 5);
+    for (unsigned i = 0; i < count; ++i) {
+        const int32_t rel = (int32_t)((intptr_t)(stubs + i * 16) - (intptr_t)(image + calls[i] + 5));
+        memcpy(image + calls[i] + 1, &rel, sizeof(rel));
+    }
+    if (variable) printf("Variable: %s Hz ceiling, elapsed-time sprite tracks, 60 Hz logic\n", rate);
+    else printf("Refresh: experimental %s Hz output, 60 Hz simulation\n", rate);
+    set_env("VW_VBLANK_HZ", rate);
+}
+
 /* The caller (FUN_001fde10) passes the stream without its last 0x100 bytes, which are the
  * file's uncompressed header, and the output after that header. */
 static ABI int unicorn_cri_decompress_hook(void *context, const uint8_t *src, int srclen, uint8_t *dst, int dstlen) {
@@ -627,6 +982,34 @@ static ABI int unicorn_cri_decompress_hook(void *context, const uint8_t *src, in
     }
     return result;
 }
+
+/* Deck experiments are enabled only on known v01.04 layouts.
+ * 1 selects the fast path. verify keeps the original result. */
+static int deck_mode(const char *app0, const char *env, int *verify) {
+    if (!env || (strcmp(env,"verify") && strcmp(env,"1")) ||
+        !unicorn_known_build(app0) || unicorn_build!=UNICORN_V0104) return 0;
+    *verify=!strcmp(env,"verify");
+    return 1;
+}
+static uint32_t deck_signature(unsigned start, unsigned end) {
+    uint32_t h=2166136261u;
+    for (unsigned i=start;i<end;i++) h=(h^image[i])*16777619u;
+    return h;
+}
+/* The checked prologues both start with six position-independent bytes. */
+static unsigned char *deck_entry(unsigned char *stub,uintptr_t hook,unsigned at) {
+    uintptr_t back=(uintptr_t)(image+at+6);
+    stub[0]=0x48; stub[1]=0xb8; memcpy(stub+2,&hook,8); stub[10]=0xff; stub[11]=0xe0;
+    unsigned char *original=stub+32;
+    memcpy(original,image+at,6);
+    memcpy(original+6,stub,12);
+    memcpy(original+8,&back,8);
+    return original;
+}
+
+#include "unicorn_grid_batch.h"
+#include "unicorn_count_hook.h"
+#include "unicorn_name_hook.h"
 
 static void install_unicorn_cri_hook(const char *app0, Segment *segments, uint64_t count) {
     if (!unicorn_known_build(app0)) return;
@@ -962,6 +1345,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Usage: %s boot.bin [--cpu-only] [--strict-imports] [--check-imports] [--content-profile file] [--app0 dir] [--user dir] [--patches file] [--timeout seconds] | --vulkan-only\n", argv[0]);
         return 1;
     }
+    check_cpu_features();
     if (content_profile) {
         FILE *profile=fopen(content_profile,"rb");
         unsigned char data[28];
@@ -1003,6 +1387,7 @@ int main(int argc, char **argv) {
     struct sigaction sa = {0}; sa.sa_sigaction = fault; sa.sa_flags = SA_SIGINFO;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGSEGV, &sa, NULL); sigaction(SIGILL, &sa, NULL); sigaction(SIGBUS, &sa, NULL);
+    if (cpu_compat_needed()) sigaction(SIGTRAP, &sa, NULL);
     Dl_info self_info;
     if (dladdr((void *)main,&self_info)) exe_base=(uintptr_t)self_info.dli_fbase;
     struct sigaction dump = {0}; dump.sa_sigaction = thread_dump; dump.sa_flags = SA_SIGINFO|SA_RESTART;
@@ -1175,6 +1560,9 @@ int main(int argc, char **argv) {
     }
     if (patch_file) apply_patches(patch_file, segments, ns, relocs, nr);
     if (gpu_enabled) install_unicorn_render_scale();
+    if (gpu_enabled) install_grid_batch(app0, segments, ns);
+    if (gpu_enabled) install_count_hook(app0, segments, ns);
+    if (gpu_enabled) install_name_pass(app0, segments, ns);
     install_unicorn_cri_hook(app0, segments, ns);
     install_unicorn_bubble_text(app0, segments, ns);
     if (gpu_enabled) install_unicorn_native_settings(app0);
@@ -1182,6 +1570,7 @@ int main(int argc, char **argv) {
     if (gpu_enabled) {
         if (!unicorn_known_build(app0))
             fail("this build draws only Unicorn Overlord CUSA36381 v01.04 or the Hong Kong 1.05 package");
+        install_unicorn_refresh(size);
         const size_t stub_bytes = 16 * page_size;
         unsigned char *stubs = allocate(stub_bytes);
         if (!native_gfx_install(image, stubs, stub_bytes, unicorn_address)) fail("the renderer did not start (see the lines above)");
@@ -1196,11 +1585,22 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
     printf("Guest TCB loads redirected to the TEB TLS slot: %" PRIu64 "\n", patch_tcb_loads(segments, ns));
 #endif
+    if (cpu_compat_needed()) {
+        uint64_t *sa_a = calloc(ns, sizeof(*sa_a)), *sa_s = calloc(ns, sizeof(*sa_s)), *sa_f = calloc(ns, sizeof(*sa_f));
+        unsigned char *compat_slab = allocate(round_page(CC_STUB_CAP));
+        if (!sa_a || !sa_s || !sa_f || !compat_slab) fail("cpu_compat allocation failed");
+        for (uint64_t i = 0; i < ns; ++i) { sa_a[i] = segments[i].address; sa_s[i] = segments[i].size; sa_f[i] = segments[i].flags; }
+        cpu_compat_setup(image, (size_t)size, compat_slab, round_page(CC_STUB_CAP), sa_a, sa_s, sa_f, ns);
+        free(sa_a); free(sa_s); free(sa_f);
+        protect(compat_slab, round_page(CC_STUB_CAP), 7); /* RWX for lazy on-trap JIT stubs */
+    }
     protect(traps, round_page((import_count + 1) * 32), 5);
     protect(image, round_page(size), 0);
     int executable_entry = 0;
     for (uint64_t i = 0; i < ns; ++i) {
-        protect(image + segments[i].address, round_page(segments[i].size), (unsigned)segments[i].flags);
+        unsigned seg_flags = (unsigned)segments[i].flags;
+        if (cpu_compat_needed() && (seg_flags & 1)) seg_flags |= 2; /* allow lazy JMP rel32 patching */
+        protect(image + segments[i].address, round_page(segments[i].size), seg_flags);
         if ((segments[i].flags & 1) && entry >= segments[i].address && entry - segments[i].address < segments[i].size)
             executable_entry = 1;
     }

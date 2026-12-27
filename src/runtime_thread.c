@@ -48,9 +48,13 @@ typedef struct GuestThread {
     char name[32];
     int detached, finished, joined, host_owned;
     int32_t id; /* scePthreadGetthreadid */
+    int host_ready;
 #ifdef _WIN32
     vw_jmp_buf exit_jump; /* no SEH unwinding through guest frames */
 #else
+    struct GuestThread *reap_next;
+    void *stack_mapping;
+    size_t stack_bytes;
     jmp_buf exit_jump;
 #endif
     struct GuestThread *next;
@@ -182,6 +186,8 @@ static ABI int32_t attr_get(void *thread,ThreadAttr **out) {
     if (!a || !thread) return ERR(22);
     GuestThread *t=find_thread(thread);
     if (!t) return ERR(3);
+    pthread_mutex_lock(&lock);
+    if (t->joined && t->finished) { pthread_mutex_unlock(&lock); return ERR(3); }
     ThreadAttr *next=a->next;
     *a=t->attr; a->magic=ATTR_MAGIC; a->next=next;
     a->detached=t->detached;
@@ -194,6 +200,7 @@ static ABI int32_t attr_get(void *thread,ThreadAttr **out) {
         pthread_attr_destroy(&host);
     }
 #endif
+    pthread_mutex_unlock(&lock);
     return 0;
 }
 static ABI int32_t attr_get_stack_range(ThreadAttr **slot,void **addr,uint64_t *size) {
@@ -285,9 +292,64 @@ static void *host_start(void *p) {
     if (!exit_setjmp(t)) t->result=t->entry(t->argument);
     if (thread_dtors) thread_dtors();
     runtime_thread_keys_cleanup();
-    pthread_mutex_lock(&lock); t->finished=1; ++exited; pthread_mutex_unlock(&lock);
+    void *detached_tls=NULL;
+    pthread_mutex_lock(&lock);
+    t->finished=1;
+    ++exited;
+#ifdef _WIN32
+    if (t->detached) {
+        detached_tls=t->tls_block;
+        t->tls_block=NULL;
+        t->tcb=NULL;
+        t->joined=1;
+    }
+#endif
+    pthread_mutex_unlock(&lock);
+#ifdef _WIN32
+    if (detached_tls) _aligned_free(detached_tls);
+#else
+    (void)detached_tls;
+#endif
     return t->result;
 }
+static void release_storage(GuestThread *t) {
+    /* pthread_join guarantees host teardown is complete. Keep the guest
+     * handle for stale-handle checks, but release its private allocations. */
+#ifdef _WIN32
+    _aligned_free(t->tls_block);
+#else
+    free(t->tls_block);
+    if (t->stack_mapping) runtime_low_unmap(t->stack_mapping,t->stack_bytes);
+    t->stack_mapping=NULL;
+#endif
+    t->tls_block=NULL;
+    t->tcb=NULL;
+}
+#ifndef _WIN32
+/* A detached guest still needs a host join before we can unmap its
+ * caller-supplied stack. Never wait for a running thread on the game path. */
+static GuestThread *reap_list;
+static void queue_detached(GuestThread *t) {
+    t->reap_next=reap_list;
+    reap_list=t;
+}
+static void collect_detached(void) {
+    pthread_mutex_lock(&lock);
+    GuestThread **slot=&reap_list;
+    while (*slot) {
+        GuestThread *t=*slot;
+        if (!t->finished || pthread_tryjoin_np(t->host,NULL)) {
+            slot=&t->reap_next;
+            continue;
+        }
+        *slot=t->reap_next;
+        t->reap_next=NULL;
+        t->joined=1;
+        release_storage(t);
+    }
+    pthread_mutex_unlock(&lock);
+}
+#endif
 static int32_t create(GuestThread **out,ThreadAttr **attr_slot,GuestEntry entry,void *argument,const char *name) {
     if (!out || !entry) return ERR(22);
     ThreadAttr *a=NULL;
@@ -307,9 +369,15 @@ static int32_t create(GuestThread **out,ThreadAttr **attr_slot,GuestEntry entry,
      * guest code has no stack probes and would step over the guard page. */
     pthread_attr_setstacksize(&host,stack_bytes);
 #else
+    collect_detached();
     void *stack_memory=runtime_low_map(stack_bytes,PROT_READ|PROT_WRITE);
-    if (stack_memory) pthread_attr_setstack(&host,stack_memory,stack_bytes);
-    else pthread_attr_setstacksize(&host,stack_bytes);
+    if (stack_memory && !pthread_attr_setstack(&host,stack_memory,stack_bytes)) {
+        t->stack_mapping=stack_memory;
+        t->stack_bytes=stack_bytes;
+    } else {
+        if (stack_memory) runtime_low_unmap(stack_memory,stack_bytes);
+        pthread_attr_setstacksize(&host,stack_bytes);
+    }
 #endif
     publish(t);
     /* Publish the handle before the thread can run and inspect itself. */
@@ -317,8 +385,15 @@ static int32_t create(GuestThread **out,ThreadAttr **attr_slot,GuestEntry entry,
     int e=pthread_create(&t->host,&host,host_start,t);
     pthread_attr_destroy(&host);
     if (e) { fprintf(stderr,"STOP: host pthread_create failed: %d\n",e); exit(21); }
+    pthread_mutex_lock(&lock);
+    t->host_ready=1;
+#ifdef _WIN32
     if (t->detached) pthread_detach(t->host);
-    pthread_mutex_lock(&lock); ++created; pthread_mutex_unlock(&lock);
+#else
+    if (t->detached) queue_detached(t);
+#endif
+    ++created;
+    pthread_mutex_unlock(&lock);
     printf("Runtime: guest thread '%s' created (stack=%llu, prio=%d)\n",t->name,(unsigned long long)stack,t->attr.prio);
     return 0;
 }
@@ -328,20 +403,41 @@ static ABI int32_t thread_create(GuestThread **out,ThreadAttr **attr,GuestEntry 
 static ABI int32_t thread_join(GuestThread *t,void **result) {
     if (!find_thread(t) || t->host_owned) return ERR(3);
     if (t==current) return ERR(11);
-    if (t->detached || t->joined) return ERR(22);
+    pthread_mutex_lock(&lock);
+    if (t->detached || t->joined) { pthread_mutex_unlock(&lock); return ERR(22); }
     t->joined=1;
+    pthread_mutex_unlock(&lock);
     void *value=NULL;
     int e=pthread_join(t->host,&value);
     if (e) { fprintf(stderr,"STOP: host pthread_join failed: %d\n",e); exit(21); }
     if (result) *result=t->result;
+    release_storage(t);
     pthread_mutex_lock(&lock); ++joined_count; pthread_mutex_unlock(&lock);
     return 0;
 }
 static ABI int32_t thread_detach(GuestThread *t) {
     if (!find_thread(t)) return ERR(3);
-    if (t->detached) return ERR(22);
+    void *detached_tls=NULL;
+    pthread_mutex_lock(&lock);
+    if (t->detached || t->joined) { pthread_mutex_unlock(&lock); return ERR(22); }
     t->detached=1;
-    if (!t->host_owned) pthread_detach(t->host);
+#ifdef _WIN32
+    if (!t->host_owned && t->host_ready) pthread_detach(t->host);
+    if (t->finished) {
+        detached_tls=t->tls_block;
+        t->tls_block=NULL;
+        t->tcb=NULL;
+        t->joined=1;
+    }
+#else
+    if (t->host_ready) queue_detached(t);
+#endif
+    pthread_mutex_unlock(&lock);
+#ifdef _WIN32
+    if (detached_tls) _aligned_free(detached_tls);
+#else
+    (void)detached_tls;
+#endif
     return 0;
 }
 static ABI __attribute__((noreturn)) void thread_exit(void *value) {

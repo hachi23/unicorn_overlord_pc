@@ -41,7 +41,11 @@ sceVideoOut* (gpu/platform/video_out.cpp) -> flip thread: vblank, flip events, p
    lists and the main context, which flips) are replayed: one 544-byte **record** per draw
    (texture slots, constant buffer addresses, vertex streams), vertex pulling in the shaders,
    bindless textures, consecutive draws with the same pipeline and target batched into one
-   `vkCmdDrawIndexedIndirect`. Two frames in flight. The display image is copied into one of
+   `vkCmdDrawIndexedIndirect`. Within a batch, draws with consecutive record numbers,
+   matching primitive and identical index data share an index upload and an instanced
+   command. The vertex shader selects each draw's record with `gl_InstanceIndex`.
+   A draw invalidates the target's cached clear color even inside an existing pass.
+   Two frames in flight. The display image is copied into one of
    four images the presenter samples.
 5. **Command buffers** (`gpu/platform/gnm.cpp`). `sceGnmSubmit*` copies the submitted buffers
    and a command thread walks their PM4 packets for what the game waits on: `WRITE_DATA`,
@@ -87,7 +91,7 @@ The game has 1743 shader blobs (1731 unique; 620 VS, 1120 PS, 3 CS); `ns_find_sh
 1728 VS/PS containers. Two pixel shaders (`e041714c` and `546af9ea`) exceed 64 KiB.
 The scanner includes the declared code length in the search window and verifies the
 footer displacement. The translator supports reciprocal square root and median of three
-floats. Cache version 5 regenerates shaders on the next launch.
+floats. Cache version 6 regenerates shaders on the next launch. It reuses sampled images within a block and skips unused SCC votes.
 
 The model (`src/native_shader_spirv.c` top comment has the details):
 
@@ -170,6 +174,17 @@ Symptoms and where to look first:
 - **Crash at boot in the command thread**: resolve the address with `addr2line -e out/vwport`
   (static build, load base 0x400000).
 - **A GPU crash** prints `GPU crash: the graphics device was lost` and exits with 23.
+
+- **Display disconnect on Linux** logs `Display connection lost (X11)` and exits with 24.
+  Xlib's default fatal I/O exit runs global destructors while detached threads may still
+  wait on the video port. Keep the handler installed after SDL video initialization.
+  To test under X11 or Xwayland, run the following from the checkout root with SDL3
+  and X11 development files installed. The test closes its own client socket.
+
+  ```sh
+  c++ -std=c++23 -Igpu/platform tests/test_x11_disconnect.cpp $(pkg-config --cflags --libs sdl3 x11) -o out/x11-disconnect-test
+  SDL_VIDEODRIVER=x11 out/x11-disconnect-test
+  ```
 
 ## 6. How to verify a change
 

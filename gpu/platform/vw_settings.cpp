@@ -4,6 +4,7 @@
 #include "../vwgpu.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -22,6 +23,9 @@ const char* Path() {
     return env && env[0] ? env : "vw.ini";
 }
 
+// Owned by the presenter after Load. Never confirm a new restart request
+// using frames from the process that requested it.
+unsigned confirmation_frames;
 std::mutex text_mutex;
 std::map<std::string, std::string> texts; // key_map, pad_map, button_icons
 // Keys this build does not know (the other renderer's settings): written back unchanged.
@@ -63,7 +67,7 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         return;
     }
     if (key == "menu_tab") {
-        v.menu_tab = i >= 0 && i <= 3 ? i : 0;
+        v.menu_tab = i >= 0 && i <= 4 ? i : 0;
         return;
     }
     if (key == "show_fps") {
@@ -136,6 +140,17 @@ void Load() {
         std::scoped_lock lock{text_mutex};
         extras.clear();
     }
+    const auto enabled = [](const char* key) {
+        const char* value = std::getenv(key);
+        return value && !std::strcmp(value, "1");
+    };
+    v.deck = enabled("VW_DECK");
+    if (v.deck) {
+        v.render_resolution = VwGraphics::ParseResolution("720p");
+        v.aspect_ratio = VwGraphics::ParseAspectRatio("16:10");
+        v.display_mode = VwGraphics::Borderless;
+        v.vsync = false;
+    }
     if (FILE* file = std::fopen(Path(), "r")) {
         char line[1280];
         while (std::fgets(line, sizeof(line), file)) {
@@ -172,6 +187,14 @@ void Load() {
     v.startup_aspect_ratio = v.aspect_ratio;
     v.startup_text_language = v.text_language;
     v.startup_renderer = v.renderer;
+    confirmation_frames = v.restart_unconfirmed ? 600 : 0;
+}
+
+void NotePresentedFrame() {
+    if (!confirmation_frames || --confirmation_frames) return;
+    Get().restart_unconfirmed = false;
+    Save();
+    std::puts("Settings: graphics options confirmed after restart");
 }
 
 bool GraphicsNeedRestart() {
@@ -194,6 +217,7 @@ void Save() {
     }
     std::fprintf(file, "# vw settings (in-game menu: Insert / R3+L2)\nshow_fps=%d\ncheck_updates=%d\n",
                  int(v.show_fps.load()), int(v.check_updates.load()));
+
     std::fprintf(file,
                  "overlay_fps=%d\noverlay_frametime=%d\noverlay_resolution=%d\noverlay_gpu=%d\n"
                  "overlay_cpu=%d\noverlay_ram=%d\noverlay_vram=%d\noverlay_scale=%d\noverlay_corner=%d\n"
@@ -272,12 +296,9 @@ enum Row {
 };
 
 constexpr const char* DisplayModes[] = {"Windowed", "Borderless", "Fullscreen"};
-constexpr const char* ResolutionNames[] = {"1080p (native)", "720p", "900p", "1800p (supersampling)",
-                                           "4K (supersampling)", "1440p (experimental)"};
 constexpr const char* IconKeys[] = {"auto", "playstation", "xbox", "nintendo"};
 constexpr const char* IconNames[] = {"Auto", "PlayStation", "Xbox", "Nintendo"};
 constexpr const char* AspectNames[] = {"16:9", "21:9 (ultrawide)", "32:9 (super ultrawide)", "16:10 (Steam Deck)"};
-static_assert(std::size(ResolutionNames) == G::Resolutions.size());
 static_assert(std::size(AspectNames) == G::AspectRatios.size());
 
 const VwgpuSettingRow Rows[RowCount] = {
@@ -287,13 +308,11 @@ const VwgpuSettingRow Rows[RowCount] = {
     {"VSync", "Waits for the monitor: no tearing, slightly more input delay.", VWGPU_ROW_SWITCH, 0, nullptr, 1, 0,
      0, 0, nullptr},
     {"Render Resolution",
-     "The size the game is drawn at: lower is faster, higher is sharper.\nAbove 1080p it supersamples: drawn "
-     "larger and averaged down, for smooth edges.\nTakes effect the next time the game "
-     "starts.",
-     VWGPU_ROW_CHOICE, int(std::size(ResolutionNames)), ResolutionNames, 0, 0, 0, 0, nullptr},
+     "Higher resolutions sharpen the image and use more GPU power. Eco lowers power use.\n"
+     "Restart to apply. For frame limits, hold LT and click the right stick, or press Insert.",
+     VWGPU_ROW_CHOICE, int(G::Resolutions.size()), G::ResolutionNames.data(), 0, 0, 0, 0, nullptr},
     {"Aspect Ratio",
-     "Experimental. Wider than 16:9 shows more of the scene at the sides, for an ultrawide monitor; "
-     "menus stay 16:9 in the middle.\nTakes effect the next time the game starts.",
+     "16:10 shows more above and below. Ultrawide shows more on the sides. Restart to apply.",
      VWGPU_ROW_CHOICE, int(std::size(AspectNames)), AspectNames, 0, 0, 0, 0, nullptr},
     {"FSR 1 Upscaling", "Upscales a render resolution smaller than the window with AMD FSR 1.", VWGPU_ROW_SWITCH,
      0, nullptr, 0, 0, 0, 0, nullptr},
@@ -310,6 +329,20 @@ const VwgpuSettingRow Rows[RowCount] = {
      "Shows the frame rate and other measurements in a corner.\nMore settings: Insert or R3+L2.", VWGPU_ROW_SWITCH, 0,
      nullptr, 0, 0, 0, 0, nullptr},
 };
+
+// The native menu retains these rows for the lifetime of the process.
+// Keep base resolution labels independent of pending aspect ratio changes.
+const VwgpuSettingRow* ActiveRows() {
+    static const auto defaults = [] {
+        auto rows = std::to_array(Rows);
+        rows[DisplayMode].fallback = float(G::Borderless);
+        rows[Vsync].fallback = 0;
+        rows[Resolution].fallback = float(G::ParseResolution("720p"));
+        rows[AspectRatio].fallback = float(G::ParseAspectRatio("16:10"));
+        return rows;
+    }();
+    return VwSettings::Get().deck ? defaults.data() : Rows;
+}
 
 int IconIndex() {
     const std::string key = VwSettings::Text("button_icons");
@@ -379,7 +412,7 @@ extern "C" void vwgpu_register_battle_timer_slot(uint32_t* slot) {
 }
 
 extern "C" int vwgpu_setting_rows(const VwgpuSettingRow** rows) {
-    if (rows) *rows = Rows;
+    if (rows) *rows = ActiveRows();
     return RowCount;
 }
 
@@ -403,7 +436,7 @@ extern "C" float vwgpu_setting_value(int row) {
 extern "C" void vwgpu_setting_set(int row, float value) {
     if (row <= Heading || row >= RowCount || value != value) return;
     auto& v = VwSettings::Get();
-    const auto& r = Rows[row];
+    const auto& r = ActiveRows()[row];
     // The game moves sliders in float steps: round to the nearest whole value.
     const int i = int(value + (value < 0 ? -0.5f : 0.5f));
     const int choice = std::clamp(i, 0, std::max(r.count - 1, 0));

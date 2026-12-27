@@ -9,7 +9,9 @@ A native Linux and Windows port of the PlayStation 4 version of **Unicorn Overlo
 
 ### In the game: Insert (or R3+L2) > Performance > Renderer > shadPS4 > Apply and restart.
 
-### If that does not work: download the shadPS4 edition (`Unicorn-Overlord-shadPS4-PC-windows.zip` or `Unicorn-Overlord-shadPS4-x86_64.AppImage`) from the [latest release](https://github.com/hachi23/unicorn_overlord_pc/releases/latest).
+If an older shadPS4-only installation reports no updates, download the standard desktop
+package from the [latest release](https://github.com/hachi23/unicorn_overlord_pc/releases/latest).
+Back up your `data/` folder before migrating. The v1.8.0 desktop package includes both renderers.
 
 The native renderer (the default since v1.6.0) is faster but experimental. shadPS4 is the
 renderer of v1.5.2 and earlier: slower, but longer tested. Since v1.6.1 the game asks which one
@@ -43,8 +45,8 @@ PC doesn't have is the PS4's operating system and GPU, so this project supplies 
    graphics library are taken over and drawn directly with Vulkan; its GPU shaders are translated
    to SPIR-V from your `eboot.bin` at the first start. There is no GPU emulation (see
    [below](#renderer-experimental)).
-5. **Start program** (`launcher/`): a one-time setup that installs your dump, then starts the
-   game; the in-game menu is Dear ImGui (`gpu/platform/vw_overlay.cpp`).
+5. **Start program** (`launcher/`): installs your dump once and offers graphics settings before launch.
+   The in-game menu uses Dear ImGui (`gpu/platform/vw_overlay.cpp`).
 
 Only the dump listed above is supported.
 
@@ -64,8 +66,8 @@ It has both renderers, and you can [switch between them](#switching-the-renderer
 
 The shadPS4 renderer is built from the
 [`shadps4-edition`](https://github.com/hachi23/unicorn_overlord_pc/tree/shadps4-edition) branch.
-Releases also carry the shadPS4 edition (`Unicorn-Overlord-shadPS4-...`), with only the shadPS4
-renderer, so installs of it keep updating. New installs don't need it.
+The [v1.8.0 release](https://github.com/hachi23/unicorn_overlord_pc/releases/tag/v1.8.0)
+omits the separate shadPS4-only binaries that older updaters look for.
 
 - **Linux:** make the `.AppImage` executable (`chmod +x`) and run it. It keeps its `data/`
   folder next to the `.AppImage`.
@@ -109,14 +111,35 @@ start), FSR 1 upscaling, sharpening and its strength, button icons, the stick de
 performance overlay.
 Settings are saved in `vw.ini`; **Restore Defaults** resets them too.
 
-> **Every render resolution change requires a restart.** Press **Insert** to open the overlay
-> menu, change the resolution under **Performance**, then choose **Apply and restart**. If you
-> change it in the game's **System → Options → PC** section, close and relaunch the game.
+### Launch options
+
+Choose **Display** for resolution, aspect ratio, window settings, frame rate and VSync.
+**Image** controls Anime4K, FSR 1, sharpening, and the performance overlay. It includes a
+renderer selector when both renderers are installed. Press **Play** to save and start with
+these settings. Use `--play` to skip this panel on later launches.
+
+Use LB/RB or Q/E to switch tabs. Move up and down to select a setting and left or right
+to change it. The Menu button or P starts the game. B or Escape returns to Play, then exits
+without saving. Once in the game, changing resolution or aspect ratio requires a restart.
+
+### Steam library on Linux
+
+Sign in to the Steam desktop client once, then exit Steam before adding a new shortcut.
+Open the launcher and choose **Steam → Add to Steam**. Select the account first if several
+are installed. The launcher preserves existing shortcuts and backs up replaced artwork
+under the account's `config/vw-backups`. Restart Steam to reload the library art.
+
+Artwork uses local game files. Install `rsvg-convert` for the framed tiles, map background
+and transparent wordmark. To supply your own images, choose **PNG folder** and select a
+directory containing any of `cover.png`, `wide.png`, `hero.png`, `logo.png` or `icon.png`.
+Use a transparent PNG for the logo. The folder chooser works best in Desktop Mode.
+
+### In-game settings
 
 In game, **Insert** (R3+L2 on a controller) opens the port's overlay menu with every setting, and a
 **Quit game** button at the bottom. The game's own menus also get an **Exit Game** entry: on the
 title menu and in the System submenu of the battle map's Stage Menu and the world map's
-Overworld Menu (with the game's Yes/No question). The menu has four tabs:
+Overworld Menu (with the game's Yes/No question). The menu has five tabs.
 
 - **Image:** display mode, **Screen fit** (Fit with bars, or Stretch to fill non-16:9 screens
   such as 16:10), VSync, **Anime4K**, FSR 1 and RCAS sharpening. Anime4K (Fast or
@@ -127,7 +150,7 @@ Overworld Menu (with the game's Yes/No question). The menu has four tabs:
 - **Performance:** **FPS limit** (Off, 50, 45, 40 or 30: less GPU work, heat and battery use;
   the game keeps its normal speed; on a 60 Hz screen 30 is the smoothest), render resolution and,
   on the shadPS4 renderer, frames queued and shader compilation.
-- **Overlay:** the performance overlay, language choice, **Unlock True Zenoiran difficulty**
+- **Extras** includes the performance overlay, language choice, **Unlock True Zenoiran difficulty**
   (offers True Zenoiran at the New Game difficulty prompt after Palevia Harbor without needing a
   cleared save; `unlock_true_zenoiran=1` in `vw.ini` or `VW_UNLOCK_TRUE_ZENOIRAN=1`), and update checks.
 - **Controls:** keyboard and controller button bindings, saved in `vw.ini`, and the
@@ -136,7 +159,9 @@ Overworld Menu (with the game's Yes/No question). The menu has four tabs:
   The **stick dead zone** (15% by default) stops sticks that rest off centre from drifting:
   raise it if the cursor or camera still moves by itself.
 
-Settings are kept in `vw.ini` in the data directory. The Overlay tab also has a
+- **Trophies** shows progress, filters and notification previews.
+
+Settings are kept in `vw.ini` in the data directory. The Extras tab also has a
 **Change game folder** button to reopen setup.
 
 **Updates:** at start the program looks for a newer release on GitHub and asks before
@@ -149,9 +174,51 @@ data directory. When the game stops with an error, the start program offers to s
 diagnostics ZIP (the run log with your folders redacted, shown for review first) to attach to
 your issue. No game files or saves are included.
 
+### Experimental high refresh
+
+On the native renderer with CUSA36381 v01.04, set `VW_HIGH_REFRESH=90` or
+`VW_HIGH_REFRESH=120` before launch. Leave the FPS limit off. For Steam on Linux,
+use `VW_HIGH_REFRESH=120 %command%`. Remove the variable to return to the default.
+Leave `VW_VBLANK_HZ` alone. Raising it by itself speeds up the game.
+
+The game targets 60 simulation updates per second and samples compatible sprite
+animations between updates. Discrete poses and camera motion may still repeat.
+A high-refresh display and enough GPU headroom are needed to see the extra frames.
+This mode is experimental. See [timing and compatibility](docs/dev/NATIVE_PERFORMANCE.md#experimental-high-refresh-mode).
+
+For the separate variable timing experiment, use `VW_VARIABLE_FPS=120 %command%`
+on Steam for Linux. It accepts a ceiling of 61–240 Hz and takes precedence over
+`VW_HIGH_REFRESH`. It advances supported animation tracks and map cursor motion
+using elapsed time. Gameplay scripts, combat and input consumption still run at
+60 Hz. See [scope and tests](docs/dev/unicorn/VARIABLE_TIMING_RESEARCH.md).
+
 ### Render resolution
 
-The game renders at 1920×1080 by default. Set another size in the menu (Performance, applied on
+On integrated AMD graphics, the native renderer uses a faster 17-sample blur for the
+title and map effects. It approximates the original 127-sample filter, so blurred edges
+can look different. Set `VW_NATIVE_FAST_BLUR=0` before starting to restore the original,
+or `VW_NATIVE_FAST_BLUR=1` to try it on other GPUs. For a 1280×800 handheld, try 720p
+with the 16:10 aspect ratio. [Measurements and test setup](docs/dev/NATIVE_PERFORMANCE.md).
+
+The Linux launcher uses the same resolution and aspect settings on handhelds and desktops.
+The Deck shortcut starts at 720p with 16:10 framing (1280×800) and respects saved choices.
+Open **System → Options → PC** or hold LT and click the right stick, then select **Performance**.
+Save your game before applying a restart. Frame limits are under **Performance**.
+
+After a renderer, resolution or aspect change, let the game display 600 frames
+(about 10 seconds at 60 fps). Confirmation works with the overlay closed.
+If the game exits sooner, the next launch can restore the previous settings.
+
+Steam's `SteamDeck=1` enables the Deck defaults. Set `VW_DECK=0` to opt out,
+or disable individual optimizations with `VW_WHOLE_TILES=0` or `VW_NATIVE_PREALLOC_UPLOAD=0`.
+The older `UO_ECO=1` shortcut forces 60% scale unless `VW_RENDER_SCALE` is set.
+
+At 16:10, Eco renders at 1152×720, 900p at 1600×1000, native at 1920×1200,
+1440p at 2560×1600, 1800p at 3200×2000 and 4K at 3840×2400.
+These are internal render sizes. Higher settings can increase power use and reduce frame rate.
+For a 4K TV, 16:9 with 4K targets 3840×2160.
+
+The standard desktop configuration renders at 1920×1080 by default. Set another size in the menu (Performance, applied on
 restart) or with `VW_RENDER_SCALE`: `720p` and `900p` for weak GPUs, `1440p` (experimental, see [map blur](docs/KNOWN_ISSUES.md)), `1800p` and `4K`
 for supersampling: the game is drawn larger and averaged down to the window, which gives smooth
 edges and sharper art (the port has no separate anti-aliasing setting; the game's art is mostly
@@ -330,7 +397,7 @@ out/vwport out/boot-linked.bin --app0 <game folder> --check-imports
 | In-game menu | `gpu/platform/vw_overlay.cpp` | The Dear ImGui menu and FPS overlay; settings in `gpu/platform/vw_settings.cpp` |
 | Per-game settings | `scripts/game_profiles.py` | Launch defaults and GPU workarounds for each title |
 | Mods and patches | `scripts/mods.py`, `scripts/mod_manager.py`, `scripts/mod_tools.py`, `scripts/patches.py` | GUI Mod Manager, Switch mod support, texture/authoring CLI, and XML patches ([Beginner's Modding Guide](docs/MODDING_GUIDE.md), [reference](docs/MODS.md)) |
-| Start program | `launcher/` | One-time setup (check and install the dump), then starts the game |
+| Start program | `launcher/` | Game setup, graphics selection and Steam integration |
 | Game hooks | `src/unicorn_*.h` | Render size, button icon layouts |
 
 Developer notes (state, open problems, reverse-engineering findings) are in

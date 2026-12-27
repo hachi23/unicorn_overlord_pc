@@ -1,10 +1,15 @@
 import json
+import re
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 import paths  # noqa: F401  (puts scripts/ on sys.path)
 import graphics_options as g
+
+sys.path.insert(0, str(paths.ROOT / 'launcher'))
+import launch_panel as panel
 
 
 class GraphicsOptionsTest(unittest.TestCase):
@@ -15,6 +20,34 @@ class GraphicsOptionsTest(unittest.TestCase):
 
     def tearDown(self):
         self.temp.cleanup()
+
+    def test_deck_defaults_do_not_override_saved_linux_choices(self):
+        options, _ = g.prepare(self.ini, self.state, deck=True)
+        self.assertEqual((options['render_resolution'], options['aspect_ratio']), ('720p', '16:10'))
+        for scale in g.RESOLUTIONS:
+            g.write_keys(self.ini, {'render_resolution': scale, 'aspect_ratio': '16:9'})
+            for deck in (True, False):
+                actual, _ = g.prepare(self.ini, self.state, deck=deck)
+                self.assertEqual((actual['render_resolution'], actual['aspect_ratio']), (scale, '16:9'))
+
+    def test_migrate_old_deck_profiles_once(self):
+        for old, scale in [('0', '720p'), ('1', '0.6')]:
+            self.ini.write_text(f'deck_eco={old}\nrender_resolution=native\nvsync=0\n')
+            options, _ = g.prepare(self.ini, self.state, deck=True)
+            self.assertEqual(options['render_resolution'], scale)
+            self.assertNotIn('deck_eco', g.read_ini(self.ini))
+            self.assertEqual(g.read_ini(self.ini)['vsync'], '0')
+            g.write_keys(self.ini, {'render_resolution': 'native'})
+            self.assertEqual(g.prepare(self.ini, self.state, deck=True)[0]['render_resolution'], 'native')
+
+    def test_deck_failed_restart_restores_eco(self):
+        g.write_keys(self.ini, {'deck_eco': '1'})
+        g.prepare(self.ini, self.state, deck=True)
+        g.write_keys(self.ini, {'render_resolution': '4K', 'restart_unconfirmed': '1'})
+        g.prepare(self.ini, self.state, restarted=True, deck=True)
+        options, reverted = g.prepare(self.ini, self.state, deck=True)
+        self.assertTrue(reverted)
+        self.assertEqual(options['render_resolution'], '0.6')
 
     def test_defaults_and_invalid_values(self):
         self.ini.write_text('render_resolution=8K\naspect_ratio=5:4\nrenderer=opengl\n', encoding='utf-8')
@@ -74,6 +107,55 @@ class GraphicsOptionsTest(unittest.TestCase):
         g.write_keys(self.ini, {'restart_unconfirmed': '0'})  # the game confirmed
         g.prepare(self.ini, self.state)
         self.assertEqual(json.loads(self.state.read_text())['last_good']['render_resolution'], '1800p')
+
+    def test_preset_sizes_agree_across_all_four_consumers(self):
+        # 1. C++ header (gpu/platform/vw_graphics.h)
+        header = (paths.ROOT / 'gpu/platform/vw_graphics.h').read_text(encoding='utf-8')
+        cpp_res = tuple(re.findall(r'"([^"]+)"', re.search(r'Resolutions\s*=\s*\{(.*?)\};', header, re.S).group(1)))
+        cpp_heights = tuple(
+            int(v) for v in re.findall(r'\d+', re.search(r'ResolutionHeights\s*=\s*\{(.*?)\};', header, re.S).group(1))
+        )
+        cpp_names_1610 = tuple(
+            re.findall(r'"([^"]+)"', re.search(r'ResolutionNames1610\s*=\s*std::to_array<const char\*>\(\{(.*?)\}\);', header, re.S).group(1))
+        )
+        cpp_aspects = tuple(re.findall(r'"([^"]+)"', re.search(r'AspectRatios\s*=\s*\{(.*?)\};', header, re.S).group(1)))
+        self.assertEqual(cpp_res, g.RESOLUTIONS)
+        self.assertEqual(cpp_heights, tuple(g.RESOLUTION_HEIGHTS[k] for k in g.RESOLUTIONS))
+        self.assertEqual(cpp_aspects, g.ASPECT_RATIOS)
+        for key, label in zip(cpp_res, cpp_names_1610):
+            w, h = g.render_size(key, '16:10')
+            self.assertIn(f'{w} x {h}', label, key)
+
+        # 2. C probe (src/probe.c): parse render_scale_value() factors and mirror unicorn_render_size()
+        probe = (paths.ROOT / 'src/probe.c').read_text(encoding='utf-8')
+        scale_fn = re.search(r'static float render_scale_value\(const char \*text\)\s*\{(.*?)\n\}', probe, re.S).group(1)
+        probe_scales = {}
+        for line in scale_fn.splitlines():
+            m = re.search(r'return\s+([^;]+);', line)
+            if not m or 'strtof' in m.group(1):
+                continue
+            val = eval(m.group(1).replace('f', ''))
+            for token in re.findall(r'render_scale_prefix\(text,\s*"([^"]+)"\)', line):
+                probe_scales[token] = val
+
+        for key in g.RESOLUTIONS:
+            low = key.lower()
+            scale = probe_scales[low] if low in probe_scales else float(key)
+            self.assertEqual(int(1080.0 * scale + 0.5) & ~1, g.RESOLUTION_HEIGHTS[key], key)
+            for aspect in g.ASPECT_RATIOS:
+                ratio = 64.0 / 27.0 if aspect == '21:9' else (
+                    int(aspect.split(':')[0]) / int(aspect.split(':')[1])
+                )
+                if ratio < 16.0 / 9.0 - 0.001:
+                    pw = int(1920.0 * scale + 0.5) & ~1
+                    ph = int(pw / ratio + 0.5) & ~1
+                else:
+                    ph = int(1080.0 * scale + 0.5) & ~1
+                    pw = int(ph * ratio + 0.5) & ~1
+                # 3. Python settings (scripts/graphics_options.py)
+                self.assertEqual(g.render_size(key, aspect), (pw, ph), (key, aspect))
+                # 4. Launch panel (launcher/launch_panel.py)
+                self.assertEqual(panel.resolution(key, aspect), f'{pw} × {ph}', (key, aspect))
 
 
 if __name__ == '__main__':

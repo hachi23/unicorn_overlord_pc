@@ -79,6 +79,8 @@ unsigned vwgpu_symbol_count(void);
  * (VkInstance, VkPhysicalDevice, VkDevice, VkQueue as pointers) and graphics queue family.
  * 0 before the presenter exists. Submits to the queue hold vwgpu_queue_lock. */
 int vwgpu_vulkan_handles(void **instance, void **physical, void **device, void **queue, uint32_t *family);
+/* Embedded native blur shader compiled with the other platform shaders. */
+const uint32_t *vwgpu_blur_shader(uint32_t *bytes);
 void vwgpu_queue_lock(void);
 void vwgpu_queue_unlock(void);
 /* Implemented by the native renderer: the image it rendered for the display buffer at that

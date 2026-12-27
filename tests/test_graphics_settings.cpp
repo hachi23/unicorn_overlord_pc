@@ -194,5 +194,39 @@ int main() {
     vwgpu_setting_set(icons, 0.0f);  // Auto: no key in the file
     assert(VwSettings::Text("button_icons").empty() && vwgpu_setting_value(icons) == 0.0f);
     std::remove(path);
+    _putenv_s("VW_DECK", "1");
+    VwSettings::Load();
+    assert(vwgpu_setting_rows(&rows) == 11);
+    assert(!std::strcmp(rows[resolution].label, "Render Resolution"));
+    assert(!std::strcmp(rows[aspect].label, "Aspect Ratio"));
+    assert(rows[resolution].count == int(G::Resolutions.size()));
+    assert(v.render_resolution == 1 && v.aspect_ratio == 3);
+    assert(rows[resolution].fallback == 1 && rows[aspect].fallback == 3);
+    for (int index : {2, 0, 5, 3, 4, 6, 1}) {
+        vwgpu_setting_set(resolution, float(index));
+        assert(VwSettings::GraphicsNeedRestart());
+        VwSettings::Load();
+        assert(vwgpu_setting_value(resolution) == float(index));
+        assert(!VwSettings::GraphicsNeedRestart());
+    }
+    vwgpu_setting_set(aspect, 0);
+    vwgpu_setting_set(resolution, 5);
+    VwSettings::Load();
+    assert(v.aspect_ratio == 0 && v.render_resolution == 5);
+    assert(Read(path).find("deck_eco=") == std::string::npos);
+    // A graphics trial must confirm without a visible overlay. A subsequent
+    // restart request belongs to the next process, even if this one still draws.
+    v.restart_unconfirmed = true;
+    VwSettings::Save();
+    VwSettings::Load();
+    for (int i = 0; i < 599; ++i) VwSettings::NotePresentedFrame();
+    assert(v.restart_unconfirmed);
+    VwSettings::NotePresentedFrame();
+    assert(!v.restart_unconfirmed);
+    assert(Read(path).find("restart_unconfirmed=0") != std::string::npos);
+    v.restart_unconfirmed = true;
+    VwSettings::NotePresentedFrame();
+    assert(v.restart_unconfirmed);
+    std::remove(path);
     std::puts("PASS: graphics settings");
 }

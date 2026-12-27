@@ -247,7 +247,13 @@ def main():
     derived = []
     import graphics_options
     import diagnostics
-    graphics, reverted = graphics_options.prepare(env['VW_CONFIG'], out / 'graphics_state.json', restarted)
+    graphics_options.apply_launch_defaults(env)
+    graphics, reverted = graphics_options.prepare(
+        env['VW_CONFIG'], out / 'graphics_state.json', restarted, deck=env.get('VW_DECK') == '1')
+    # Legacy shortcut override. An explicit VW_RENDER_SCALE takes priority over UO_ECO.
+    if env.get('UO_ECO') == '1' and not env.get('VW_RENDER_SCALE'):
+        env['VW_RENDER_SCALE'] = '0.6'
+        derived.append('VW_RENDER_SCALE')
     if reverted:
         LOG.write('Graphics: the last restart never reached the game; previous options restored')
     support = {**diagnostics.system_info(), 'port_version': port_version(), 'graphics': graphics}
@@ -332,9 +338,6 @@ def main():
                              patch_requirements, selected_patches)
         helper = PORT / 'bin' / ('shader-convert.exe' if WINDOWS else 'shader-convert')
         if renderer == 'native' and helper.is_file() and not env.get('VW_PROBE'):
-            if graphics['render_resolution'] == '1440p' and 'VW_RENDER_SCALE' not in env:
-                env['VW_RENDER_SCALE'] = '1.333333333'
-                derived.append('VW_RENDER_SCALE')
             if ('VW_NATIVE_SHADERS' not in env and game_title_id(game) == 'CUSA36381'
                     and game_app_version(game) == '01.04'):
                 import shader_cache

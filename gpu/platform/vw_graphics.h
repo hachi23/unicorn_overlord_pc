@@ -19,11 +19,19 @@ inline constexpr std::array<const char*, DisplayModeCount> DisplayModeNames = {
 /// Render resolutions: the game's 1920x1080 frame drawn at another size (the probe's render
 /// scale patch, src/unicorn_render_scale.h) and scaled to the window. Index 0 is the default.
 /// Append the experimental option to preserve existing indices.
-inline constexpr std::array<std::string_view, 6> Resolutions = {"native", "720p", "900p", "1800p",
-                                                                "4K", "1440p"};
+inline constexpr std::array<std::string_view, 7> Resolutions = {"native", "720p", "900p", "1800p",
+                                                                "4K", "1440p", "0.6"};
 
 /// Height of each entry of Resolutions.
-inline constexpr std::array<int, 6> ResolutionHeights = {1080, 720, 900, 1800, 2160, 1440};
+inline constexpr std::array<int, 7> ResolutionHeights = {1080, 720, 900, 1800, 2160, 1440, 648};
+
+// The probe accepts numeric scale factors. Keep the original indices and
+// expose the power-saving scale through the same selector on every platform.
+inline constexpr auto ResolutionNames = std::to_array<const char*>({
+    "1080p (native)", "720p", "900p", "1800p", "4K", "1440p (experimental)", "Eco (60%)"});
+inline constexpr auto ResolutionNames1610 = std::to_array<const char*>({
+    "1920 x 1200", "1280 x 800", "1600 x 1000", "3200 x 2000", "3840 x 2400", "2560 x 1600", "Eco 1152 x 720"});
+static_assert(ResolutionNames.size() == Resolutions.size() && ResolutionNames1610.size() == Resolutions.size());
 
 struct Size {
     int w, h;

@@ -25,6 +25,7 @@ void runtime_restart_with(const char* name); // the same with another command (V
 int runtime_pad_button_count(void);
 const char* runtime_pad_button_name(int i);
 void runtime_pad_describe(int keyboard, int i, char* out, size_t size);
+int runtime_pad_conflict(int keyboard, int i, int source);
 void runtime_pad_bind(int keyboard, int i, int source);
 void runtime_pad_reset(int keyboard);
 void runtime_pad_spec(int keyboard, char* out, size_t size);
@@ -100,11 +101,32 @@ std::chrono::steady_clock::time_point last_present{};
 float last_frame_ms = 0.0f;
 float frame_ms_avg = 0.0f;
 
+bool pad_navigation = false;
+int focus_tab = -1;
+bool clear_binding = false;
+// ImGui scrolls the viewport for analog stick events. Use the same focus
+// movement as the D-pad, keeping both input sources independent on release.
+unsigned directions[4]{};
+void Direction(ImGuiKey key, unsigned source, bool down) {
+    auto& held = directions[key - ImGuiKey_GamepadDpadLeft];
+    held = down ? held | source : held & ~source;
+    ImGui::GetIO().AddKeyEvent(key, held != 0);
+}
+int pending_target = -1, pending_source = -1, conflict = -1;
+bool pending_keyboard = false;
+
 void SetOpen(bool value) {
     if (menu_open.exchange(value) == value) {
         return;
     }
-    ImGui::GetIO().MouseDrawCursor = value;
+    ImGui::GetIO().MouseDrawCursor = value && !pad_navigation;
+    binding_button = pending_target = -1;
+    if (!value) {
+        ImGui::GetIO().ClearInputKeys();
+        for (auto& held : directions) held = 0;
+        clear_binding = false;
+        focus_tab = -1;
+    }
     if (value) {
         requested_tab = VwSettings::Get().menu_tab;
     }
@@ -205,7 +227,7 @@ void Help(const char* text) {
 
 // Two-column rows: the name on the left, the control on the right.
 bool BeginRows(const char* id) {
-    if (!ImGui::BeginTable(id, 2, ImGuiTableFlags_SizingStretchProp)) {
+    if (!ImGui::BeginTable(id, 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg)) {
         return false;
     }
     ImGui::TableSetupColumn("name", ImGuiTableColumnFlags_WidthStretch, 0.52f);
@@ -271,10 +293,50 @@ std::string OverlayText() {
     return P::Format(sample, items, s.overlay_layout == 0);
 }
 
+void Section(const char* name) {
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(.97f,.83f,.56f,1));
+    ImGui::SeparatorText(name);
+    ImGui::PopStyleColor();
+}
+
+// The presentation thread owns both this bounded history and the menu.
+constexpr int HistorySize = 180;
+float intervals[HistorySize]{};
+int sample_count = 0, write_index = 0;
+
+void FrameHistory() {
+    if (!sample_count) return;
+    Section("Frame pacing");
+    const float average = frame_ms_avg;
+    const float peak = *std::max_element(intervals, intervals + sample_count);
+    ImGui::TextDisabled("Last %d frames", sample_count);
+    ImGui::SameLine();
+    ImGui::Text("     %.2f ms smoothed      /      %.2f ms peak", average, peak);
+    const auto start = ImGui::GetCursorScreenPos();
+    const float width = ImGui::GetContentRegionAvail().x, height = 114 * base_scale;
+    auto* draw = ImGui::GetWindowDrawList();
+    draw->AddRectFilled(start, ImVec2(start.x+width,start.y+height), IM_COL32(16,40,53,255), 5);
+    const float top = std::max(36.0f, peak * 1.1f);
+    const auto y = [&](float ms) { return start.y + height * (1.0f - ms / top); };
+    for (float ms : {1000.f/30, 1000.f/60}) {
+        draw->AddLine(ImVec2(start.x,y(ms)), ImVec2(start.x+width,y(ms)), IM_COL32(70,104,113,235));
+    }
+    const int first = sample_count == HistorySize ? write_index : 0;
+    const float step = width / HistorySize;
+    for (int i = 0; i < sample_count; ++i) {
+        const float ms = intervals[(first+i) % HistorySize];
+        const float x = start.x + (HistorySize - sample_count + i) * step;
+        draw->AddRectFilled(ImVec2(x,y(ms)), ImVec2(x+step-0.5f,start.y+height),
+                            ms > 25 ? IM_COL32(244,190,112,255) : IM_COL32(67,170,159,255));
+    }
+    ImGui::Dummy(ImVec2(width,height));
+    ImGui::TextDisabled("Lower is better. Gold marks intervals above 25 ms.");
+}
+
 void ImageTab() {
     namespace G = VwGraphics;
     auto& s = VwSettings::Get();
-    ImGui::SeparatorText("Display");
+    Section("Display");
     if (BeginRows("##display")) {
         ChoiceRow("Display mode", s.display_mode, G::DisplayModeNames.data(), nullptr, G::DisplayModeCount,
                   "Windowed, borderless window or exclusive fullscreen.");
@@ -293,7 +355,7 @@ void ImageTab() {
     const bool upscaling = iw < ww && ih < wh;
     const bool downscaling = iw > ww || ih > wh;
     const bool rcas_blocked = s.rcas && !s.rcas_applied;
-    ImGui::SeparatorText("Scaling and sharpening");
+    Section("Scaling and sharpening");
     if (BeginRows("##scaling")) {
         ChoiceRow("Anime4K", s.anime4k, G::Anime4kNames.data(), nullptr, G::Anime4kCount,
                   "Redraws the game's lines and art sharper. When the window is larger than the game's image "
@@ -311,7 +373,7 @@ void ImageTab() {
         ImGui::EndDisabled();
         ImGui::EndTable();
     }
-    ImGui::SeparatorText("Information");
+    Section("Information");
     if (BeginRows("##image_info")) {
         char text[96];
         std::snprintf(text, sizeof(text), "%d x %d", iw, ih);
@@ -332,31 +394,35 @@ void ImageTab() {
 void PerformanceTab() {
     namespace G = VwGraphics;
     auto& s = VwSettings::Get();
-    ImGui::SeparatorText("Frame rate");
+    Section("Frame rate");
     if (BeginRows("##frame_rate")) {
         ImGui::BeginDisabled(std::getenv("VW_FPS_LIMIT") && *std::getenv("VW_FPS_LIMIT"));
-        ChoiceRow("FPS limit", s.fps_limit, G::FpsLimitNames.data(), G::FpsLimits.data(), int(G::FpsLimits.size()),
+        static constexpr const char* deck_rates[] = {"60 FPS", "50 FPS", "45 FPS", "40 FPS", "30 FPS"};
+        static_assert(std::size(deck_rates) == G::FpsLimits.size());
+        ChoiceRow("FPS limit", s.fps_limit, s.deck ? deck_rates : G::FpsLimitNames.data(), G::FpsLimits.data(), int(G::FpsLimits.size()),
+                  s.deck ? "At 60 Hz, 30 FPS saves power with even pacing. Match other limits to the display refresh rate." :
                   "Shows fewer frames per second: less GPU work, heat and battery use (handhelds, laptops). "
                   "The game keeps its normal speed. On a 60 Hz screen 30 is the smoothest; 40 suits a 120 Hz "
                   "or variable refresh screen (Steam Deck: set the screen to 40 Hz too).");
         ImGui::EndDisabled();
         ImGui::EndTable();
     }
-    ImGui::SeparatorText("Applied on restart");
+    const char* scale = std::getenv("VW_RENDER_SCALE");
+    const char* aspect = std::getenv("VW_ASPECT_RATIO");
+    Section(scale && *scale && aspect && *aspect ? "Launcher settings" : "Applied on restart");
     if (BeginRows("##restart")) {
-        static const char* const resolution_labels[] = {"Native (1080p)", "720p (less GPU work)",
-                                                        "900p (less GPU work)", "1800p (supersampling)",
-                                                        "4K (supersampling)", "1440p (experimental)"};
-        ChoiceRow("Render resolution", s.render_resolution, resolution_labels, nullptr, int(G::Resolutions.size()),
-                  "Above 1080p, supersampling: drawn larger and averaged down to the window (smoother "
-                  "edges, sharper art, more GPU work). 720p and 900p: less GPU work for weak GPUs, softer image; the "
-                  "layout stays the same.");
+        const auto& resolution_labels = s.aspect_ratio == G::ParseAspectRatio("16:10")
+            ? G::ResolutionNames1610 : G::ResolutionNames;
+        if (scale && *scale) {
+            char size[48];
+            std::snprintf(size, sizeof(size), "%d x %d", s.image_width.load(), s.image_height.load());
+            InfoRow("Render resolution", s.image_width > 0 ? size : scale);
+        } else ChoiceRow("Render resolution", s.render_resolution, resolution_labels.data(), nullptr, int(G::Resolutions.size()),
+                  "Higher resolutions improve sharpness at a GPU cost. Eco uses 60% scale. Restart to apply.");
         static const char* const aspect_labels[] = {"16:9", "21:9 (ultrawide)", "32:9 (super ultrawide)", "16:10 (Steam Deck)"};
-        ChoiceRow("Aspect ratio (experimental)", s.aspect_ratio, aspect_labels, nullptr, int(G::AspectRatios.size()),
-                  "Wider than 16:9: more of the scene at the sides, for an ultrawide monitor. Menus and "
-                  "text stay 16:9 in the middle. On a 16:9 screen it shows black bars above and below. "
-                  "Experimental: not yet tested on an ultrawide monitor; reports are welcome (README, "
-                  "Ultrawide).");
+        if (aspect && *aspect) InfoRow("Aspect ratio", aspect);
+        else ChoiceRow("Aspect ratio (experimental)", s.aspect_ratio, aspect_labels, nullptr, int(G::AspectRatios.size()),
+                  "16:10 expands vertically. Ultrawide expands horizontally. Restart to apply.");
         // run.py: VW_RENDERERS lists the game executables this build has.
         if (const char* list = std::getenv("VW_RENDERERS"); list && std::strstr(list, "shadps4")) {
             static const char* const renderer_labels[] = {"Native (experimental)", "shadPS4"};
@@ -367,6 +433,7 @@ void PerformanceTab() {
         }
         ImGui::EndTable();
     }
+    if (ImGui::CollapsingHeader("Frame timing details")) FrameHistory();
 }
 
 // The remapping as vw.ini keeps it (key_map, pad_map); saved when the menu closes.
@@ -379,7 +446,18 @@ void StoreButtonMaps() {
     dirty = true;
 }
 
-// Called from HandleEvent (imgui_mutex held) while a button waits for its new key or pad button.
+void ProposeBinding(int source) {
+    conflict = runtime_pad_conflict(binding_keyboard, binding_button, source);
+    if (conflict == -1) {
+        runtime_pad_bind(binding_keyboard, binding_button, source);
+        StoreButtonMaps();
+    } else {
+        pending_target = binding_button;
+        pending_source = source;
+        pending_keyboard = binding_keyboard;
+    }
+}
+
 bool HandleBindingEvent(const SDL_Event& event) {
     if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat) {
         const SDL_Scancode code = event.key.scancode;
@@ -387,21 +465,20 @@ bool HandleBindingEvent(const SDL_Event& event) {
         // Esc cancels; Insert opens the menu; vw.ini can't hold names with , | or =.
         if (code != SDL_SCANCODE_ESCAPE && code != SDL_SCANCODE_INSERT && binding_keyboard && name && *name &&
             !std::strpbrk(name, ",|=")) {
-            runtime_pad_bind(1, binding_button, int(code));
-            StoreButtonMaps();
+            ProposeBinding(int(code));
         }
         binding_button = -1;
         return true;
     }
     if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
-        if (!binding_keyboard) {
-            runtime_pad_bind(0, binding_button, event.gbutton.button);
-            StoreButtonMaps();
+        if (!binding_keyboard && event.gbutton.button != SDL_GAMEPAD_BUTTON_BACK) {
+            ProposeBinding(event.gbutton.button);
         }
         binding_button = -1; // on a key binding, any pad button cancels
         return true;
     }
-    return event.type == SDL_EVENT_KEY_UP || event.type == SDL_EVENT_GAMEPAD_BUTTON_UP;
+    // ImGui must see the release of the button that started capture.
+    return false;
 }
 
 void ControlsTab() {
@@ -445,19 +522,22 @@ void ControlsTab() {
                               "camera drifts by itself.");
         }
     }
-    ImGui::TextWrapped("Choose a box, then press the new key or controller button (Esc cancels). Applied at "
-                       "once. Sticks and triggers stay as they are; keyboard sticks: WASD and the arrow keys.");
-    if (ImGui::BeginTable("##controls", 3, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg)) {
+    ImGui::TextWrapped("%s", pad_navigation ? "A   Remap      X   Clear      View   Cancel binding      B   Back"
+        : "Select a binding, then press its new input. Esc cancels. WASD and arrows also move the sticks.");
+    const bool pad_only = pad_navigation;
+    if (ImGui::BeginTable(pad_only ? "##pad_controls" : "##controls", pad_only ? 2 : 3, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg)) {
         ImGui::TableSetupColumn("PS4 button", ImGuiTableColumnFlags_WidthStretch, 0.8f);
-        ImGui::TableSetupColumn("Keyboard", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+        if (!pad_only) ImGui::TableSetupColumn("Keyboard", ImGuiTableColumnFlags_WidthStretch, 1.0f);
         ImGui::TableSetupColumn("Controller", ImGuiTableColumnFlags_WidthStretch, 1.2f);
+        ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
         ImGui::TableHeadersRow();
+        ImGui::PopItemFlag();
         for (int i = 0; i < count; ++i) {
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
             ImGui::AlignTextToFramePadding();
             ImGui::TextUnformatted(labels[i]);
-            for (int keyboard = 1; keyboard >= 0; --keyboard) {
+            for (int keyboard = pad_only ? 0 : 1; keyboard >= 0; --keyboard) {
                 ImGui::TableNextColumn();
                 char text[160];
                 if (binding_button == i && binding_keyboard == bool(keyboard)) {
@@ -473,7 +553,8 @@ void ControlsTab() {
                     binding_button = i;
                     binding_keyboard = keyboard;
                 }
-                if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+                if ((ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) ||
+                    (ImGui::IsItemFocused() && clear_binding)) {
                     runtime_pad_bind(keyboard, i, -1); // right click: clear
                     StoreButtonMaps();
                 }
@@ -482,12 +563,33 @@ void ControlsTab() {
         }
         ImGui::EndTable();
     }
-    ImGui::TextDisabled("Right click a box to clear it.");
-    if (ImGui::Button("Reset keyboard")) {
-        runtime_pad_reset(1);
-        StoreButtonMaps();
+    if (pending_target >= 0 && !ImGui::IsPopupOpen("Binding conflict")) ImGui::OpenPopup("Binding conflict");
+    if (pending_target >= 0 && ImGui::BeginPopupModal("Binding conflict", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (conflict == -2) ImGui::TextUnformatted("This key also controls a stick or the touchpad.");
+        else ImGui::Text("This input already controls %s.", labels[conflict]);
+        ImGui::Text("Also bind it to %s?", labels[pending_target]);
+        if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight)) {
+            pending_target = -1;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SetItemDefaultFocus();
+        ImGui::SameLine();
+        if (ImGui::Button("Bind both") && pending_target >= 0) {
+            runtime_pad_bind(pending_keyboard, pending_target, pending_source);
+            StoreButtonMaps();
+            pending_target = -1;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
     }
-    ImGui::SameLine();
+    if (!pad_navigation) ImGui::TextDisabled("Right click a box to clear it.");
+    if (!pad_only) {
+        if (ImGui::Button("Reset keyboard")) {
+            runtime_pad_reset(1);
+            StoreButtonMaps();
+        }
+        ImGui::SameLine();
+    }
     if (ImGui::Button("Reset controller")) {
         runtime_pad_reset(0);
         StoreButtonMaps();
@@ -497,13 +599,24 @@ void ControlsTab() {
 void OverlayTab() {
     namespace P = VwPerfStats;
     auto& s = VwSettings::Get();
+    if (BeginRows("##language")) {
+        static const char* const language_labels[] = {
+            "Game default", "Japanese", "Traditional Chinese", "Simplified Chinese", "Korean (needs Unicorn_KO.CPK)",
+            "English (Switch text or English patch)", "Fran\xc3\xa7" "ais (Switch text)", "Espa\xc3\xb1" "ol (Switch text)",
+            "Deutsch (Switch text)", "Italiano (Switch text)"};
+        static_assert(std::size(language_labels) == VwGraphics::TextLanguages.size());
+        ChoiceRow("Text language (on restart)", s.text_language, language_labels, nullptr,
+                  int(std::size(language_labels)),
+                  "Game default uses English with the patch. Other translations require matching files.");
+        ImGui::EndTable();
+    }
     if (BeginRows("##overlay_on")) {
         CheckRow("Show overlay", s.show_fps, "The performance overlay in a corner of the screen.");
         ImGui::EndTable();
     }
     ImGui::BeginDisabled(!s.show_fps);
-    ImGui::SeparatorText("What to show");
-    if (ImGui::BeginTable("##overlay_items", 2, ImGuiTableFlags_SizingStretchProp)) {
+    Section("What to show");
+    if (ImGui::BeginTable("##overlay_items", 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg)) {
         ImGui::TableNextColumn();
         static const char* const names[] = {"FPS", "Frametime", "Render resolution", "GPU (name and use)", "CPU (game)",
                                             "RAM (game / total)", "VRAM (used / available)"};
@@ -525,7 +638,7 @@ void OverlayTab() {
         ImGui::EndChild();
         ImGui::EndTable();
     }
-    ImGui::SeparatorText("Appearance");
+    Section("Appearance");
     if (BeginRows("##appearance")) {
         SliderRow("Font size", s.overlay_scale, 50, 300, "%d%%", "Size of the overlay text.");
         static const char* const corners[] = {"Top left", "Top right", "Bottom left", "Bottom right"};
@@ -536,22 +649,11 @@ void OverlayTab() {
         ImGui::EndTable();
     }
     ImGui::EndDisabled();
-    ImGui::SeparatorText("About");
+    Section("Game options");
     if (BeginRows("##about")) {
         char text[160];
         InfoRow("Game", Platform::game_serial.c_str());
         InfoRow("Renderer", "Native (experimental)");
-        static const char* const language_labels[] = {
-            "Game default", "Japanese", "Traditional Chinese", "Simplified Chinese", "Korean (needs Unicorn_KO.CPK)",
-            "English (Switch text or English patch)", "Fran\xc3\xa7" "ais (Switch text)", "Espa\xc3\xb1" "ol (Switch text)",
-            "Deutsch (Switch text)", "Italiano (Switch text)"};
-        static_assert(std::size(language_labels) == VwGraphics::TextLanguages.size());
-        ChoiceRow("Text language (on restart)", s.text_language, language_labels, nullptr,
-                  int(std::size(language_labels)),
-                  "Game default: Traditional Chinese on the Asia version; with the English patch, its text "
-                  "in the game's English mode (Traditional Chinese shows it the old way). The Switch text "
-                  "languages need that language's Unicorn_XX.CPK from your Switch dump in data/languages "
-                  "(docs/LANGUAGE_MODS.md).");
         CheckRow("Unlock True Zenoiran difficulty", s.unlock_true_zenoiran,
                  "Offer True Zenoiran in the New Game difficulty prompt (after Palevia Harbor) "
                  "without needing a cleared save (#110). Takes effect next time the prompt opens.");
@@ -579,11 +681,27 @@ void OverlayTab() {
     ImGui::EndDisabled();
 }
 
+#include "trophy_ui.h"
+
 // Startup options changed since this launch (applied by "Apply and restart").
 int RestartChanges() {
     const auto& s = VwSettings::Get();
     return (s.render_resolution != s.startup_render_resolution) + (s.aspect_ratio != s.startup_aspect_ratio) +
            (s.text_language != s.startup_text_language) + (s.renderer != s.startup_renderer);
+}
+
+void MenuHeading() {
+    const auto& s = VwSettings::Get();
+    ImGui::PushFont(nullptr, 25);
+    ImGui::TextColored(ImVec4(1,.88f,.65f,1), "Advanced options");
+    ImGui::PopFont();
+    if (s.image_width && ImGui::GetContentRegionAvail().x > 420 * base_scale) {
+        char size[80];
+        std::snprintf(size, sizeof(size), "%d x %d", s.image_width.load(), s.image_height.load());
+        ImGui::SameLine();
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(size).x);
+        ImGui::TextDisabled("%s",size);
+    }
 }
 
 void Menu() {
@@ -592,25 +710,22 @@ void Menu() {
     ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + viewport->WorkSize.x * 0.5f,
                                    viewport->WorkPos.y + viewport->WorkSize.y * 0.5f),
                             ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(std::min(760.0f * base_scale, viewport->WorkSize.x * 0.95f),
-                                    std::min(680.0f * base_scale, viewport->WorkSize.y * 0.9f)),
+    ImGui::SetNextWindowSize(ImVec2(std::min(844.0f * base_scale, viewport->WorkSize.x * 0.95f),
+                                    std::min(746.0f * base_scale, viewport->WorkSize.y * 0.9f)),
                              ImGuiCond_Appearing);
     bool keep_open = true;
-    // vw: the game's own title (param.sfo), not a fixed one. The menu font has Latin letters
-    // only: the Asia version's Chinese title showed as boxes.
-    static const std::string heading = [] {
-        const std::string_view title = Platform::game_title;
-        const bool latin = std::all_of(title.begin(), title.end(), [](char c) { return (unsigned char)c < 0x80; });
-        return std::string(title.empty() || !latin ? "PC settings" : title) + "  (Insert / R3+L2)";
-    }();
-    if (!ImGui::Begin(heading.c_str(), &keep_open, ImGuiWindowFlags_NoCollapse)) {
+    ImGui::GetBackgroundDrawList()->AddRectFilled(viewport->Pos, ImVec2(viewport->Pos.x + viewport->Size.x, viewport->Pos.y + viewport->Size.y), IM_COL32(1,8,14,115));
+    if (!ImGui::Begin("##system_menu", &keep_open, ImGuiWindowFlags_NoTitleBar)) {
         ImGui::End();
         return;
     }
+    MenuHeading();
+    if (pad_navigation) ImGui::SetNavCursorVisible(true);
     footer_help = nullptr;
-    constexpr int TabCount = 4;
+    constexpr int TabCount = 5;
     const ImGuiIO& io = ImGui::GetIO();
-    if (!io.WantTextInput) {
+    if (!io.WantTextInput && binding_button < 0 && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
+        if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceUp, false)) requested_tab = 2;
         const int step = ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false) || ImGui::IsKeyPressed(ImGuiKey_E, false) ? 1
                          : ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false) || ImGui::IsKeyPressed(ImGuiKey_Q, false)
                              ? -1
@@ -619,11 +734,16 @@ void Menu() {
             requested_tab = (s.menu_tab + step + TabCount) % TabCount;
         }
     }
-    const float footer = ImGui::GetFrameHeightWithSpacing() * 2.0f + ImGui::GetTextLineHeightWithSpacing() * 2.0f;
-    if (ImGui::BeginTabBar("##tabs")) {
-        static const char* const tabs[TabCount] = {"Image", "Performance", "Controls", "Overlay"};
+    // The selected tab becomes visible on the next frame. Keep focus pending
+    // until its body actually exists, or Down can jump straight to Quit.
+    if (requested_tab >= 0) focus_tab = pad_navigation ? requested_tab : -1;
+    const float footer = ImGui::GetFrameHeightWithSpacing() * 2.0f + ImGui::GetTextLineHeightWithSpacing() * 3.0f;
+    const float tab_width = (ImGui::GetContentRegionAvail().x - 4*ImGui::GetStyle().ItemInnerSpacing.x) / TabCount;
+    if (ImGui::BeginTabBar("##tabs", ImGuiTabBarFlags_DrawSelectedOverline)) {
+        static const char* const tabs[TabCount] = {"  Image  ", "  Performance  ", "  Controls  ", "Extras", "  Trophies  "};
         for (int tab = 0; tab < TabCount; ++tab) {
             const ImGuiTabItemFlags flags = requested_tab == tab ? ImGuiTabItemFlags_SetSelected : 0;
+            if (tab_width > ImGui::GetFontSize()*8) ImGui::SetNextItemWidth(tab_width);
             if (!ImGui::BeginTabItem(tabs[tab], nullptr, flags)) {
                 continue;
             }
@@ -631,15 +751,24 @@ void Menu() {
                 s.menu_tab = tab;
                 dirty = true;
             }
-            if (ImGui::BeginChild("##body", ImVec2(0, -footer))) {
+            ImGui::PushID(tab);
+            if (ImGui::BeginChild("##body", ImVec2(0, -footer), ImGuiChildFlags_NavFlattened)) {
+                if (focus_tab == tab) {
+                    focus_tab = -1;
+                    ImGui::SetWindowFocus();
+                    ImGui::SetKeyboardFocusHere();
+                    ImGui::SetScrollY(0);
+                }
                 switch (tab) {
                 case 0: ImageTab(); break;
                 case 1: PerformanceTab(); break;
                 case 2: ControlsTab(); break;
-                default: OverlayTab(); break;
+                case 3: OverlayTab(); break;
+                default: TrophiesTab(); break;
                 }
             }
             ImGui::EndChild();
+            ImGui::PopID();
             ImGui::EndTabItem();
         }
         if (requested_tab >= 0) {
@@ -652,7 +781,12 @@ void Menu() {
 
     ImGui::Separator();
     ImGui::PushTextWrapPos(0.0f);
-    ImGui::TextDisabled("%s", footer_help ? footer_help : "L1 / R1 or Q / E: switch tabs. Settings are saved in vw.ini.");
+    clear_binding = false;
+    const char* navigation = pad_navigation ? "LB / RB   Tabs       Y   Controls       A   Select       B   Back"
+                                            : "Q / E   Tabs       Enter   Select       Esc   Back";
+    if (pad_navigation && footer_help && binding_button < 0) ImGui::TextUnformatted(navigation);
+    ImGui::TextDisabled("%s", binding_button >= 0 ? (pad_navigation ? "Press a button to bind. View cancels." : "Press a key to bind. Esc cancels.")
+                                               : footer_help ? footer_help : navigation);
     ImGui::PopTextWrapPos();
     if (const int changes = RestartChanges()) {
         ImGui::TextColored(ImVec4(0.85f, 0.72f, 0.45f, 1.0f), "%d change%s need%s a restart (unsaved progress is lost).",
@@ -660,13 +794,24 @@ void Menu() {
         ImGui::SameLine();
         ImGui::BeginDisabled(!std::getenv("VW_RESTART_COMMAND"));
         if (ImGui::Button("Apply and restart")) {
-            // The new launch confirms the options once the game shows; run.py restores the
-            // previous ones if it never does (restart_unconfirmed).
-            s.restart_unconfirmed = true;
-            VwSettings::Save();
-            runtime_restart();
+            ImGui::OpenPopup("Restart the game?");
         }
         ImGui::EndDisabled();
+        if (ImGui::BeginPopupModal("Restart the game?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::TextUnformatted("Progress since your last save will be lost.");
+            if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight)) {
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SetItemDefaultFocus();
+            ImGui::SameLine();
+            if (ImGui::Button("Restart")) {
+                // run.py restores the previous settings if launch fails.
+                s.restart_unconfirmed = true;
+                VwSettings::Save();
+                runtime_restart();
+            }
+            ImGui::EndPopup();
+        }
     } else {
         ImGui::NewLine();
     }
@@ -681,17 +826,22 @@ void Menu() {
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
-        if (ImGui::Button("Cancel")) {
+        if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight)) {
             ImGui::CloseCurrentPopup();
         }
+        ImGui::SetItemDefaultFocus();
         ImGui::EndPopup();
     }
     ImGui::SameLine();
     const float close_width = ImGui::CalcTextSize("Close").x + ImGui::GetStyle().FramePadding.x * 2;
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - close_width);
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(.92f,.76f,.48f,1));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1,.87f,.62f,1));
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(.04f,.09f,.14f,1));
     if (ImGui::Button("Close")) {
         keep_open = false;
     }
+    ImGui::PopStyleColor(3);
     ImGui::End();
     if (!keep_open) {
         SetOpen(false);
@@ -890,11 +1040,34 @@ void Init(VkFormat format, u32 image_count) {
 
     ImGui::StyleColorsDark();
     ImGuiStyle& style = ImGui::GetStyle();
-    style.WindowRounding = 6.0f;
-    style.FrameRounding = 4.0f;
-    style.GrabRounding = 4.0f;
-    style.Colors[ImGuiCol_WindowBg].w = 0.92f;
-
+    style.WindowPadding = ImVec2(22, 14);
+    style.FramePadding = ImVec2(12, 6);
+    style.CellPadding = ImVec2(8, 4);
+    style.ItemSpacing = ImVec2(10, 8);
+    style.ScrollbarSize = 14;
+    style.WindowRounding = 3;
+    style.TabBarOverlineSize = 3;
+    style.TabRounding = 1;
+    style.FrameRounding = style.GrabRounding = 4;
+    style.SeparatorTextBorderSize = 1;
+    style.SeparatorTextPadding = ImVec2(4, 5);
+    auto& c = style.Colors;
+    const ImVec4 gold(.94f,.79f,.51f,1), sea(.46f,.35f,.19f,1), deep(.17f,.153f,.13f,1);
+    c[ImGuiCol_WindowBg] = ImVec4(.075f,.067f,.059f,.95f);
+    c[ImGuiCol_PopupBg] = ImVec4(.115f,.098f,.078f,.995f);
+    c[ImGuiCol_Border] = ImVec4(.75f,.61f,.36f,.95f);
+    c[ImGuiCol_Text] = ImVec4(.94f,.94f,.89f,1);
+    c[ImGuiCol_TextDisabled] = ImVec4(.79f,.75f,.68f,1);
+    c[ImGuiCol_Separator] = ImVec4(.61f,.54f,.37f,.6f);
+    c[ImGuiCol_TableRowBgAlt] = ImVec4(.38f,.69f,.73f,.055f);
+    c[ImGuiCol_TitleBgActive] = c[ImGuiCol_Tab] = c[ImGuiCol_FrameBg] = deep;
+    c[ImGuiCol_Header] = c[ImGuiCol_Button] = ImVec4(.26f,.211f,.143f,1);
+    c[ImGuiCol_TabSelected] = ImVec4(.37f,.271f,.123f,1);
+    c[ImGuiCol_HeaderHovered] = c[ImGuiCol_TabHovered] = c[ImGuiCol_ButtonHovered] = sea;
+    c[ImGuiCol_FrameBgHovered] = c[ImGuiCol_ButtonActive] = c[ImGuiCol_HeaderActive] = sea;
+    c[ImGuiCol_FrameBgActive] = c[ImGuiCol_ScrollbarGrab] = c[ImGuiCol_TabSelected];
+    c[ImGuiCol_NavCursor] = c[ImGuiCol_TabSelectedOverline] = c[ImGuiCol_CheckMark] = gold;
+    c[ImGuiCol_SliderGrab] = c[ImGuiCol_SliderGrabActive] = c[ImGuiCol_ScrollbarGrabActive] = gold;
     ImFontConfig font_config;
     font_config.FontDataOwnedByAtlas = false;
     io.Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(vw_font_ttf),
@@ -912,8 +1085,8 @@ void Init(VkFormat format, u32 image_count) {
     info.Device = Platform::vk.device;
     info.QueueFamily = Platform::vk.family;
     info.Queue = Platform::vk.queue;
-    // Font atlas plus the save list pictures (up to 33, and a closed list's until freed).
-    info.DescriptorPoolSize = 128;
+    // Font atlas plus save list pictures and up to 51 PS4 trophy PNG icons.
+    info.DescriptorPoolSize = 256;
     info.MinImageCount = std::max(image_count, 2u);
     info.ImageCount = std::max(image_count, 2u);
     info.UseDynamicRendering = true;
@@ -1002,7 +1175,8 @@ bool HandleChoiceEvent(const SDL_Event& event) {
         move = button == SDL_GAMEPAD_BUTTON_DPAD_UP ? -1 : button == SDL_GAMEPAD_BUTTON_DPAD_DOWN ? 1 : 0;
         finish = button == SDL_GAMEPAD_BUTTON_SOUTH ? 1 : button == SDL_GAMEPAD_BUTTON_EAST ? 2 : 0;
     } else {
-        return event.type == SDL_EVENT_KEY_UP || event.type == SDL_EVENT_GAMEPAD_BUTTON_UP;
+        // ImGui must see the release of the button that started capture.
+    return false;
     }
     const int count = int(choice_items.size());
     if (move && count) {
@@ -1023,6 +1197,14 @@ bool HandleEvent(const SDL_Event& event) {
     }
     if (choice_active && !menu_open) {
         return HandleChoiceEvent(event);
+    }
+    if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || (event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION &&
+        event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER && event.gaxis.value > 16000)) {
+        pad_navigation = true;
+        ImGui::GetIO().MouseDrawCursor = false;
+    } else if (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+        pad_navigation = false;
+        ImGui::GetIO().MouseDrawCursor = menu_open;
     }
     if (binding_button >= 0) {
         if (!menu_open) {
@@ -1077,12 +1259,37 @@ bool HandleEvent(const SDL_Event& event) {
         if (!is_open) {
             return false;
         }
+        // X normally activates Dear ImGui window navigation. In Controls
+        // consume it here so clearing a binding never moves focus to the tabs.
+        if (button == SDL_GAMEPAD_BUTTON_WEST && VwSettings::Get().menu_tab == 2) {
+            if (down && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) clear_binding = true;
+            return true;
+        }
+        if (down && button == SDL_GAMEPAD_BUTTON_EAST && !ImGui::IsAnyItemActive() &&
+            !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
+            SetOpen(false);
+            return true;
+        }
         if (const ImGuiKey key = KeyFromGamepad(button); key != ImGuiKey_None) {
-            io.AddKeyEvent(key, down);
+            if (key >= ImGuiKey_GamepadDpadLeft && key <= ImGuiKey_GamepadDpadDown)
+                Direction(key, 1, down);
+            else
+                io.AddKeyEvent(key, down);
         }
         return true;
     }
     case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
+        if (is_open && (event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX || event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY)) {
+            const bool horizontal = event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX;
+            const float axis = float(event.gaxis.value) / 32768.0f;
+            if (std::abs(axis) > .45f) {
+                pad_navigation = true;
+                io.MouseDrawCursor = false;
+            }
+            Direction(horizontal ? ImGuiKey_GamepadDpadLeft : ImGuiKey_GamepadDpadUp, 2, axis < -.45f);
+            Direction(horizontal ? ImGuiKey_GamepadDpadRight : ImGuiKey_GamepadDpadDown, 2, axis > .45f);
+            return true;
+        }
         if (event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER) {
             const bool down = event.gaxis.value > 16000;
             if (down && !l2_down && r3_down) {
@@ -1136,23 +1343,11 @@ bool HandleEvent(const SDL_Event& event) {
     }
 }
 
-// After "Apply and restart", the new options are kept once the game has shown about ten
-// seconds of frames after loading (run.py restores the previous ones otherwise).
-void ConfirmRestart() {
-    static u32 frames = 0;
-    auto& s = VwSettings::Get();
-    if (!s.restart_unconfirmed || ++frames < 600) {
-        return;
-    }
-    s.restart_unconfirmed = false;
-    VwSettings::Save();
-    std::puts("Settings: graphics options confirmed after restart");
-}
-
 bool Visible() {
     const auto& s = VwSettings::Get();
     return initialized && (menu_open || text_entry_active || choice_active ||
-                           choice_retiring || s.show_fps || key_legend_open || KeyHintShowing());
+                           choice_retiring || s.show_fps || key_legend_open || KeyHintShowing() ||
+                           TrophyBannerActive());
 }
 
 bool CapturesInput() {
@@ -1189,6 +1384,9 @@ void NotePresent() {
     last_present = now;
     last_frame_ms = ms;
     if (ms > 0.0f && ms < 1000.0f) {
+        intervals[write_index] = ms;
+        write_index = (write_index + 1) % HistorySize;
+        sample_count = std::min(sample_count + 1, HistorySize);
         frame_ms_avg = frame_ms_avg == 0.0f ? ms : frame_ms_avg * 0.95f + ms * 0.05f;
     }
     // VW_FPS_LOG=1: one line per second with the frames presented and the mean interval.
@@ -1212,7 +1410,6 @@ void NotePresent() {
 
 void Render(VkCommandBuffer cmdbuf, VkImageView view, VkExtent2D extent) {
     const float ms = last_frame_ms;
-    ConfirmRestart();
     if (!Visible()) {
         return;
     }
@@ -1221,10 +1418,12 @@ void Render(VkCommandBuffer cmdbuf, VkImageView view, VkExtent2D extent) {
     io.DisplaySize = ImVec2(float(extent.width), float(extent.height));
     io.DeltaTime = ms > 0.0f && ms < 1000.0f ? ms / 1000.0f : 1.0f / 60.0f;
     // UI scale follows the display height (1080p = 1).
-    const float scale = std::max(float(extent.height) / 1080.0f, 0.75f);
+    const float scale = std::max(float(extent.height) / 1080.0f,
+                                 std::clamp(float(extent.height) / 800.0f, .75f, 1.0f));
     if (std::abs(scale - base_scale) > 0.01f) {
         ImGuiStyle& style = ImGui::GetStyle();
         style.ScaleAllSizes(scale / base_scale);
+        style.SeparatorTextBorderSize = style.WindowBorderSize = std::max(1.0f, scale);
         style.FontScaleMain = scale;
         base_scale = scale;
     }
@@ -1249,6 +1448,7 @@ void Render(VkCommandBuffer cmdbuf, VkImageView view, VkExtent2D extent) {
     } else if (KeyHintShowing() && !menu_open) {
         KeyHint();
     }
+    TrophyBanner();
     ImGui::Render();
 
     const VkRenderingAttachmentInfo attachment{

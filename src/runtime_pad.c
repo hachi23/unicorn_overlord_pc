@@ -261,6 +261,28 @@ void runtime_pad_describe(int keyboard, int i, char *out, size_t size) {
     }
     pthread_mutex_unlock(&lock);
 }
+/* -1 means free, -2 is a fixed keyboard stick or touchpad shortcut. */
+int runtime_pad_conflict(int keyboard, int i, int source) {
+    if (source<0) return -1;
+    if (keyboard) {
+        switch (source) {
+        case SDL_SCANCODE_W: case SDL_SCANCODE_A: case SDL_SCANCODE_S: case SDL_SCANCODE_D:
+        case SDL_SCANCODE_UP: case SDL_SCANCODE_DOWN: case SDL_SCANCODE_LEFT: case SDL_SCANCODE_RIGHT:
+        case SDL_SCANCODE_TAB: case SDL_SCANCODE_BACKSPACE: return -2;
+        }
+    }
+    pthread_mutex_lock(&lock);
+    load_button_maps();
+    const ButtonMap *map=keyboard ? &key_map : &pad_map;
+    int other=-1;
+    for (size_t e=0;e<map->count && other<0;++e) {
+        if (map->entries[e].source!=source) continue;
+        for (int j=0;j<runtime_pad_button_count();++j)
+            if (j!=i && ps_names[j].ps==map->entries[e].ps) { other=j; break; }
+    }
+    pthread_mutex_unlock(&lock);
+    return other;
+}
 /* PS4 button i is pressed by `source` only (an SDL scancode or gamepad button); -1: by nothing. */
 void runtime_pad_bind(int keyboard, int i, int source) {
     if (i<0 || i>=runtime_pad_button_count()) return;
@@ -332,6 +354,7 @@ static uint32_t mouse_buttons(void) {
     if (held&SDL_BUTTON_RMASK) b|=BTN_CIRCLE;
     return b;
 }
+static uint64_t last_stick_input_us; /* suppress Steam Input desktop mouse bleed while a real stick moves */
 static void sample_host(PadData *d) {
     memset(d,0,sizeof(*d));
     d->left_x=d->left_y=d->right_x=d->right_y=128;
@@ -350,6 +373,8 @@ static void sample_host(PadData *d) {
         const int zone=vwgpu_stick_dead_zone();
         stick(SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_LEFTX),SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_LEFTY),zone,&d->left_x,&d->left_y);
         stick(SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_RIGHTX),SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_RIGHTY),zone,&d->right_x,&d->right_y);
+        if (d->left_x!=128 || d->left_y!=128 || d->right_x!=128 || d->right_y!=128)
+            __atomic_store_n(&last_stick_input_us,now_us(),__ATOMIC_RELAXED);
         d->l2=trigger(SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_LEFT_TRIGGER)); d->r2=trigger(SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_RIGHT_TRIGGER));
         if (d->l2>30) d->buttons|=BTN_L2;
         if (d->r2>30) d->buttons|=BTN_R2;
@@ -538,10 +563,26 @@ static void update_button_icons(void) {
 /* After the menu or the text dialog closes, buttons still held (the Cross that accepted a
  * name) stay hidden until released: the game would take them as a new press. */
 static int hold_after_capture;
+/* Keep short digital presses between gameplay updates. Extra reads must
+ * not consume replay samples, stick nudges, or advance guest repeat timers. */
+static uint32_t pending_buttons, previous_buttons;
+void runtime_pad_between_updates(void) {
+    pthread_mutex_lock(&lock);
+    if (opened && !hold_after_capture && !vwgpu_overlay_captures_input()) {
+        PadData host;
+        sample_host(&host);
+        pending_buttons |= host.buttons & ~previous_buttons & ~(BTN_TOUCHPAD | BTN_L2 | BTN_R2);
+    } else pending_buttons = 0;
+    pthread_mutex_unlock(&lock);
+}
+
 static void sample(PadData *d) {
     sample_host(d);
     update_button_icons();
-    if (vwgpu_overlay_captures_input()) { hold_after_capture=1; return; }
+    if (vwgpu_overlay_captures_input()) { pending_buttons=0; hold_after_capture=1; return; }
+    previous_buttons = d->buttons;
+    d->buttons |= pending_buttons;
+    pending_buttons = 0;
     record_sample(d);
     read_inject();
     replay_sample(d);
@@ -578,7 +619,11 @@ static ABI int32_t pad_open(int32_t user, int32_t type, int32_t index, const voi
 }
 static ABI int32_t pad_close(int32_t handle) {
     if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
-    opened=0; return 0;
+    pthread_mutex_lock(&lock);
+    opened=0;
+    pending_buttons=previous_buttons=0;
+    pthread_mutex_unlock(&lock);
+    return 0;
 }
 static ABI int32_t pad_read_state(int32_t handle, PadData *data) {
     if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
@@ -644,7 +689,9 @@ void runtime_mouse_take(float *dx, float *dy, int *window_w, int *window_h) {
     if (SDL_WasInit(SDL_INIT_VIDEO)) {
         SDL_GetRelativeMouseState(&x,&y);
         SDL_Window *w=SDL_GetMouseFocus();
-        if (!w || !(SDL_GetWindowFlags(w)&SDL_WINDOW_INPUT_FOCUS) || vwgpu_overlay_captures_input()) x=y=0;
+        const uint64_t stick_us=__atomic_load_n(&last_stick_input_us,__ATOMIC_RELAXED);
+        const int stick_recent=stick_us && (now_us()-stick_us)<150000;
+        if (!w || !(SDL_GetWindowFlags(w)&SDL_WINDOW_INPUT_FOCUS) || vwgpu_overlay_captures_input() || stick_recent) x=y=0;
         else SDL_GetWindowSize(w,&w_px,&h);
     }
     pthread_mutex_lock(&lock);

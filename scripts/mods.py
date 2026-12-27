@@ -553,13 +553,17 @@ TRANSLATED_ENV = {}
 
 ENGLISH_PATCH = 'the English patch'  # the label of its archive among the language sources
 
-def english_text(path):
+def english_text(path, *, strict=False):
     """Whether a language archive's text is mostly Latin letters (the fan English patch's
     Unicorn_TW/CN.CPK) rather than CJK, judged from MsgSheet/UcSysMsg.fms."""
     try:
         text = cpk.Archive(path).extract('MsgSheet/UcSysMsg.fms')
     except (OSError, ValueError, KeyError):
+        if strict:
+            raise
         return False
+    if strict and not text.startswith(b'FMSB'):
+        raise ValueError('Unrecognized text archive')
     latin = sum(text.count(c) for c in b'etaoinsrhl')
     return latin > sum(1 for b in text if 0xe0 <= b <= 0xef)
 

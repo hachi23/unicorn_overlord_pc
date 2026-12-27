@@ -16,6 +16,7 @@ int vwgpu_choice_begin(const char *title, const char *const *items, const char *
 int vwgpu_choice_poll(void) { return choice_next; }
 int runtime_savedata_param(int32_t user, const char *dir, void *param) { (void)user; (void)dir; (void)param; return -1; }
 int runtime_savedata_icon(int32_t user, const char *dir, char *out, size_t size) { (void)user; (void)dir; (void)out; (void)size; return -1; }
+const char *runtime_file_user_dir(void) { return ""; }
 
 int main(void) {
     unsigned char param[128]={0}, result[64]={0}; /* the game zeroes the pointers it does not want */
@@ -78,10 +79,13 @@ int main(void) {
     assert(playgo_todo(handle,&chunk,1)==0 && playgo_todo(handle,NULL,1)==PLAYGO_BAD_POINTER);
     assert(playgo_close(handle)==0 && playgo_close(handle)==PLAYGO_BAD_HANDLE && playgo_terminate()==0);
 
-    /* Trophies: nothing unlocked. */
+    /* Trophies: local offline store starts with 0 of 51 unlocked. */
+    char tdir[]="/tmp/uo-svc-trophy-XXXXXX";
+    assert(mkdtemp(tdir) && !setenv("VW_TROPHY_DIR",tdir,1));
     uint32_t flags[4]={~0u,~0u,~0u,~0u}, count=7;
-    assert(trophy_unlock_state(1,1,flags,&count)==0 && !flags[0] && !flags[3] && count==0);
+    assert(trophy_unlock_state(1,1,flags,&count)==0 && !flags[0] && !flags[1] && !flags[3] && count==TROPHY_COUNT);
     assert(trophy_unlock_state(1,1,NULL,&count)==TROPHY_INVALID && trophy_release(0)==TROPHY_INVALID);
+    rmdir(tdir);
 
     float ratio=0; assert(safe_area(&ratio)==0 && ratio==1.0f && safe_area(NULL)==SYSTEM_PARAMETER);
     puts("services test: ok");

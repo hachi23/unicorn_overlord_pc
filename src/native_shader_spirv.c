@@ -138,6 +138,8 @@ typedef struct {
     uint32_t push, textures, samplers, index_var, vertex_index, position, outputs[32], inputs[32], color;
     /* prologue values */
     uint32_t record, block_address[BLOCKS_PER_STAGE], slot_word[RECORD_SLOTS];
+    uint32_t sampled_image[RECORD_SLOTS];
+    int reads_scc;
     /* registers */
     uint32_t vgpr[256], sgpr[128], mask[64], scc;
     Scalar sc[128];
@@ -241,7 +243,12 @@ static uint32_t ext3(Ctx *c, uint32_t type, uint32_t fn, uint32_t a, uint32_t x,
 }
 static uint32_t load(Ctx *c, Buf *b, uint32_t type, uint32_t pointer) { return emit1(c, b, OpLoad, type, pointer); }
 static uint32_t bitcast(Ctx *c, uint32_t type, uint32_t value) { return emit1(c, &c->body, OpBitcast, type, value); }
-static uint32_t label(Ctx *c, uint32_t l) { OP(&c->body, OpLabel, l); return l; }
+static uint32_t label(Ctx *c, uint32_t l) {
+    /* OpSampledImage results must be consumed in the block that creates them. */
+    memset(c->sampled_image, 0, sizeof(c->sampled_image));
+    OP(&c->body, OpLabel, l);
+    return l;
+}
 
 /* A load through a physical address (u64) at byte offset `offset` from `base`. */
 static uint32_t load_psb(Ctx *c, Buf *b, uint32_t type, uint32_t pointer_type, uint32_t base, uint64_t offset,
@@ -370,6 +377,7 @@ static void write_mask(Ctx *c, unsigned dst, uint32_t value, int known_true) {
 }
 /* SCC of a 64-bit mask result: some lane of the wave has its bit set. */
 static void set_scc_any(Ctx *c, uint32_t lane) {
+    if (!c->reads_scc) return;
     const uint32_t any = emit2(c, &c->body, OpGroupNonUniformAny, c->t_bool, const_u32(c, ScopeSubgroup), lane);
     OP(&c->body, OpStore, c->scc, any);
     c->scc_valid = 1;
@@ -498,13 +506,10 @@ static void buffer_load(Ctx *c, const NsInst *n) {
     for (unsigned i = 0; i < count; ++i) write_vgpr(c, n->vdata + i, load_psb(c, &c->body, c->t_u32, c->p_psb_u32, address, 4 * i, 4));
 }
 
-static void image_sample(Ctx *c, const NsInst *n) {
-    const Scalar *t = &c->sc[n->srsrc], *sm = &c->sc[n->ssamp];
-    if (t->kind != K_DESC || t->type != T_RESOURCE || t->word != 0) { fail(c, "image_sample texture s%u not a known slot", n->srsrc); return; }
-    if (sm->kind != K_DESC || sm->type != T_SAMPLER || sm->word != 0) { fail(c, "image_sample sampler s%u not a known slot", n->ssamp); return; }
-    if (sm->slot != t->slot) { fail(c, "texture slot %u with sampler slot %u", t->slot, sm->slot); return; }
-    if (n->unorm || n->da || n->r128 || n->tfe || n->lwe) { fail(c, "image_sample flags"); return; }
-    const uint32_t word = slot_word(c, t->slot);
+static uint32_t sampled_image(Ctx *c, unsigned slot) {
+    if (slot >= RECORD_SLOTS) { fail(c, "texture slot %u", slot); return 0; }
+    if (c->sampled_image[slot]) return c->sampled_image[slot];
+    const uint32_t word = slot_word(c, slot);
     const uint32_t texture_index = emit2(c, &c->body, OpBitwiseAnd, c->t_u32, word, const_u32(c, 0xfffff));
     const uint32_t sampler_index = emit2(c, &c->body, OpShiftRightLogical, c->t_u32, word, const_u32(c, 20));
     /* Draws batched via vkCmdDrawIndexedIndirect can share a subgroup across different records,
@@ -521,6 +526,17 @@ static void image_sample(Ctx *c, const NsInst *n) {
     decorate(c, sampler, DecorationNonUniform);
     const uint32_t sampled = emit2(c, &c->body, OpSampledImage, c->t_sampled, texture, sampler);
     decorate(c, sampled, DecorationNonUniform);
+    c->sampled_image[slot] = sampled;
+    return sampled;
+}
+
+static void image_sample(Ctx *c, const NsInst *n) {
+    const Scalar *t = &c->sc[n->srsrc], *sm = &c->sc[n->ssamp];
+    if (t->kind != K_DESC || t->type != T_RESOURCE || t->word != 0) { fail(c, "image_sample texture s%u not a known slot", n->srsrc); return; }
+    if (sm->kind != K_DESC || sm->type != T_SAMPLER || sm->word != 0) { fail(c, "image_sample sampler s%u not a known slot", n->ssamp); return; }
+    if (sm->slot != t->slot) { fail(c, "texture slot %u with sampler slot %u", t->slot, sm->slot); return; }
+    if (n->unorm || n->da || n->r128 || n->tfe || n->lwe) { fail(c, "image_sample flags"); return; }
+    const uint32_t sampled = sampled_image(c, t->slot);
     const uint32_t u = bitcast(c, c->t_f32, read_vgpr(c, n->vaddr)), v = bitcast(c, c->t_f32, read_vgpr(c, n->vaddr + 1u));
     const uint32_t uv = emit2(c, &c->body, OpCompositeConstruct, c->t_v2f32, u, v);
     const uint32_t r = id(c);
@@ -986,6 +1002,8 @@ uint32_t *ns_translate(const NsShader *s, uint32_t *word_count, char *error, siz
     uint32_t count = 0;
     for (uint32_t at = 0; at < s->code_words; ) {
         if (!ns_decode(s->code, s->code_words, at, &lines[count].n)) break;
+        if (lines[count].n.operation == NS_S_CBRANCH_SCC0 || lines[count].n.operation == NS_S_CBRANCH_SCC1)
+            c->reads_scc = 1;
         lines[count].at = at;
         at += lines[count].n.words;
         if (lines[count].n.operation == NS_UNKNOWN) {

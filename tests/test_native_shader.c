@@ -242,6 +242,7 @@ static void indirect_batch_index_is_not_broadcast_and_bindless_is_nonuniform(voi
         0xbeeb03ffu, 6,
         0x7e0002ffu, 0x3f000000u,
         0x7e0202ffu, 0x3f000000u,
+        0xf0800f00u, 0x00400000u, /* Same slot, different UVs on the next sample. */
         0xf0800f00u, 0x00400000u, /* image_sample (op=0x20), dmask=0xf, vaddr=v0, vdata=v0, srsrc=s0, ssamp=s8 */
         0xf800180fu, 0x03020100u,
         0xbf810000u
@@ -261,10 +262,13 @@ static void indirect_batch_index_is_not_broadcast_and_bindless_is_nonuniform(voi
     assert(module && words > 5);
     assert(valid_spirv(module, words));
 
+    unsigned sampled_images = 0, samples = 0;
     int has_broadcast_first = 0, has_dyn_idx = 0, has_nonuniform_cap = 0, has_nonuniform_dec = 0;
     for (uint32_t i = 5; i < words;) {
         const uint32_t wc = module[i] >> 16, op = module[i] & 0xffffu;
         assert(wc >= 1 && i + wc <= words);
+        if (op == 86) ++sampled_images;
+        if (op == 87) ++samples;
         if (op == 338 /* OpGroupNonUniformBroadcastFirst */) has_broadcast_first = 1;
         if (op == 17 /* OpCapability */ && wc >= 2) {
             if (module[i + 1] == 22 /* SampledImageArrayDynamicIndexing */) has_dyn_idx = 1;
@@ -273,6 +277,7 @@ static void indirect_batch_index_is_not_broadcast_and_bindless_is_nonuniform(voi
         if (op == 71 /* OpDecorate */ && wc >= 3 && module[i + 2] == 5300 /* NonUniform */) has_nonuniform_dec = 1;
         i += wc;
     }
+    assert(sampled_images == 1 && samples == 2);
     assert(!has_broadcast_first);
     assert(has_dyn_idx);
     assert(has_nonuniform_cap);

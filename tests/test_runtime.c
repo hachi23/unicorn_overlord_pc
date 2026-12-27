@@ -12,6 +12,11 @@ void runtime_restart_with(const char *name) { (void)name; abort(); }
 #include <pthread.h>
 #include <stdatomic.h>
 #include <time.h>
+#ifndef _WIN32
+#include <errno.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 typedef int (ABI *Register)(GuestCallback);
 typedef int (ABI *RegisterCxa)(void (ABI *)(void *), void *, void *);
@@ -40,6 +45,43 @@ static void *tls_worker(void *unused) {
     assert(GET(ThreadSelf,"aI+OeCz8xrQ#libkernel")()!=main_identity);
     return NULL;
 }
+#ifndef _WIN32
+static void *ABI stack_worker(void *address) {
+    char local;
+    atomic_store((_Atomic uintptr_t *)address,(uintptr_t)&local);
+    return address;
+}
+static void joined_stack(void) {
+    typedef int32_t (ABI *Create)(void **,void **,void *(ABI *)(void *),void *,const char *);
+    typedef int32_t (ABI *Join)(void *,void **);
+    Create create=GET(Create,"6UgtwV+0zb4#libkernel");
+    Join join=GET(Join,"onNY9Byn-W8#libkernel");
+    _Atomic uintptr_t address=0;
+    void *worker=NULL,*result=NULL;
+    assert(create(&worker,NULL,stack_worker,&address,"stack-test")==0);
+    assert(join(worker,&result)==0 && result==&address && address);
+    unsigned char resident;
+    size_t page=(size_t)sysconf(_SC_PAGESIZE);
+    assert(mincore((void *)(address-address%page),page,&resident)==-1 && errno==ENOMEM);
+    assert((uint32_t)join(worker,NULL)==0x80020016);
+
+    typedef int32_t (ABI *Detach)(void *);
+    Detach detach=GET(Detach,"4qGrR6eoP9Y#libkernel");
+    assert((uint32_t)detach(worker)==0x80020016);
+    _Atomic uintptr_t detached=0;
+    assert(create(&worker,NULL,stack_worker,&detached,"detached-test")==0);
+    assert(detach(worker)==0 && (uint32_t)join(worker,NULL)==0x80020016);
+    /* Give the detached worker a chance to exit. A subsequent creation
+     * collects it without blocking on workers that are still running. */
+    for (int i=0; i<100; ++i) {
+        usleep(1000);
+        assert(create(&worker,NULL,stack_worker,&address,"collector-test")==0);
+        assert(join(worker,NULL)==0);
+        if (detached && mincore((void *)(detached-detached%page),page,&resident)==-1 && errno==ENOMEM) return;
+    }
+    assert(0 && "detached stack was retained");
+}
+#endif
 static void libc_support(void) {
     static const unsigned char initial[]={42,17};
     runtime_set_libc_tls(initial,sizeof(initial),32);
@@ -214,6 +256,24 @@ static void memory_primitives(void) {
     memcpy(a,"abcdef",7);
     GET(Copy,"+P6FRGH4LfA#libc")(a+1,a,6);
     assert(memcmp(a,"aabcdef",7)==0);
+#if defined(__linux__) && defined(__x86_64__)
+    typedef int (ABI *StringCompare)(const char *,const char *);
+    assert(!setenv("VW_HOST_STRCMP","0",1));
+    assert(!GET(StringCompare,"Ovb2dSJOAuE#libc"));
+    assert(!setenv("VW_HOST_STRCMP","1",1));
+    StringCompare compare=GET(StringCompare,"Ovb2dSJOAuE#libc");
+    assert(compare && !compare("","") && !compare("a\0z","a\0b"));
+    char left[160],right[160];
+    for (int i=0;i<64;i++) {
+        memset(left,'x',sizeof(left)); memset(right,'x',sizeof(right));
+        left[i+75]=(char)0xff; right[75]=(char)0x80;
+        left[i+76]=right[76]=0;
+        assert(compare(left+i,right)==127 && compare(right,left+i)==-127);
+        right[75]=0;
+        assert(compare(left+i,right)==255);
+    }
+    unsetenv("VW_HOST_STRCMP");
+#endif
     typedef size_t (ABI *Length)(const char *);
     Length length=GET(Length,"j4ViWNHEgww#libc");
     assert(length("")==0 && length("abc\0def")==3 && length("\xff\x80")==2);
@@ -356,6 +416,9 @@ int main(int argc,char **argv) {
     if (argc>1 && !strcmp(argv[1],"--rwlock-lifecycle")) { rw_lifecycle(); return 0; }
     if (argc>1 && !strcmp(argv[1],"--rwlock-concurrency")) { rw_concurrency(); return 0; }
     if (argc>1 && !strcmp(argv[1],"--rwlock-timeouts")) { rw_timeouts(); return 0; }
+#ifndef _WIN32
+    joined_stack();
+#endif
     libc_support(); posix_mutexes(); wall_time(); exit_handlers(); guards(); mutexes(); direct_memory(); memory_primitives();
     rw_lifecycle(); rw_concurrency(); rw_timeouts();
     puts("PASS: callback lifecycle, guard ABI, mutex errors, shared direct memory, memory primitives, resolver scope");

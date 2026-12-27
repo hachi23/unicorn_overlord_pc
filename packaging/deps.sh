@@ -92,12 +92,21 @@ if ! command -v nasm >/dev/null && needs nasm; then
     install -D -m755 "$src/nasm" "$PREFIX/bin/nasm"
     done_ nasm
 fi
-if needs sdl3; then
+# The frozen launch panel needs SDL gamepad input before vwport starts.
+# Keep its shared object outside the prefix searched by the static renderer.
+if needs sdl3 "launcher-$WINDOWS" || [[ $WINDOWS == 0 && ! -s "$DEPS/launcher/libSDL3.so.0" ]]; then
     src=$(unpack sdl3)
     quiet sdl3 "${CMAKE[@]}" -S "$src" -B "$src/out" -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TEST_LIBRARY=OFF \
         -DSDL_EXAMPLES=OFF -DSDL_TESTS=OFF
     quiet sdl3 ninja -C "$src/out" install
-    done_ sdl3
+    if [[ $WINDOWS == 0 ]]; then
+        quiet sdl3 "${CMAKE[@]}" -S "$src" -B "$src/pad" -DSDL_SHARED=ON -DSDL_STATIC=OFF \
+            -DSDL_TEST_LIBRARY=OFF -DSDL_EXAMPLES=OFF -DSDL_TESTS=OFF -DSDL_VIDEO=OFF -DSDL_UNIX_CONSOLE_BUILD=ON \
+            -DSDL_RENDER=OFF -DSDL_GPU=OFF -DSDL_AUDIO=OFF -DSDL_CAMERA=OFF
+        quiet sdl3 ninja -C "$src/pad" SDL3-shared
+        install -Dm755 "$src/pad/libSDL3.so.0" "$DEPS/launcher/libSDL3.so.0"
+    fi
+    done_ sdl3 "launcher-$WINDOWS"
 fi
 FFMPEG_OPTIONS=(
     --disable-everything --disable-autodetect --disable-programs --disable-doc --disable-network

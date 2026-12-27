@@ -10,6 +10,7 @@
 #include "vw_overlay.h"
 #include "vw_graphics.h"
 #include "vw_settings.h"
+#include "x11_disconnect.h"
 
 namespace Frontend {
 
@@ -31,6 +32,9 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, const char* title) : width{width_}
         std::fprintf(stderr, "STOP: no SDL video (%s)\n", SDL_GetError());
         std::_Exit(1);
     }
+#ifdef __linux__
+    InstallX11DisconnectHandler();
+#endif
     // vw: the windowed size is the Window size setting (WindowedSizeFor), not the render
     // resolution; Borderless and Fullscreen return to it when switched to Windowed.
     window_size = VwSettings::Get().window_size;

@@ -17,11 +17,15 @@
 #define vkBindImageMemory test_bind_image
 #define vkCreateImageView test_create_image_view
 #define vkUpdateDescriptorSets test_update_descriptors
+#define vkCmdDrawIndexedIndirect test_draw_indirect
+#define vkCmdBeginRendering test_begin_rendering
+#define vkCmdEndRendering test_end_rendering
 #define vkCmdPipelineBarrier test_pipeline_barrier
 #define vkCmdCopyBufferToImage test_copy_buffer_to_image
 #define vkCmdCopyImage test_copy_image
 #define vkCreateShaderModule test_create_shader_module
 #define vkGetBufferDeviceAddress test_buffer_address
+#define vkDestroyPipeline test_destroy_pipeline
 #define vkDestroyBuffer test_destroy_buffer
 #define vkDestroyImageView test_destroy_image_view
 #define vkDestroyImage test_destroy_image
@@ -29,6 +33,8 @@
 #define vkWaitForFences test_wait_for_fences
 #include "../src/native_vk.c"
 
+static unsigned reload_barriers, reload_copies;
+static int trace_reload;
 static VkDeviceSize available, freed;
 static uint32_t waits, destroyed_images, destroyed_buffers, buffers_created, images_created, forced_oom_retries;
 static VkResult forced_fail_code = VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -52,7 +58,9 @@ static void reset_state(void) {
     free_index_count = 0;
     image_count = 1;
     target_slots = texture_slots = target_count = texture_count = 0;
-    known_pipeline_count = 0;
+    known_pipeline_count = pipeline_count = warmed_count = 0;
+    memset(&pipeline_map, 0, sizeof(pipeline_map));
+    pipeline_cache_dirty = 0;
     present_next = shown_count = 0;
     shown_seq = 0;
     present_pending = -1;
@@ -133,11 +141,27 @@ VKAPI_ATTR void VKAPI_CALL test_update_descriptors(VkDevice dev, uint32_t writes
 VKAPI_ATTR void VKAPI_CALL test_pipeline_barrier(VkCommandBuffer cb, VkPipelineStageFlags s, VkPipelineStageFlags d,
         VkDependencyFlags f, uint32_t mc, const VkMemoryBarrier *mb, uint32_t bc, const VkBufferMemoryBarrier *bb,
         uint32_t ic, const VkImageMemoryBarrier *ib) {
+    if (trace_reload) {
+        assert(mc == 1);
+        if (!reload_barriers) {
+            assert(!reload_copies && mb->srcAccessMask == VK_ACCESS_SHADER_READ_BIT);
+            assert(mb->dstAccessMask & VK_ACCESS_TRANSFER_WRITE_BIT);
+        } else {
+            assert(reload_copies == 2 && reload_barriers == 1);
+            assert(mb->srcAccessMask & VK_ACCESS_TRANSFER_WRITE_BIT);
+            assert(mb->dstAccessMask & VK_ACCESS_SHADER_READ_BIT);
+        }
+        ++reload_barriers;
+    }
     (void)cb; (void)s; (void)d; (void)f; (void)mc; (void)mb; (void)bc; (void)bb; (void)ic; (void)ib;
 }
 
 VKAPI_ATTR void VKAPI_CALL test_copy_buffer_to_image(VkCommandBuffer cb, VkBuffer src, VkImage dst, VkImageLayout l,
         uint32_t count, const VkBufferImageCopy *regions) {
+    if (trace_reload) {
+        assert(reload_barriers == 1);
+        ++reload_copies;
+    }
     (void)cb; (void)src; (void)dst; (void)l; (void)count; (void)regions;
 }
 
@@ -154,12 +178,19 @@ VKAPI_ATTR VkResult VKAPI_CALL test_create_shader_module(VkDevice dev, const VkS
     return VK_SUCCESS;
 }
 
+static VkResult fence_result = VK_SUCCESS;
+static int fence_timeouts;
+
 VKAPI_ATTR VkResult VKAPI_CALL test_wait_for_fences(VkDevice dev, uint32_t count, const VkFence *fences,
         VkBool32 all, uint64_t timeout) {
     (void)dev; (void)all; (void)timeout;
     assert(count == 1 && fences == &frames[(frame_number - 1) % FRAMES].fence);
     ++waits;
-    return VK_SUCCESS;
+    if (fence_timeouts) {
+        --fence_timeouts;
+        return VK_TIMEOUT;
+    }
+    return fence_result;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL test_create_buffer(VkDevice dev, const VkBufferCreateInfo *info,
@@ -202,6 +233,11 @@ VKAPI_ATTR void VKAPI_CALL test_destroy_buffer(VkDevice dev, VkBuffer buffer, co
 /* These entry points belong to replay or initialization, outside these tests. */
 static uint32_t dropped_present_images;
 void vwgpu_presenter_drop_image(uint64_t vk_image) { (void)vk_image; ++dropped_present_images; }
+const uint32_t *vwgpu_blur_shader(uint32_t *bytes) {
+    static const uint32_t dummy[] = {0x07230203};
+    *bytes = sizeof(dummy);
+    return dummy;
+}
 void vwgpu_queue_lock(void) { abort(); }
 void vwgpu_queue_unlock(void) { abort(); }
 void native_dump_frame(NativeList *lists, const char *path) { (void)lists; (void)path; abort(); }
@@ -217,6 +253,49 @@ int ns_convert_all(const char *eboot, const char *out_dir) { (void)eboot; (void)
 static Image test_image(uint32_t index, VkDeviceSize bytes) {
     return (Image){.image = (VkImage)(uintptr_t)1, .memory = (VkDeviceMemory)(uintptr_t)bytes,
                    .index = index, .bytes = bytes};
+}
+
+static unsigned pass_begins, pass_ends;
+static VkRenderingAttachmentInfo attachment;
+VKAPI_ATTR void VKAPI_CALL test_begin_rendering(VkCommandBuffer cb, const VkRenderingInfo *info) {
+    (void)cb;
+    assert(pass_begins == pass_ends);
+    assert(info->renderArea.extent.width == 32 && info->renderArea.extent.height == 16);
+    attachment = info->pColorAttachments[0];
+    ++pass_begins;
+}
+VKAPI_ATTR void VKAPI_CALL test_end_rendering(VkCommandBuffer cb) {
+    (void)cb;
+    assert(pass_begins == pass_ends + 1);
+    ++pass_ends;
+}
+
+static void test_clear_pass(void) {
+    reset_state();
+    targets[0] = (Target){.address = 0x1000, .width = 32, .height = 16, .image = test_image(1, 2048)};
+    map_set(&target_map, targets[0].address, 1);
+    struct { NativeCommand hdr; uint32_t w[6]; } fill = {
+        .hdr = {.op = NC_FILL, .bytes = 24}, .w = {0x1000, 0, 512, 1, 0xff0080ff, 0}};
+    NativeList list = {.data = (uint8_t *)&fill, .used = sizeof(fill)};
+    replay(&list);
+    assert(pass_begins == 1 && pass_ends == 1 && !state.rendering);
+    assert(attachment.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR && attachment.storeOp == VK_ATTACHMENT_STORE_OP_STORE);
+    const float *rgba = attachment.clearValue.color.float32;
+    assert(rgba[0] == 1 && rgba[1] == 128 / 255.0f && rgba[2] == 0 && rgba[3] == 1);
+    replay(&list);
+    assert(pass_begins == 1 && pass_ends == 1);
+    fill.w[4] = 0;
+    replay(&list);
+    assert(pass_begins == 2 && pass_ends == 2 && attachment.clearValue.color.float32[0] == 0);
+    begin_rendering(targets, &attachment.clearValue.color);
+    begin_rendering(targets, NULL);
+    assert(pass_begins == 3 && pass_ends == 2);
+    end_rendering();
+    begin_rendering(targets, NULL);
+    assert(attachment.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD);
+    end_rendering();
+    replay(&list);
+    assert(pass_begins == 5 && pass_ends == 5);
 }
 
 static void test_pressure(void) {
@@ -262,15 +341,153 @@ static void test_pressure(void) {
     assert(map_get(&texture_map, textures[2].address) == 3);
 }
 
+static uint32_t indirect_calls, indirect_counts[4], indirect_offsets[4];
+VKAPI_ATTR void VKAPI_CALL test_draw_indirect(VkCommandBuffer cb, VkBuffer buffer, VkDeviceSize offset,
+                                              uint32_t count, uint32_t stride) {
+    (void)cb; (void)buffer;
+    assert(indirect_calls < 4 && stride == sizeof(VkDrawIndexedIndirectCommand));
+    indirect_offsets[indirect_calls] = offset / stride;
+    indirect_counts[indirect_calls++] = count;
+}
+
+static void test_instanced_index_runs(void) {
+    reset_state();
+    VkDrawIndexedIndirectCommand commands[8] = {0};
+    frame->indirect.mapped = (uint8_t *)commands;
+    uint32_t uploaded[32] = {0};
+    frame->index = (Ring){.mapped = (uint8_t *)uploaded, .size = sizeof(uploaded)};
+    frame->index_chunk = &frame->index;
+    const uint16_t a[] = {0, 1, 2}, b[] = {0, 1, 2}, c[] = {0, 1, 3};
+    max_draw_indirect = 2;
+    enqueue_draw(0, 3, (const uint8_t *)a, 2, 3, GNM_PRIM_LIST);
+    enqueue_draw(1, 3, (const uint8_t *)b, 2, 3, GNM_PRIM_LIST);
+    enqueue_draw(2, 3, (const uint8_t *)c, 2, 3, GNM_PRIM_LIST);
+    enqueue_draw(3, 3, (const uint8_t *)c, 2, 3, GNM_PRIM_LIST);
+    enqueue_draw(4, 3, (const uint8_t *)c, 2, 3, GNM_PRIM_FAN);
+    flush_draws();
+    assert(indirect_calls == 2 && indirect_counts[0] == 2 && indirect_counts[1] == 1);
+    assert(indirect_offsets[0] == 0 && indirect_offsets[1] == 4);
+    assert(commands[0].firstInstance == 0 && commands[0].instanceCount == 2 && commands[0].firstIndex == 0);
+    assert(commands[1].firstInstance == 2 && commands[1].instanceCount == 2 && commands[1].firstIndex == 3);
+    assert(commands[4].firstInstance == 4 && commands[4].instanceCount == 1);
+    enqueue_draw(5, 3, (const uint8_t *)c, 2, 3, GNM_PRIM_FAN);
+    flush_draws();
+    assert(indirect_counts[2] == 1 && commands[5].firstInstance == 5 && commands[5].firstIndex == 9);
+    assert(frame->index.used == 12 * sizeof(uint32_t));
+    assert(uploaded[2] == 2 && uploaded[5] == 3 && uploaded[8] == 3);
+    max_draw_indirect = 0;
+}
+
+static void test_untile_padded_rows(void) {
+    /* Exercise all tile tails, adjacent full tiles, padding and odd last rows.
+     * Build a reference one element at a time, independent of the fast path. */
+    for (unsigned bytes = 1; bytes <= 16; bytes *= 2) {
+        for (unsigned w = 1; w <= 25; ++w) {
+            for (unsigned h = 1; h <= 17; ++h) {
+                unsigned pitch = (w + 15) & ~7u;
+                uint8_t src[40 * 24 * 16], dst[25 * 17 * 16 + 2];
+                memset(src, 0xff, sizeof(src));
+                memset(dst, 0xcc, sizeof(dst));
+                for (unsigned y = 0; y < h; ++y)
+                    for (unsigned x = 0; x < w; ++x) {
+                        unsigned index = (y / 8 * (pitch / 8) + x / 8) * 64;
+                        for (unsigned bit = 0; bit < 3; ++bit)
+                            index |= (((x >> bit) & 1) | (((y >> bit) & 1) << 1)) << (2 * bit);
+                        for (unsigned k = 0; k < bytes; ++k)
+                            src[index * bytes + k] = (uint8_t)((y * w + x) * bytes + k);
+                    }
+                untile(src, dst + 1, w, h, pitch, bytes);
+                assert(dst[0] == 0xcc && dst[1 + w * h * bytes] == 0xcc);
+                for (unsigned i = 0; i < w * h * bytes; ++i) assert(dst[1 + i] == (uint8_t)i);
+            }
+        }
+    }
+}
+
+/* More than 4 MiB, with a partial last tile in both directions. Compare
+ * the parallel bands with a single call to the verified row routine. */
+static void test_untile_parallel_bands(void) {
+    enum { W = 2049, PITCH = 2064, H = 515, BYTES = 4 };
+    uint8_t *src = malloc((size_t)PITCH * ((H + 7) & ~7) * BYTES);
+    uint8_t *dst = malloc((size_t)W * H * BYTES);
+    uint8_t *ref = malloc((size_t)W * H * BYTES);
+    assert(src && dst && ref);
+    for (size_t i = 0; i < (size_t)PITCH * ((H + 7) & ~7) * BYTES; ++i)
+        src[i] = (uint8_t)(i ^ (i >> 8) ^ (i >> 16));
+    untile(src, dst, W, H, PITCH, BYTES);
+    untile_rows(src, ref, W, PITCH, BYTES, 0, H);
+    assert(!memcmp(dst, ref, (size_t)W * H * BYTES));
+    free(src);
+    free(dst);
+    free(ref);
+}
+
+static void test_active_atlas_change(void) {
+    reset_state();
+    enum { SPAN = 256 << 10 };
+    static uint8_t pixels[2][SPAN], staging[4 * SPAN];
+    frame->upload = (Ring){.mapped = staging, .size = sizeof(staging)};
+    texture_count = texture_slots = 2;
+    for (unsigned i = 0; i < 2; ++i) {
+        const uintptr_t addr = (uintptr_t)pixels[i];
+        Texture *x = &textures[i];
+        *x = (Texture){.address = addr, .span = SPAN, .image = test_image(i + 1, SPAN),
+            .source = {.address = addr, .width = 256, .height = 256, .pitch = 256, .tiling = 8,
+                       .format = GNM_FMT_8_8_8_8, .number = GNM_NUM_UNORM}};
+        map_set(&texture_map, addr, i + 1);
+        texture_fill(x);
+        pixels[i][4096] ^= 0x40;
+        assert(memory_sample_hash(pixels[i], SPAN) == x->hash);
+    }
+    const uint64_t before = texture_reloads;
+    for (unsigned i = 0; i < 4; ++i) {
+        ++frame_number;
+        textures_check();
+        for (int j = 0; j < 2; ++j) textures[j].used = frame_number;
+    }
+    assert(texture_reloads == before + 2);
+    assert(staging[2 * SPAN + 4096] == 0x40 && staging[3 * SPAN + 4096] == 0x40);
+}
+
+static void test_reload_batch(void) {
+    /* Any single bit in a sampled block can be the only changed channel. */
+    uint8_t block[64] = {0};
+    const uint64_t original = memory_sample_hash(block, sizeof(block));
+    for (size_t i = 0; i < sizeof(block) * 8; ++i) {
+        block[i / 8] = 1u << (i % 8);
+        assert(memory_sample_hash(block, sizeof(block)) != original);
+        block[i / 8] = 0;
+    }
+    reset_state();
+    uint8_t pixels[2][64] = {{1}, {2}}, staging[1024];
+    frame->upload = (Ring){.mapped = staging, .size = sizeof(staging)};
+    texture_count = texture_slots = 2;
+    for (unsigned i = 0; i < 2; ++i) {
+        const uintptr_t addr = (uintptr_t)pixels[i];
+        textures[i] = (Texture){.address = addr, .span = 64, .image = test_image(i + 1, 64),
+            .source = {.address = addr, .width = 4, .height = 4, .pitch = 4, .tiling = 8,
+                       .format = GNM_FMT_8_8_8_8, .number = GNM_NUM_UNORM}};
+        map_set(&texture_map, addr, i + 1);
+    }
+    trace_reload = 1;
+    reload_barriers = reload_copies = 0;
+    textures_check();
+    assert(reload_barriers == 2 && reload_copies == 2 && texture_reloads == 2);
+    textures_check();
+    assert(reload_barriers == 2 && reload_copies == 2);
+    trace_reload = 0;
+}
+
 static void test_superseded_texture_and_pitch_identity(void) {
     reset_state();
-    static uint8_t upload_mem[4096];
+    enum { SPAN = 256 << 10 };
+    static uint8_t upload_mem[2 * SPAN + 4096];
 #ifdef _WIN32
-    uint8_t *page = VirtualAlloc((void *)0x10000000ull, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    uint8_t *page = VirtualAlloc((void *)0x10000000ull, SPAN, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     assert(page != NULL);
     uint8_t *pixels = page;
 #else
-    uint8_t *page = mmap((void *)0x10000000ull, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint8_t *page = mmap((void *)0x10000000ull, SPAN, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     assert(page != MAP_FAILED);
     uint8_t *pixels = page;
 #endif
@@ -310,7 +527,7 @@ static void test_superseded_texture_and_pitch_identity(void) {
 
     /* Advance past frame 5 and mutate backing memory: textures_check must NOT refresh superseded [0]. */
     textures[0].used = 5;
-    textures[1].used = 5;
+    textures[1].used = 7;
     frame_number = 8;
     completed_frame = 6;
     frame = &frames[frame_number % FRAMES];
@@ -320,6 +537,16 @@ static void test_superseded_texture_and_pitch_identity(void) {
     assert(textures[0].used == 5);  /* dead layout was NOT re-uploaded or pinned */
     assert(textures[1].used == 8);  /* live layout WAS refreshed */
 
+    /* Inactive images must not upload or become pinned until requested again. */
+    frame_number = 12;
+    pixels[0] ^= 1;
+    const uint64_t reloads = texture_reloads;
+    textures_check();
+    assert(texture_reloads == reloads && textures[1].used == 8);
+    assert(texture_index((const uint8_t *)q2) == idx2);
+    assert(texture_reloads == reloads + 1 && textures[1].used == 12);
+    assert(texture_index((const uint8_t *)q2) == idx2 && texture_reloads == reloads + 1);
+
     /* Under memory pressure, superseded textures[0] is evicted ahead of older active textures[2]. */
     available = 0;
     VkMemoryAllocateInfo info = {.allocationSize = 64};
@@ -327,10 +554,27 @@ static void test_superseded_texture_and_pitch_identity(void) {
     allocate_device_memory(&info, &mem, "buffer");
     assert(!textures[0].image.image && textures[2].image.image);
     assert(map_get(&texture_map, addr) == 2);
+
+    /* The periodic sample misses byte 4096. Rebinding must still see the new texel. */
+    available = 1024;
+    memset(pixels, 0, SPAN);
+    q1[1] = (q1[1] & ~0xfffffffull) | 255ull | (255ull << 14);
+    q1[2] = 255ull << 13;
+    const uint32_t atlas = texture_index((const uint8_t *)q1);
+    const uint64_t before = memory_sample_hash(pixels, SPAN);
+    pixels[4096] = 0x7a;
+    assert(before == memory_sample_hash(pixels, SPAN));
+    frame_number += 2;
+    const uint64_t uploaded = texture_reloads;
+    assert(texture_index((const uint8_t *)q1) == atlas);
+    assert(texture_reloads == uploaded + 1);
+    assert(upload_mem[frame->upload.used - SPAN + 4096] == 0x7a);
+    frame_number += 2;
+    assert(texture_index((const uint8_t *)q1) == atlas && texture_reloads == uploaded + 1);
 #ifdef _WIN32
     VirtualFree(page, 0, MEM_RELEASE);
 #else
-    munmap(page, 4096);
+    munmap(page, SPAN);
 #endif
 }
 
@@ -515,6 +759,55 @@ static void test_draw_early_scissor_and_viewport_culling(void) {
     assert(frame->record_count == 0 && skips[SKIP_FORMAT] == 1);
 }
 
+static VkPipeline destroyed_pipeline;
+VKAPI_ATTR void VKAPI_CALL test_destroy_pipeline(VkDevice dev, VkPipeline handle, const VkAllocationCallbacks *allocator) {
+    (void)dev; (void)allocator;
+    destroyed_pipeline = handle;
+}
+
+static void test_warmed_pipeline_selection(void) {
+    reset_state();
+    const VkPipeline handle = (VkPipeline)(uintptr_t)0x1234;
+    const PipelineKey key = {11, 22, 33, 15, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+    assert(!warmed_pipeline(key));
+    publish_pipeline(key, handle);
+    assert(warmed_pipeline(key) == handle);
+    assert(!warmed_pipeline((PipelineKey){12, 22, 33, 15, key.topology}));
+    assert(!warmed_pipeline((PipelineKey){11, 23, 33, 15, key.topology}));
+    assert(!warmed_pipeline((PipelineKey){11, 22, 34, 15, key.topology}));
+    assert(!warmed_pipeline((PipelineKey){11, 22, 33, 7, key.topology}));
+    assert(!warmed_pipeline((PipelineKey){11, 22, 33, 15, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP}));
+    programs[0].hash = key.vs;
+    programs[1].hash = key.ps;
+    state.blend = key.blend;
+    state.mask = key.mask;
+    assert(pipeline_create(0, 1, key.topology) == handle);
+    assert(pipeline_count == 1 && !pipeline_cache_dirty);
+    for (uint32_t i = 1; i < WARM_HANDLES; ++i)
+        publish_pipeline((PipelineKey){i, 0, 0, 0, 0}, (VkPipeline)(uintptr_t)i);
+    assert(!destroyed_pipeline);
+    publish_pipeline((PipelineKey){0}, (VkPipeline)(uintptr_t)0xabcd);
+    assert(destroyed_pipeline == (VkPipeline)(uintptr_t)0xabcd);
+    assert(warmed_count == WARM_HANDLES && warmed_pipeline(key) == handle);
+}
+
+static void test_fast_blur_selection(void) {
+    reset_state();
+    fast_blur = 1;
+    assert(module_load(0x8eb82c2au) == (VkShaderModule)(uintptr_t)0x51a0);
+    fast_blur = 0;
+    VkPhysicalDeviceProperties gpu = {.vendorID = 0x1002, .deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU};
+    assert(use_fast_blur(&gpu, NULL, NULL));
+    assert(!use_fast_blur(&gpu, "0", NULL));
+    assert(!use_fast_blur(&gpu, "1", "custom"));
+    gpu.deviceType = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+    assert(!use_fast_blur(&gpu, NULL, NULL));
+    assert(use_fast_blur(&gpu, "1", NULL));
+    gpu.deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    gpu.vendorID = 0x8086;
+    assert(!use_fast_blur(&gpu, NULL, NULL));
+}
+
 static void test_corrupt_shader_module_fails_gracefully(void) {
     reset_state();
 #ifdef _WIN32
@@ -623,15 +916,52 @@ static void test_small_texture_hash_and_constants_unbind_and_topology(void) {
     const uint8_t b[13] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 99};
     assert(memory_sample_hash(a, sizeof(a)) != memory_sample_hash(b, sizeof(b)));
 
-    /* Unbinding a constant buffer (bytes == 0) must clear the slot to 0. */
-    state.constants[1][3] = 0x12345678ull;
-    struct { NativeCommand hdr; uint32_t w[6]; } unbind = {
-        .hdr = {.op = NC_CONSTANTS, .bytes = 24},
-        .w = {GNM_STAGE_PS, 3, 0, 0, 0, 0}
+    /* Empty slots and explicit unbinds point at this frame's zero block. */
+    uint8_t storage[CONSTANT_RANGE * 3] = {0};
+    constants_ring = (Ring){.address = 0x123400000ull, .mapped = storage,
+                            .size = sizeof(storage), .used = CONSTANT_RANGE};
+    frame->constants_chunk = &constants_ring;
+    struct {
+        NativeCommand bind;
+        uint32_t data[8];
+        NativeCommand unbind;
+        uint32_t clear[6];
+    } commands = {
+        .bind = {.op = NC_CONSTANTS, .bytes = 32},
+        .data = {GNM_STAGE_PS, 3, 8, 0, 0, 0, 1, 2},
+        .unbind = {.op = NC_CONSTANTS, .bytes = 24},
+        .clear = {GNM_STAGE_PS, 3, 0, 0, 0, 0}
     };
-    NativeList list = {.data = (uint8_t *)&unbind, .used = sizeof(unbind)};
+    NativeList list = {.data = (uint8_t *)&commands, .used = sizeof(commands.bind) + sizeof(commands.data)};
     replay(&list);
-    assert(state.constants[1][3] == 0);
+    assert(state.constants[1][3] == constants_ring.address + CONSTANT_RANGE);
+    assert(!memcmp(storage + CONSTANT_RANGE, commands.data + 6, 8));
+    list.used = sizeof(commands);
+    replay(&list);
+    for (unsigned stage = 0; stage < 2; ++stage)
+        for (unsigned slot = 0; slot < GAME_SLOTS; ++slot)
+            assert(state.constants[stage][slot] == constants_ring.address);
+
+    /* Both stages may share a snapshot. A changed byte at the same guest
+     * address must produce a separate upload and leave the first one intact. */
+    struct { NativeCommand bind; uint32_t data[8]; } pair[2] = {
+        {{NC_CONSTANTS, 32}, {GNM_STAGE_PS, 3, 8, 0, 100, 0, 1, 2}},
+        {{NC_CONSTANTS, 32}, {GNM_STAGE_VS, 3, 8, 0, 200, 0, 1, 2}},
+    };
+    list = (NativeList){.data = (uint8_t *)pair, .used = sizeof(pair)};
+    constants_ring.used = CONSTANT_RANGE;
+    replay(&list);
+    assert(state.constants[0][3] == state.constants[1][3]);
+    assert(constants_ring.used == CONSTANT_RANGE + 8);
+    pair[1].data[4] = 100;
+    pair[1].data[7] = 3;
+    constants_ring.used = CONSTANT_RANGE;
+    replay(&list);
+    assert(state.constants[0][3] != state.constants[1][3]);
+    for (int i = 0; i < 2; ++i) {
+        const VkDeviceSize at = state.constants[1 - i][3] - constants_ring.address;
+        assert(!memcmp(storage + at, pair[i].data + 6, 8));
+    }
 
     assert(topology_valid(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST));
     assert(!topology_valid(999u));
@@ -783,8 +1113,43 @@ static void test_texture_soft_budget_and_thrash_guard(void) {
     assert(texture_trim_backoff_until == frame_number + 300);
 }
 
+static void test_fence_retry(void) {
+    frame_number = 1;
+    fence_timeouts = 2;
+    assert(vw_wait_fence(device, &frames[0].fence, __FILE__, __LINE__) == VK_SUCCESS);
+    assert(waits == 3);
+    fence_timeouts = 1;
+    fence_result = VK_ERROR_DEVICE_LOST;
+    assert(vw_wait_fence(device, &frames[0].fence, __FILE__, __LINE__) == VK_ERROR_DEVICE_LOST);
+    assert(waits == 5);
+    fence_result = VK_SUCCESS;
+    waits = frame_number = 0;
+}
+
 int main(void) {
+    test_fence_retry();
+    test_clear_pass();
     test_pressure();
+    test_instanced_index_runs();
+    test_untile_padded_rows();
+    assert(!reserve_upload(1,"1") && !reserve_upload(0,NULL));
+    assert(!reserve_upload(0,"0") && reserve_upload(0,"1"));
+    whole_tiles=1;
+    test_untile_padded_rows();
+    {
+        enum { W=512,H=512,PITCH=520 };
+        uint8_t *src=malloc(PITCH*H*16), *actual=malloc(W*H*16), *expected=malloc(W*H*16);
+        assert(src && actual && expected);
+        for (unsigned i=0;i<PITCH*H*16;i++) src[i]=(uint8_t)(i^(i>>8)^(i>>16));
+        untile(src,actual,W,H,PITCH,16);
+        whole_tiles=0;
+        untile(src,expected,W,H,PITCH,16);
+        assert(!memcmp(actual,expected,W*H*16));
+        free(src); free(actual); free(expected);
+    }
+    test_untile_parallel_bands();
+    test_reload_batch();
+    test_active_atlas_change();
     test_superseded_texture_and_pitch_identity();
     test_early_frame_and_fragmentation_and_too_many_objects();
     test_vertex_overflow();
@@ -792,6 +1157,8 @@ int main(void) {
     test_map_full_does_not_hang();
     test_present_snapshot_and_shown_eviction();
     test_draw_early_scissor_and_viewport_culling();
+    test_warmed_pipeline_selection();
+    test_fast_blur_selection();
     test_corrupt_shader_module_fails_gracefully();
     test_sustained_vram_pressure_churn();
     test_host_memory_avoids_bar_and_readback_prefers_cached();

@@ -9,6 +9,10 @@ import vw_launcher  # noqa: E402
 class LeftoverGame(unittest.TestCase):
     """Issue #35: a game closed with Alt+F4 stayed running, and every later start failed for memory."""
 
+    def test_display_loss_hint(self):
+        hint = vw_launcher.failure_hint('[  12.341] Display connection lost (X11). Ending game process.')
+        self.assertIn('display server', hint)
+
     def test_tasklist_lists_the_running_copies(self):
         output = ('\r\n"vwport.exe","5240","Console","1","6,312,448 K"\r\n'
                   '"VWPORT.EXE","812","Console","1","20,112 K"\r\n')

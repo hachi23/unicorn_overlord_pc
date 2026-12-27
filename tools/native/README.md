@@ -55,3 +55,32 @@ VW_GAME_DIR=~/dumps/CUSA36381 bash tools/native/bench.sh 60 > /tmp/bench.log
 `spirv-cross --version 450 --vulkan-semantics run_uo/user/native_shaders/<hash>.spv` shows a
 translated shader as GLSL. `tools/re/map_addresses.py` maps addresses between two builds
 (how the HK 1.05 hooks were found).
+
+## Measure the 60 Hz frame budget
+
+Set both `VW_FRAME_STATS=1` and `VW_NATIVE_TIMINGS=1` when starting the native renderer.
+Hold a single scene for at least 65 seconds after loading, without dumps or the menu open.
+Run `python3 tools/native/timings.py run_uo/drive/game.log` to summarize the last 3600
+samples per stream. Use `--last 600 --through-frame 4200` for a shorter diagnostic ending
+at the native frame 4200 log entry. Locate the charge in each run before choosing the frame. See the
+[performance plan](../../docs/dev/NATIVE_PERFORMANCE.md) for controls.
+
+Native covers GPU replay through the display copy. Present covers the GPU display pass
+including scaling and overlay. Both use timestamp queries collected after slot reuse fences.
+Flip measures the CPU interval between completed calls to PresentNative. The streams can
+overlap and are sampled independently. Avoid adding their percentiles. An interval over
+25 ms is a warning at 60 Hz, not a measurement of physical scanout. Disable logging for
+ordinary play. Unsupported queue timestamps leave the GPU streams absent.
+
+Add `VW_NATIVE_DRAW_TIMINGS=1` to include CPU time spent inside the indexed draw
+hook in the 600-frame log. This adds two clock reads per draw. Leave it unset for
+frame pacing tests. Use `VW_NATIVE_PIPELINE_LOG=1` to log actual pipeline builds
+during play. A first use of an already warmed pipeline only increments the count.
+
+The optional host timing stream measures elapsed time from the first recorded list
+to publication after queue submission. Record includes intervening guest work and
+scheduling delays. Wait measures the frame fence. Replay includes query collection,
+command generation and submission. Host measures the complete interval directly.
+The tool aligns these samples by native frame number when using `--through-frame`.
+A flip can belong to a different frame. Host time excludes guest work before the
+first list, and does not measure physical scanout.

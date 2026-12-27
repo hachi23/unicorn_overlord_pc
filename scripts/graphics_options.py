@@ -9,14 +9,59 @@ never did, the next start goes back to the last confirmed values. A launch start
 restart" confirms the one before it: that one reached the game, its menu asked for the restart.
 """
 import json
+import os
+import tempfile
 from pathlib import Path
 
-RESOLUTIONS = ('native', '720p', '900p', '1800p', '4K', '1440p')
+RESOLUTION_HEIGHTS = {
+    'native': 1080,
+    '720p': 720,
+    '900p': 900,
+    '1800p': 1800,
+    '4K': 2160,
+    '1440p': 1440,
+    '0.6': 648,
+}
+RESOLUTIONS = tuple(RESOLUTION_HEIGHTS)
 ASPECT_RATIOS = ('16:9', '21:9', '32:9', '16:10')
 # native: the port's own renderer (bin/vwport); shadps4: the shadPS4 edition's game executable,
 # packaged beside it in bin/shadps4/ (run.py picks the one to start).
 RENDERERS = ('native', 'shadps4')
 DEFAULTS = {'render_resolution': 'native', 'aspect_ratio': '16:9', 'renderer': 'native'}
+
+
+def render_size(key, aspect):
+    """Internal (width, height) matching src/probe.c unicorn_render_size()."""
+    height = RESOLUTION_HEIGHTS[key]
+    w, h = (64, 27) if aspect == '21:9' else map(int, aspect.split(':'))
+    if w * 9 < h * 16:
+        width = round(height * 16 / 9) & ~1
+        return width, round(width * h / w) & ~1
+    return round(height * w / h) & ~1, height & ~1
+
+
+def is_deck(env):
+    return env.get('VW_DECK', env.get('SteamDeck')) == '1'
+
+
+def apply_launch_defaults(env):
+    """The packaged launcher, --play and the local wrapper share Deck defaults."""
+    if is_deck(env):
+        env.setdefault('VW_DECK', '1')
+        env.setdefault('VW_NATIVE_PREALLOC_UPLOAD', '1')
+        env.setdefault('VW_WHOLE_TILES', '1')
+
+
+def _replace(path, text):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        temp = Path(tmp.name)
+    try:
+        temp.write_text(text, encoding='utf-8')
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def read_ini(path):
@@ -33,7 +78,7 @@ def read_ini(path):
 
 
 def write_keys(path, updates):
-    """Rewrites `updates` in place and appends missing keys, keeping every other line."""
+    """Rewrites `updates` in place and appends missing keys, keeping other lines. None removes a key."""
     path = Path(path)
     try:
         lines = path.read_text(encoding='utf-8').splitlines()
@@ -43,17 +88,24 @@ def write_keys(path, updates):
     for line in lines:
         key = line.split('=', 1)[0].strip() if '=' in line and not line.lstrip().startswith('#') else None
         if key in updates:
-            out.append(f'{key}={updates[key]}')
+            if updates[key] is not None:
+                out.append(f'{key}={updates[key]}')
             done.add(key)
         else:
             out.append(line)
-    out += [f'{k}={v}' for k, v in updates.items() if k not in done]
-    path.write_text('\n'.join(out) + '\n', encoding='utf-8')
+    out += [f'{k}={v}' for k, v in updates.items() if k not in done and v is not None]
+    _replace(path, '\n'.join(out) + '\n')
 
 
 def startup_options(ini):
     """The startup options, normalized; unknown values fall back to the defaults."""
     options = {key: ini.get(key, value) for key, value in DEFAULTS.items()}
+    if 'deck_eco' in ini:
+        # Old Deck builds stored the actual scale separately from a placeholder native value.
+        if ini['deck_eco'] == '1':
+            options['render_resolution'] = '0.6'
+        elif options['render_resolution'] == 'native':
+            options['render_resolution'] = '720p'
     if options['render_resolution'] not in RESOLUTIONS:
         options['render_resolution'] = 'native'
     if options['aspect_ratio'] not in ASPECT_RATIOS:
@@ -63,16 +115,59 @@ def startup_options(ini):
     return options
 
 
-def prepare(config, state_path, restarted=False):
+def _state(path):
+    try:
+        state = json.loads(Path(path).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(state, dict):
+        return {}
+    for key in ('last_good', 'attempt_options'):
+        if not isinstance(state.get(key), dict):
+            state.pop(key, None)
+    return state
+
+
+def panel_settings(config):
+    """Preview recovery without changing any file when the player cancels."""
+    ini = read_ini(config)
+    state = _state(Path(config).parent / 'out' / 'graphics_state.json')
+    if ini.get('restart_unconfirmed') == '1' and state.get('attempt') and state.get('last_good'):
+        ini.pop('deck_eco', None)
+        ini.update(startup_options(state['last_good']))
+        return ini, True
+    return ini, False
+
+
+def save_launch(config, previous, changes):
+    """Arm recovery before handing an explicit selection to the next process."""
+    state_path = Path(config).parent / 'out' / 'graphics_state.json'
+    ini, recovered = panel_settings(config)
+    baseline = startup_options(ini if recovered else previous)
+    selected = startup_options({**baseline, **changes})
+    if recovered or baseline != selected:
+        changes = {**changes, **selected, 'deck_eco': None,
+                   'restart_unconfirmed': '1' if baseline != selected else '0'}
+        _replace(state_path, json.dumps({'last_good': baseline, 'attempt': False}, indent=2))
+    if changes:
+        write_keys(config, changes)
+
+
+def prepare(config, state_path, restarted=False, *, deck=False):
     """(options, reverted): the startup options of this launch, restoring the last confirmed
     ones when the previous launch after a restart never confirmed its own. restarted: this
     launch comes from the in-game "Apply and restart" (run.py --after)."""
     ini = read_ini(config)
-    state = {}
-    try:
-        state = json.loads(Path(state_path).read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        pass
+    # Seed missing keys once. The probe and both menus then read the same vw.ini.
+    updates = {}
+    if deck:
+        updates = {k: v for k, v in (('render_resolution', '720p'), ('aspect_ratio', '16:10')) if k not in ini}
+    if 'deck_eco' in ini:
+        updates.update(render_resolution=startup_options(ini)['render_resolution'], deck_eco=None)
+    if updates:
+        write_keys(config, updates)
+        ini = read_ini(config)
+    state = _state(state_path)
     options = startup_options(ini)
     reverted = False
     if ini.get('restart_unconfirmed') == '1':
@@ -90,6 +185,6 @@ def prepare(config, state_path, restarted=False):
             state['attempt_options'] = options
     else:
         state = {'last_good': options, 'attempt': False}
-    Path(state_path).write_text(json.dumps(state, indent=2), encoding='utf-8')
+    _replace(state_path, json.dumps(state, indent=2))
     return options, reverted
 

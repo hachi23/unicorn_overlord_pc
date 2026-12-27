@@ -147,6 +147,8 @@ def collect_binaries():
     if symbols.exists():
         shutil.rmtree(symbols)
     add_executable(OUT, folder, symbols)
+    if not WINDOWS:
+        shutil.copy2(OUT / 'deps/launcher/libSDL3.so.0', folder)
     shadps4 = os.environ.get('VW_SHADPS4_OUT')
     if shadps4:
         add_executable(Path(shadps4), folder / 'shadps4', symbols / 'shadps4')
@@ -163,10 +165,15 @@ def source_archive(destination, root=None):
     """Only tracked port/submodule code and build-downloaded sources, never game data. root: another
     checkout (the shadPS4 edition's), else this one."""
     root = root or ROOT
+    # An uninitialized submodule can resolve HEAD in the parent repository.
+    # Check before opening the destination so an existing archive survives.
+    listing = subprocess.check_output(['git', 'submodule', 'status', '--recursive'], cwd=root, text=True)
+    repos = [root]
+    for line in listing.splitlines():
+        if not line.startswith(' '):
+            raise RuntimeError(f'Submodule missing, conflicted or at the wrong revision: {line}')
+        repos.append(root / line.split()[1])
     with tarfile.open(destination, 'w:gz') as archive:
-        repos = [root]
-        listing = subprocess.check_output(['git', 'submodule', 'status', '--recursive'], cwd=root, text=True)
-        repos += [root / line.split()[1] for line in listing.splitlines()]
         for repo in repos:
             prefix = 'source/' if repo == root else f'source/{repo.relative_to(root)}/'
             with subprocess.Popen(['git', 'archive', '--format=tar', f'--prefix={prefix}', 'HEAD'],

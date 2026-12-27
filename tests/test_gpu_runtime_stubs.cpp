@@ -30,5 +30,12 @@ int32_t* runtime_errno() { std::abort(); }
 int runtime_memory_write_backing(uintptr_t, const void*, uint64_t) { std::abort(); }
 int runtime_neo_mode() { return 0; }
 const uint64_t* runtime_memory_generation() { static const uint64_t generation = 0; return &generation; }
+const char* runtime_file_app_dir() { return ""; }
+const char* runtime_file_user_dir() { return ""; }
+int vw_trophy_pending() { return 0; }
+const char* vw_trophy_pop(int*) { return nullptr; }
+int vw_trophy_list(const char**, uint64_t*, int, int) { return 0; }
+int vw_trophy_grade(int) { return 0; }
+const char* vw_trophy_desc(int, int) { return ""; }
 }
 

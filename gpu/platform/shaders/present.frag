@@ -26,6 +26,12 @@ vec4 tap(vec2 at) {
     return c;
 }
 vec4 area(vec2 center, vec2 footprint, ivec2 taps) {
+    // 1080p to a handheld panel normally uses four taps. Keep the same sample order.
+    if (all(equal(taps, ivec2(2)))) {
+        vec2 d = footprint * 0.25;
+        return (tap(center - d) + tap(center + vec2(d.x, -d.y)) +
+                tap(center + vec2(-d.x, d.y)) + tap(center + d)) * 0.25;
+    }
     vec4 sum = vec4(0.0);
     for (int y = 0; y < taps.y; ++y)
         for (int x = 0; x < taps.x; ++x)

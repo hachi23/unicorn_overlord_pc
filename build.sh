@@ -128,8 +128,12 @@ if [[ ${1:-} == --test ]]; then
     out/rtc-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -I. -Isrc tests/test_json.c -lm -o out/json-test
     out/json-test
-    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -I. -Isrc tests/test_services.c -o out/services-test
+    "$CC" -std=gnu11 -O2 -g -Wall -Wextra -Werror -pthread -I. -Isrc tests/test_services.c -o out/services-test
     out/services-test
+    "$CC" -std=gnu11 -O2 -g -Wall -Wextra -Werror -pthread -I. -Isrc -ffunction-sections -fdata-sections -Wl,--gc-sections tests/test_trophies.c src/runtime.c src/runtime_services.c -o out/trophies-test
+    out/trophies-test
+    "$CC" -std=gnu11 -O2 -g -Wall -Wextra -Werror -pthread -I. -Isrc tests/test_cpu_compat.c -o out/cpu-compat-test
+    out/cpu-compat-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_button_icons.c -o out/button-icons-test
     out/button-icons-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_native_settings.c -o out/native-settings-test
@@ -138,6 +142,16 @@ if [[ ${1:-} == --test ]]; then
     out/exit-game-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_ultrawide.c -o out/ultrawide-test
     out/ultrawide-test
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_unicorn_refresh.c -lm -o out/unicorn-refresh-test
+    out/unicorn-refresh-test
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_unicorn_grid.c -o out/grid-test
+    out/grid-test
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_grid_count.c -o out/count-test
+    out/count-test
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_name_index.c -o out/names-test
+    out/names-test
+    "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -pthread -I. tests/test_late_flip.cpp -o out/late-flip-test
+    out/late-flip-test
     "$CC" -std=c11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Werror -Isrc tests/test_battle_preview.c -o out/battle-preview-test
     out/battle-preview-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_battle_timer.c -o out/battle-timer-test

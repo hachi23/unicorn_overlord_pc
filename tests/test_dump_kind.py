@@ -59,6 +59,17 @@ class DumpKindTest(unittest.TestCase):
         self.assertEqual(vw_launcher.detect_dump(self.game), 'asia')
         self.assertEqual(vw_launcher.detect_dump(self.game / 'missing'), 'asia')
 
+    def test_setup_requires_readable_text(self):
+        self.assertIsNone(vw_launcher.inspect_edition(self.game))
+        self.archive('Unicorn_CN.CPK', CHINESE)
+        self.assertIsNone(vw_launcher.inspect_edition(self.game))
+        (self.game / 'Unicorn_TW.CPK').write_bytes(b'broken')
+        self.assertIsNone(vw_launcher.inspect_edition(self.game))
+        self.archive('Unicorn_TW.CPK', CHINESE)
+        self.assertEqual(vw_launcher.inspect_edition(self.game), 'asia')
+        self.archive('Unicorn_TW.CPK', ENGLISH)
+        self.assertEqual(vw_launcher.inspect_edition(self.game), 'english')
+
     def test_languages_exist_in_the_game(self):
         import graphics_options  # noqa: F401  (scripts/ is on the path through vw_launcher)
         keys = {'auto', 'japanese', 'traditional_chinese', 'simplified_chinese', 'korean'}

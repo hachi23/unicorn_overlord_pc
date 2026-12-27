@@ -50,6 +50,28 @@ has a valid data/game folder. On Linux, the program folder is the folder contain
 6. If the game closes right after the `GPU selected:` line, start it once with the environment
    variable `VW_PIPELINE_BINARIES=0` (already the default on NVIDIA) and attach both logs to
    a bug report.
+7. `STOP: CPU lacks required x86-64 AVX instruction set`: PS4 game binaries use AVX instructions
+   throughout the executable and require a CPU with AVX (Intel Sandy Bridge 2nd-gen Core / AMD
+   Bulldozer, 2011 or newer). On pre-Haswell CPUs that have AVX but lack BMI1, MOVBE, or LZCNT
+   (such as Intel Sandy Bridge / Ivy Bridge or AMD Bulldozer / Piledriver), the port automatically
+   enables a built-in compatibility + native JIT trampoline layer at startup with zero impact on
+   modern CPUs.
+
+## Controller left stick also moves the mouse cursor
+
+If moving the controller's left stick drifts the battle-map cursor or fights your stick input while
+Steam is running in the background, Steam Input's **Desktop Layout** is translating controller stick
+motion into mouse movement. The port automatically suppresses brief host mouse motion while a
+physical controller stick is deflected; for best results you can also disable Steam's Desktop
+Configuration for controllers or add the launcher as a non-Steam game with a Gamepad template.
+
+## Local PS4-style trophies
+
+Trophies are tracked offline in `user/trophies.bin` inside your data directory and display a
+PS4-style notification banner with chime and artwork extracted from your game dump's
+`sce_sys/trophy/trophy00.trp`. Open **Insert** (or **L2 + R3**) → **Trophies** to view progress,
+reveal hidden trophies, or preview the notification banner. Trophies are local-only and do not sync
+with PSN.
 
 ## The log says the graphics device was lost
 

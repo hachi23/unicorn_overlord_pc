@@ -18,6 +18,7 @@
 #include <unordered_map>
 #include <vector>
 #include "../vwgpu.h"
+#include "../fence_wait.h"
 #include "anime4k_models.h"
 #include "platform.h"
 #include "sdl_window.h"
@@ -284,7 +285,7 @@ private:
         if (!model.targets.empty()) {
             // The game's image changed size (rare): earlier frames may still read the old images.
             std::scoped_lock lock{queue_mutex};
-            vkQueueWaitIdle(vk.queue);
+            Check(vkQueueWaitIdle(vk.queue), "wait for queue");
         }
         for (Image& t : model.targets) DestroyImage(t);
         model.targets.clear();
@@ -339,7 +340,7 @@ public:
         if (output.width != output_size.width || output.height != output_size.height) {
             if (output.image) {
                 std::scoped_lock lock{queue_mutex};
-                vkQueueWaitIdle(vk.queue);
+                Check(vkQueueWaitIdle(vk.queue), "wait for queue");
             }
             DestroyImage(intermediate);
             DestroyImage(output);
@@ -649,8 +650,12 @@ struct Slot {
     VkCommandBuffer cmd;
     VkFence done;
     VkSemaphore acquired;
+    VkQueryPool timings{};
+    bool submitted{};
 };
 std::array<Slot, InFlight> slots;
+double timestamp_ms;
+u64 timestamp_mask;
 u32 slot_index;
 Image frame;          // the last game frame at window aspect (TRANSFER_SRC_OPTIMAL once drawn)
 bool frame_valid;     // frame holds a game image
@@ -671,7 +676,7 @@ std::unordered_map<NativeViewKey, VkImageView, NativeViewKeyHash> native_views;
 
 void WaitIdle() {
     std::scoped_lock lock{queue_mutex};
-    vkQueueWaitIdle(vk.queue);
+    Check(vkQueueWaitIdle(vk.queue), "wait for queue");
 }
 
 /// The swapchain matches the window and the VSync setting; false while the window has no pixels.
@@ -781,9 +786,13 @@ Dump RecordDump(VkCommandBuffer cmd) {
     return d;
 }
 
+void WaitFence(VkFence fence) {
+    Check(vw_wait_fence(vk.device, &fence, __FILE__, __LINE__), "present fence");
+}
+
 void WriteDump(Dump& d, VkFence done) {
     static int index;
-    vkWaitForFences(vk.device, 1, &done, VK_TRUE, UINT64_MAX);
+    WaitFence(done);
     const char* dir = std::getenv("VW_DUMP_DIR");
     char path[512];
     std::snprintf(path, sizeof(path), "%s/output_%03d_%ux%u.raw", dir && *dir ? dir : "out/dump", index++, d.width,
@@ -803,7 +812,7 @@ void Show(VkImage image, u32 width, u32 height, DisplayFormat format, bool draw,
     if (!UpdateSwapchain(false)) return;
     Slot& slot = slots[slot_index];
     slot_index = (slot_index + 1) % InFlight;
-    vkWaitForFences(vk.device, 1, &slot.done, VK_TRUE, UINT64_MAX);
+    WaitFence(slot.done);
 
     u32 index = 0;
     VkResult acquired = vkAcquireNextImageKHR(vk.device, swapchain.handle, UINT64_MAX, slot.acquired,
@@ -813,18 +822,27 @@ void Show(VkImage image, u32 width, u32 height, DisplayFormat format, bool draw,
         acquired = vkAcquireNextImageKHR(vk.device, swapchain.handle, UINT64_MAX, slot.acquired, VK_NULL_HANDLE,
                                          &index);
     }
-    if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR) {
-        // The window changes faster than the swapchain keeps up: skip this frame.
-        return;
+    // A second resize can invalidate the replacement swapchain too.
+    if (acquired == VK_ERROR_OUT_OF_DATE_KHR || acquired == VK_TIMEOUT || acquired == VK_NOT_READY) return;
+    if (acquired != VK_SUBOPTIMAL_KHR) Check(acquired, "acquire swapchain image");
+    if (slot.timings && slot.submitted) {
+        u64 ticks[2];
+        if (vkGetQueryPoolResults(vk.device, slot.timings, 0, 2, sizeof(ticks), ticks,
+                                  sizeof(*ticks), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+            std::printf("Present timing: gpu_ms %.3f\n", ((ticks[1] - ticks[0]) & timestamp_mask) * timestamp_ms);
     }
-    vkResetFences(vk.device, 1, &slot.done);
+    Check(vkResetFences(vk.device, 1, &slot.done), "vkResetFences");
 
     const VkCommandBuffer cmd = slot.cmd;
-    vkResetCommandBuffer(cmd, 0);
+    Check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer");
     const VkCommandBufferBeginInfo begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                          .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-    vkBeginCommandBuffer(cmd, &begin);
+    Check(vkBeginCommandBuffer(cmd, &begin), "vkBeginCommandBuffer");
 
+    if (slot.timings) {
+        vkCmdResetQueryPool(cmd, slot.timings, 0, 2);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, slot.timings, 0);
+    }
     static const char* dump_trigger = std::getenv("VW_FRAME_DUMP_TRIGGER");
     std::unique_lock frame_lock{present_frame_mutex};
     if (native_address) {
@@ -847,13 +865,9 @@ void Show(VkImage image, u32 width, u32 height, DisplayFormat format, bool draw,
     Barrier(cmd, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
             VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    const VkClearColorValue black{{0.0f, 0.0f, 0.0f, 1.0f}};
-    vkCmdClearColorImage(cmd, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &Color);
+    const VkExtent2D e = swapchain.extent;
+    VkImageBlit blit{};
     if (frame_valid) {
-        MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                      VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        const VkExtent2D e = swapchain.extent;
-        VkImageBlit blit{};
         if (fit == VwGraphics::ScreenFitStretch) {
             blit = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                     .srcOffsets = {{0, 0, 0}, {s32(frame.width), s32(frame.height), 1}},
@@ -871,6 +885,16 @@ void Show(VkImage image, u32 width, u32 height, DisplayFormat format, bool draw,
                     .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                     .dstOffsets = {{x, y, 0}, {x + s32(w), y + s32(h), 1}}};
         }
+    }
+    // A full-window blit overwrites every pixel. Only the bars or an empty frame need black.
+    if (!frame_valid || blit.dstOffsets[1].x != s32(e.width) || blit.dstOffsets[1].y != s32(e.height)) {
+        const VkClearColorValue black{{0.0f, 0.0f, 0.0f, 1.0f}};
+        vkCmdClearColorImage(cmd, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &Color);
+        if (frame_valid)
+            MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                          VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    }
+    if (frame_valid) {
         vkCmdBlitImage(cmd, frame.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target,
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
     }
@@ -889,7 +913,11 @@ void Show(VkImage image, u32 width, u32 height, DisplayFormat format, bool draw,
                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0);
     }
-    vkEndCommandBuffer(cmd);
+    if (slot.timings) {
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, slot.timings, 1);
+        slot.submitted = true;
+    }
+    Check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
 
     const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     const VkSubmitInfo submit{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -913,9 +941,14 @@ void Show(VkImage image, u32 width, u32 height, DisplayFormat format, bool draw,
         frame_lock.unlock();
         presented = vkQueuePresentKHR(vk.queue, &present);
     }
-    if (presented == VK_SUCCESS || presented == VK_SUBOPTIMAL_KHR)
+    if (presented == VK_SUCCESS || presented == VK_SUBOPTIMAL_KHR) {
         VwSettings::Get().image_stretched = frame_valid && fit == VwGraphics::ScreenFitStretch;
-    if (presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_SUBOPTIMAL_KHR) UpdateSwapchain(true);
+        if (image) VwSettings::NotePresentedFrame();
+    }
+    if (presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_SUBOPTIMAL_KHR)
+        UpdateSwapchain(true);
+    else
+        Check(presented, "present swapchain image");
     if (dump) WriteDump(dumped, slot.done);
 }
 
@@ -942,6 +975,24 @@ void PresenterInit() {
         Check(vkCreateFence(vk.device, &fence_info, nullptr, &slot.done), "fence");
         const VkSemaphoreCreateInfo semaphore_info{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         Check(vkCreateSemaphore(vk.device, &semaphore_info, nullptr, &slot.acquired), "semaphore");
+    }
+    if (std::getenv("VW_NATIVE_TIMINGS")) {
+        u32 count = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(vk.physical, &count, nullptr);
+        std::vector<VkQueueFamilyProperties> families(count);
+        vkGetPhysicalDeviceQueueFamilyProperties(vk.physical, &count, families.data());
+        const u32 bits = families[vk.family].timestampValidBits;
+        VkPhysicalDeviceProperties props;
+        vkGetPhysicalDeviceProperties(vk.physical, &props);
+        if (bits && bits <= 64 && props.limits.timestampPeriod > 0) {
+            timestamp_mask = UINT64_MAX >> (64 - bits);
+            timestamp_ms = props.limits.timestampPeriod / 1e6;
+            const VkQueryPoolCreateInfo info{.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                                             .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2};
+            for (auto& slot : slots)
+                if (vkCreateQueryPool(vk.device, &info, nullptr, &slot.timings) != VK_SUCCESS)
+                    slot.timings = VK_NULL_HANDLE;
+        }
     }
     anime4k.Create();
     fsr.Create();

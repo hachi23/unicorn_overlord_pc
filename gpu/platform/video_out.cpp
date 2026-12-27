@@ -7,6 +7,7 @@
 // events and clears the label of the buffer shown before it (sceGnmInsertWaitFlipDone waits
 // for that). The vblank runs at VW_VBLANK_HZ (60; 0 for uncapped presets: 480 Hz with a
 // frame limit at the display rate, at most 120 FPS, so a finished frame is shown at once).
+#include "late_flip.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -60,10 +61,17 @@ static_assert(sizeof(FlipStatus) == 64);
 constexpr int Buffers = 16, Groups = 4;
 constexpr u64 FlipEventId = 6, VblankEventId = 7;
 
+using FlipClock = std::chrono::steady_clock;
+bool TraceFlips() {
+    static const bool enabled = std::getenv("VW_NATIVE_TIMINGS") && std::getenv("VW_FRAME_STATS");
+    return enabled;
+}
+
 struct Request {
     s32 index;
     s64 arg;
     bool eop;
+    FlipClock::time_point queued;
 };
 
 struct Port {
@@ -111,14 +119,26 @@ DisplayFormat FormatOf(u32 pixel_format) {
 }
 
 // ---- Frame statistics (VW_FRAME_STATS=1): flip rate and the worst interval every 5 s ----
-void NoteFlip() {
+void NoteFlip(const Request& request, FlipClock::time_point start) {
     static const bool enabled = std::getenv("VW_FRAME_STATS") != nullptr;
     if (!enabled) return;
     static auto window = std::chrono::steady_clock::now(), last = window;
     static u32 frames;
     static double worst;
     const auto now = std::chrono::steady_clock::now();
-    worst = std::max(worst, std::chrono::duration<double, std::milli>(now - last).count());
+    const double interval = std::chrono::duration<double, std::milli>(now - last).count();
+    if (TraceFlips()) {
+        // Track producer gaps separately from time waiting for vblank and presentation.
+        static auto previous = request.queued;
+        using Millis = std::chrono::duration<double, std::milli>;
+        if (interval > 25.0)
+            std::printf("Slow flip: interval_ms %.3f producer_gap_ms %.3f queued_ms %.3f present_ms %.3f\n",
+                        interval, Millis(request.queued - previous).count(), Millis(start - request.queued).count(),
+                        Millis(now - start).count());
+        previous = request.queued;
+        std::printf("Flip timing: interval_ms %.3f\n", interval);
+    }
+    worst = std::max(worst, interval);
     last = now;
     ++frames;
     const double seconds = std::chrono::duration<double>(now - window).count();
@@ -142,8 +162,9 @@ void Flip(const Request& r) {
         const s32 group = port.buffers[r.index].group;
         if (group >= 0) format = FormatOf(port.groups[group].pixel_format);
     }
+    const auto start = TraceFlips() ? FlipClock::now() : FlipClock::time_point{};
     PresentNative(address, format);
-    NoteFlip();
+    NoteFlip(r, start);
     std::vector<s64> queues;
     {
         std::scoped_lock lock{port.mutex};
@@ -187,6 +208,9 @@ void FlipThread() {
     auto next_tick = std::chrono::steady_clock::now();
     auto next_flip = next_tick;
     auto last_present = next_tick;
+    // VW_FLIP_GRACE_US=1..4500 accepts a late request after the guest
+    // receives vblank, without moving the next tick. Off by default.
+    const u32 requested = Number("VW_FLIP_GRACE_US", 0);
     const auto take = [](Request& r) {
         std::scoped_lock lock{port.mutex};
         if (port.requests.empty()) return false;
@@ -210,7 +234,8 @@ void FlipThread() {
         }
         Request r;
         const bool slot = !frame_limit || now >= next_flip;
-        if (slot && vblank_count % u64(rate + 1) == 0 && take(r)) {
+        const bool presented = slot && vblank_count % u64(rate + 1) == 0 && take(r);
+        if (presented) {
             if (frame_limit) next_flip = std::max(next_flip + frame_period, now - frame_period);
             Flip(r);
             last_present = std::chrono::steady_clock::now();
@@ -225,6 +250,11 @@ void FlipThread() {
         }
         port.vblank_cv.notify_all();
         Equeue::Trigger(VblankEventId, Equeue::VideoOut, VblankEventId | (vblank_count.load() << 16));
+        if (LateFlip::Enabled(vblank_hz, frame_limit, rate, presented, requested) &&
+            LateFlip::Take(port, r, next_tick - period + std::chrono::microseconds(requested))) {
+            Flip(r);
+            last_present = FlipClock::now();
+        }
         if (frame_limit && rate == 0) {
             // Between vblanks, a flip is shown as soon as it arrives and the limit allows.
             for (;;) {
@@ -250,7 +280,7 @@ void FlipThread() {
 void Queue(s32 index, s64 arg, bool eop) {
     {
         std::scoped_lock lock{port.mutex};
-        port.requests.push_back({index, arg, eop});
+        port.requests.push_back({index, arg, eop, TraceFlips() ? FlipClock::now() : FlipClock::time_point{}});
     }
     port.requests_cv.notify_one();
 }

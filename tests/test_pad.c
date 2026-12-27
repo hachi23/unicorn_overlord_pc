@@ -31,6 +31,11 @@ int main(void) {
     SDL_SetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT,"0x1d50/0x6189");
     assert(SDL_Init(SDL_INIT_VIDEO|SDL_INIT_GAMEPAD));
     assert(pad_init()==0 && pad_open(1,0,0,NULL)==1);
+    assert(runtime_pad_conflict(0,0,SDL_GAMEPAD_BUTTON_SOUTH)==-1);
+    assert(runtime_pad_conflict(0,1,SDL_GAMEPAD_BUTTON_SOUTH)==0);
+    assert(runtime_pad_conflict(1,0,SDL_SCANCODE_W)==-2);
+    assert(runtime_pad_conflict(1,2,SDL_SCANCODE_SPACE)==0);
+    assert(runtime_pad_conflict(1,2,SDL_SCANCODE_F10)==-1);
     PadData data;
     inject(path,"cross l3 touchpad_left");
     assert(pad_read_state(1,&data)==0);

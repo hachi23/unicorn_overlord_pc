@@ -80,6 +80,9 @@ void runtime_thread_keys_cleanup(void);
 /* Guest-visible errno values are FreeBSD's. */
 int32_t runtime_guest_errno(int host_errno);
 void *runtime_low_map(size_t size, int prot);
+#ifndef _WIN32
+void runtime_low_unmap(void *base, size_t size);
+#endif
 /* Windows: reserves the PS4 user address range as a placeholder (no-op elsewhere). */
 void runtime_memory_reserve(void);
 /* Adds bytes to sceKernelGetDirectMemorySize (and the pool behind it); only before the guest's
@@ -104,6 +107,7 @@ uintptr_t runtime_audio_resolve(const char *name);
 void runtime_audio_report(void);
 uintptr_t runtime_pad_resolve(const char *name);
 void runtime_pad_report(void);
+void runtime_pad_between_updates(void);
 /* The button icon layout (0 PlayStation, 1 Xbox, 2 Nintendo) from button_icons= (auto, playstation,
  * xbox, nintendo) or VW_BUTTON_ICONS; in auto the connected controller's. The listener is called
  * at the first pad read and whenever it changes. */

@@ -1,0 +1,535 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Pre-launch graphics selection shared by the packaged launcher and the Deck shortcut."""
+
+import ctypes as ct
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+if __name__ == '__main__':
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import graphics_options as graphics
+import steam_library
+
+OFF_ON = {'0': 'Off', '1': 'On'}
+RES = {
+    '0.6': 'Eco',
+    '720p': '720p',
+    '900p': '900p',
+    'native': '1080p',
+    '1440p': '1440p',
+    '1800p': '1800p',
+    '4K': '4K',
+}
+DISPLAY = [
+    ('render_resolution', 'Render resolution', RES),
+    ('aspect_ratio', 'Aspect ratio', {k: k for k in graphics.ASPECT_RATIOS}),
+    (
+        'display_mode',
+        'Display mode',
+        {'windowed': 'Windowed', 'borderless': 'Borderless', 'fullscreen': 'Fullscreen'},
+    ),
+    (
+        'window_size',
+        'Window size',
+        {'auto': 'Fit screen', **{k: k for k in ('720p', '900p', '1080p', '1440p', '4K')}},
+    ),
+    ('screen_fit', 'Screen fit', {'fit': 'Fit', 'stretch': 'Stretch'}),
+    (
+        'fps_limit',
+        'Frame rate',
+        {'0': 'Default (60)', '50': '50 FPS', '45': '45 FPS', '40': '40 FPS', '30': '30 FPS'},
+    ),
+    ('vsync', 'VSync', OFF_ON),
+]
+IMAGE = [
+    ('anime4k', 'Anime4K', {'0': 'Off', '1': 'Fast', '2': 'Quality'}),
+    ('fsr1', 'FSR 1 upscaling', OFF_ON),
+    ('rcas', 'Sharpening', OFF_ON),
+    ('rcas_strength', 'Strength', {str(n): f'{n}%' for n in range(101)}),
+    ('show_fps', 'Performance overlay', OFF_ON),
+]
+RENDERER = ('renderer', 'Renderer', {'native': 'Native', 'shadps4': 'shadPS4'})
+HINT = {
+    'render_resolution': 'Higher settings sharpen edges and use more GPU power.',
+    'aspect_ratio': '16:10 shows more above and below on the Deck.',
+    'display_mode': 'Borderless fills the desktop. Windowed allows resizing.',
+    'window_size': 'Choose Windowed to set the size of the game window.',
+    'screen_fit': 'Fit preserves proportions. Stretch fills the screen.',
+    'vsync': 'Reduces tearing and can add input delay.',
+    'fps_limit': 'Lower limits can save battery. Match your display refresh rate.',
+    'anime4k': 'Redraws fine lines. Quality uses more GPU time.',
+    'rcas': 'Sharpening while upscaling requires FSR 1.',
+    'rcas_strength': 'Adjust sharpening from 0% to 100%.',
+    'fsr1': 'Enlarges a lower resolution image to fit the screen.',
+    'show_fps': 'Show performance counters in the game.',
+    'renderer': 'Choose which renderer to start.',
+}
+
+
+def resolution(key, aspect):
+    width, height = graphics.render_size(key, aspect)
+    return f'{width} × {height}'
+
+
+def overrides(env):
+    """Surface run.py and probe overrides without storing them as preferences."""
+    locked = {}
+    for key, var in {
+        'render_resolution': 'VW_RENDER_SCALE',
+        'aspect_ratio': 'VW_ASPECT_RATIO',
+        'screen_fit': 'VW_SCREEN_FIT',
+        'fps_limit': 'VW_FPS_LIMIT',
+        'vsync': 'VW_VSYNC',
+        'anime4k': 'VW_ANIME4K',
+        'rcas': 'VW_RCAS',
+        'fsr1': 'VW_FSR1',
+    }.items():
+        value = env.get(var)
+        if value:
+            options = next(opts for k, _, opts in DISPLAY + IMAGE if k == key)
+            locked[key] = (
+                var,
+                options.get(value, value) if key in ('fsr1', 'rcas', 'vsync', 'anime4k') else value,
+            )
+    if env.get('UO_ECO') == '1':
+        locked.setdefault('render_resolution', ('UO_ECO', '60%'))
+    return locked
+
+
+def initial(ini, deck):
+    values = {
+        'display_mode': 'borderless' if deck else 'windowed',
+        'vsync': '0' if deck else '1',
+        'rcas': '1',
+        'rcas_strength': '75',
+        'render_resolution': '720p' if deck else 'native',
+        'aspect_ratio': '16:10' if deck else '16:9',
+    }
+    values.update(ini)
+    values.update(graphics.startup_options(values))
+    return {
+        k: values[k] if values.get(k) in options else next(iter(options))
+        for k, _, options in DISPLAY + IMAGE + [RENDERER]
+    }
+
+
+def save(path, values, original, renderer):
+    # Re-read other settings so progress, input bindings and language are preserved.
+    ini = graphics.read_ini(path)
+    changes = {k: v for k, v in values.items() if v != original[k] or k not in ini}
+    if 'deck_eco' in ini:
+        changes.update(render_resolution=values['render_resolution'], deck_eco=None)
+    if not renderer:
+        changes.pop('renderer', None)
+    graphics.save_launch(path, original, changes)
+
+
+class Pad:
+    """Poll SDL gamepads without creating a second window or grabbing a device."""
+
+    def __init__(self):
+        self.pads = {}
+        self.last = set()
+        self.scan = self.repeat = 0
+        name = 'SDL3.dll' if os.name == 'nt' else 'libSDL3.so.0'
+        if getattr(sys, 'frozen', False) and os.name != 'nt':
+            name = str(Path(sys._MEIPASS) / 'runtime' / 'bin' / name)
+        self.lib = ct.CDLL(name)
+        ptr, num, flag = ct.c_void_p, ct.c_int, ct.c_bool
+        for name, result, args in [
+            ('InitSubSystem', flag, [ct.c_uint]),
+            ('QuitSubSystem', None, [ct.c_uint]),
+            ('GetGamepads', ct.POINTER(ct.c_uint), [ct.POINTER(num)]),
+            ('OpenGamepad', ptr, [ct.c_uint]),
+            ('CloseGamepad', None, [ptr]),
+            ('free', None, [ptr]),
+            ('GetGamepadButton', flag, [ptr, num]),
+            ('GetGamepadAxis', ct.c_int16, [ptr, num]),
+            ('PumpEvents', None, []),
+            ('FlushEvents', None, [ct.c_uint, ct.c_uint]),
+        ]:
+            fn = getattr(self.lib, 'SDL_' + name)
+            fn.restype, fn.argtypes = result, args
+        if not self.lib.SDL_InitSubSystem(0x2000):
+            raise OSError('SDL gamepad unavailable')
+
+    def poll(self):
+        now = time.monotonic()
+        s = self.lib
+        s.SDL_PumpEvents()
+        s.SDL_FlushEvents(0x600, 0x6FF)
+        if now >= self.scan:
+            self.scan = now + 1
+            n = ct.c_int()
+            ids = s.SDL_GetGamepads(ct.byref(n))
+            active = {ids[i] for i in range(n.value)} if ids else set()
+            s.SDL_free(ids)
+            for i in self.pads.keys() - active:
+                s.SDL_CloseGamepad(self.pads.pop(i))
+            for i in active - self.pads.keys():
+                if handle := s.SDL_OpenGamepad(i):
+                    self.pads[i] = handle
+        held = set()
+        for pad in self.pads.values():
+            for i, key in (
+                (0, 'Return'),
+                (1, 'Escape'),
+                (2, 'x'),
+                (6, 'p'),
+                (9, 'Prior'),
+                (10, 'Next'),
+                (11, 'Up'),
+                (12, 'Down'),
+                (13, 'Left'),
+                (14, 'Right'),
+            ):
+                if s.SDL_GetGamepadButton(pad, i):
+                    held.add(key)
+            for axis, neg, pos in ((0, 'Left', 'Right'), (1, 'Up', 'Down')):
+                value = s.SDL_GetGamepadAxis(pad, axis)
+                if abs(value) > 18000:
+                    held.add(pos if value > 0 else neg)
+        pressed = held - self.last
+        self.last = held
+        if pressed:
+            self.repeat = now + 0.42
+            return min(pressed)
+        if now >= self.repeat:
+            self.repeat = now + 0.12
+            return next(iter(held & {'Up', 'Down', 'Left', 'Right'}), None)
+
+    def close(self):
+        for handle in self.pads.values():
+            self.lib.SDL_CloseGamepad(handle)
+        self.lib.SDL_QuitSubSystem(0x2000)
+
+
+class Panel:
+    def __init__(self, root, title, game, data, command, renderer=False, deck=False):
+        import tkinter as tk
+
+        self.game, self.data, self.command, self.title = Path(game), Path(data), command, title
+        self.renderer = renderer
+        self.path = self.data / 'vw.ini'
+        ini, recovered = graphics.panel_settings(self.path)
+        self.original = initial(ini, deck)
+        self.values = self.original.copy()
+        self.locked = overrides(os.environ)
+        self.result = False
+        self.page = 0
+        self.focus = -1
+        self.message = 'Last launch was unconfirmed. Previous settings restored.' if recovered else ''
+        self.tabs = ['Display', 'Image']
+        self.pages = [DISPLAY, IMAGE + ([RENDERER] if renderer else [])]
+        self.accounts = steam_library.accounts() if sys.platform.startswith('linux') else []
+        self.custom = self.data / 'artwork'
+        if sys.platform.startswith('linux'):
+            self.tabs.append('Steam')
+            self.pages.append(
+                [
+                    (
+                        'account',
+                        'Steam account',
+                        {str(i): p.parent.name for i, p in enumerate(self.accounts)} or {'0': 'None found'},
+                    ),
+                    ('art', 'Library artwork', {'default': 'Game files', 'custom': 'Custom folder'}),
+                    ('browse', 'PNG folder', {'0': 'Browse…'}),
+                    ('install', 'Steam library', {'0': 'Add to Steam'}),
+                ]
+            )
+        self.values.update(account='0', art='default', browse='0', install='0')
+        if len(self.accounts) == 1:
+            self.pages[2][0][2]['0'] = 'Local account'
+        self.window = win = tk.Toplevel(root)
+        win.title(title + ' — Launch options')
+        win.configure(bg='#130f0c')
+        win.protocol('WM_DELETE_WINDOW', self.cancel)
+        win.resizable(False, False)
+        w, h = win.winfo_screenwidth(), win.winfo_screenheight()
+        self.scale = min(1, (w - 4) / 960, (h - 40) / 600)
+        sw, sh = round(960 * self.scale), round(600 * self.scale)
+        win.geometry(f'{sw}x{sh}+{max(0, (w - sw) // 2)}+{max(0, (h - sh) // 2)}')
+        self.canvas = tk.Canvas(win, width=sw, height=sh, highlightthickness=0, bg='#201912')
+        self.canvas.pack(expand=True)
+        self.images = {}
+        for key, filename in [('map', 'pic0.png'), ('cover', 'icon0.png')]:
+            try:
+                im = tk.PhotoImage(master=win, file=str(self.game / 'sce_sys' / filename))
+                self.images[key] = im.subsample(2 if self.scale == 1 else 3)
+            except tk.TclError:
+                pass
+        self.targets = []
+        self.canvas.bind('<Button-1>', self.click)
+        win.bind('<KeyPress>', lambda ev: self.key(ev.keysym))
+        win.bind('<MouseWheel>', lambda ev: self.key('Down' if ev.delta < 0 else 'Up'))
+        try:
+            self.pad = Pad()
+        except (OSError, AttributeError):
+            self.pad = None
+        self.draw()
+        self.root = root
+        self.poll_id = root.after(80, self.poll)
+        win.after_idle(win.focus_force)
+
+    def poll(self):
+        self.poll_id = None
+        if not self.pad:
+            return
+        connected = bool(self.pad.pads)
+        key = self.pad.poll()
+        if bool(self.pad.pads) != connected:
+            self.draw()
+        if key and self.window.focus_displayof() is not None and not self.window.grab_current():
+            self.key(key)
+        if self.window.winfo_exists():
+            self.poll_id = self.root.after(25, self.poll)
+
+    def cancel(self):
+        self.window.destroy()
+
+    def play(self):
+        try:
+            save(self.path, {k: self.values[k] for k in self.original}, self.original, self.renderer)
+        except OSError as exc:
+            self.message = str(exc)[:132]
+            self.draw()
+            return
+        self.result = True
+        self.window.destroy()
+
+    def switch(self, page):
+        self.page = page % len(self.tabs)
+        self.focus = 0
+        self.message = ''
+        self.draw()
+
+    def change(self, i, step):
+        self.focus = i
+        k, _, opts = self.pages[self.page][i]
+        self.message = ''
+        if k in self.locked:
+            self.draw()
+            return
+        if k == 'browse':
+            from tkinter import filedialog
+
+            selected = filedialog.askdirectory(parent=self.window, title='Choose Steam artwork folder')
+            if selected:
+                self.custom = Path(selected)
+                self.values['art'] = 'custom'
+                self.message = self.custom.name[:64]
+        elif k == 'install':
+            self.install()
+        else:
+            keys = list(opts)
+            v = self.values
+            v[k] = keys[(keys.index(v[k]) + step) % len(keys)]
+        self.draw()
+
+    def install(self):
+        if not self.accounts:
+            self.message = 'Sign in to Steam once before adding the game.'
+            return
+        try:
+            folder = self.custom if self.values['art'] == 'custom' else None
+            if self.values['art'] == 'custom' and not any(
+                (folder / (key + '.png')).is_file() for key in steam_library.SLOTS
+            ):
+                self.message = 'Choose a folder containing at least one named PNG.'
+                return
+            _, n = steam_library.install(
+                self.accounts[int(self.values['account'])], self.title, self.command, self.game, folder
+            )
+            self.message = f'Steam shortcut ready with {n} images. Restart Steam to refresh.'
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            self.message = str(exc)[:132]
+
+    def key(self, key):
+        rows = self.pages[self.page]
+        i = self.focus
+        if key in ('Escape', 'b'):
+            if i == -1:
+                return self.cancel()
+            self.focus = -1
+        elif key in ('Next', 'e', 'Tab', 'Prior', 'q'):
+            return self.switch(self.page + (-1 if key in ('Prior', 'q') else 1))
+        elif key == 'x' and len(self.tabs) > 2:
+            return self.switch(2)
+        elif key == 'p':
+            return self.play()
+        elif key in ('Down', 'Up'):
+            self.focus = (i + 1 + (1 if key == 'Down' else -1)) % (len(rows) + 1) - 1
+        elif key in ('Left', 'Right', 'Return', 'space'):
+            if i == -1:
+                return (
+                    self.play()
+                    if key in ('Return', 'space')
+                    else self.switch(self.page + (1 if key == 'Right' else -1))
+                )
+            if rows[i][0] in ('browse', 'install') and key in ('Left', 'Right'):
+                return
+            return self.change(i, -1 if key == 'Left' else 1)
+        else:
+            return
+        self.message = ''
+        self.draw()
+
+    def click(self, event):
+        x, y = event.x / self.scale, event.y / self.scale
+        for x1, y1, x2, y2, action in self.targets:
+            if x1 <= x < x2 and y1 <= y < y2:
+                action()
+                break
+
+    def draw(self):
+        c, s = self.canvas, self.scale
+        c.delete('all')
+        self.targets.clear()
+        gold, bright, ivory, muted = '#b39258', '#f5d797', '#fff5dc', '#ccbea4'
+
+        def box(x, y, r, b, fill='', outline='', weight=1):
+            c.create_rectangle(x * s, y * s, r * s, b * s, outline=outline, fill=fill, width=weight)
+
+        def text(x, y, label, size=17, color=ivory, anchor='w', family='Noto Sans', weight='normal', width=0):
+            c.create_text(
+                x * s,
+                y * s,
+                text=label,
+                fill=color,
+                font=(family, -round(size * s), weight),
+                anchor=anchor,
+                width=int(width * s),
+            )
+
+        def target(x, y, r, b, fn):
+            self.targets.append((x, y, r, b, fn))
+
+        if 'map' in self.images:
+            c.create_image(480 * s, 270 * s, image=self.images['map'])
+        box(0, 0, 960, 540, outline='#a58449', weight=2)
+        box(45, 35, 357, 492, '#19140f', '#6f5430', 2)
+        box(50, 40, 352, 487, outline='#bb995c')
+        if 'cover' in self.images:
+            c.create_image(201 * s, 196 * s, image=self.images['cover'])
+            box(72, 67, 330, 325, outline=gold)
+        else:
+            text(201, 190, self.title, 24, bright, 'center', 'Noto Serif', width=250)
+        text(201, 353, self.title, 23, ivory, 'center', 'Noto Serif', 'bold')
+        box(94, 381, 308, 382, gold)
+        active = self.focus == -1
+        box(72, 405, 330, 462, '#eed49b' if active else '#392d20', bright if active else gold, 2)
+        text(201, 433, '▶   Play', 22, '#241808' if active else bright, 'center', 'Noto Sans', 'bold')
+        target(72, 405, 330, 462, self.play)
+        box(381, 35, 919, 492, '#171410', '#74603e', 2)
+        box(386, 40, 914, 487, outline='#a78955')
+        span = 502 / len(self.tabs)
+        for j, name in enumerate(self.tabs):
+            x = 399 + j * span
+            if j == self.page:
+                box(x, 54, x + span, 100, '#473623')
+                box(x, 98, x + span, 101, bright)
+            text(x + span / 2, 76, name, 20, bright if j == self.page else muted, 'center', 'Noto Serif', 'bold')
+            target(x, 51, x + span, 101, lambda j=j: self.switch(j))
+        box(399, 101, 901, 102, gold)
+        rows = self.pages[self.page]
+        vals = self.values
+        for i, (k, label, choices) in enumerate(rows):
+            y = 128 + i * 42
+            hot = self.focus == i
+            box(
+                400,
+                y - 20,
+                900,
+                y + 20,
+                '#594324' if hot else ('#211d18' if i % 2 == 0 else '#191612'),
+                bright if hot else '',
+            )
+            value = choices[vals[k]]
+            if k == 'rcas_strength':
+                box(695, y + 13, 847, y + 15, '#756348')
+                box(695, y + 13, 695 + 1.52 * int(vals[k]), y + 15, bright)
+            if k == 'render_resolution':
+                aspect = self.locked.get('aspect_ratio', ('', vals['aspect_ratio']))[1]
+                value = resolution(vals[k], aspect) if aspect in graphics.ASPECT_RATIOS else choices[vals[k]]
+                if vals[k] == '0.6':
+                    value += '  Eco'
+            if k in self.locked:
+                value = self.locked[k][1][:18]
+            text(413, y, label, 17, muted if k in self.locked else ivory)
+            text(771, y, value, 17, bright, 'center')
+            if k in self.locked:
+                target(400, y - 20, 900, y + 20, lambda i=i: self.change(i, 1))
+            elif len(choices) > 1:
+                text(656, y, '‹', 25, bright, 'center')
+                text(882, y, '›', 25, bright, 'center')
+                target(400, y - 20, 695, y + 20, lambda i=i: self.change(i, -1))
+                target(695, y - 20, 900, y + 20, lambda i=i: self.change(i, 1))
+            else:
+                target(400, y - 20, 900, y + 20, lambda i=i: self.change(i, 1))
+        if self.page == 2:
+            text(415, 310, 'Library artwork', 19, bright, family='Noto Serif', weight='bold')
+            text(
+                415,
+                365,
+                'Use the game files or choose a folder with hero.png, logo.png, cover.png, wide.png and icon.png. Missing images use game artwork.',
+                16,
+                muted,
+                width=460,
+            )
+        elif self.page == 1:
+            text(
+                415, 392, 'FSR 1 applies when the render size is smaller than the window.', 15, muted, width=455
+            )
+        help_text = 'Settings apply when you press Play.'
+        if self.focus >= 0:
+            key = rows[self.focus][0]
+            help_text = HINT.get(key, 'Close Steam before adding a new shortcut.')
+            if key in self.locked:
+                help_text = f'Set by {self.locked[key][0]}. Remove this launch option to change it here.'
+        box(403, 412, 897, 413, '#665239')
+        text(413, 448, self.message or help_text, 15, bright if self.message else muted, width=476)
+        box(0, 540, 960, 600, '#18130e')
+        box(0, 540, 960, 542, gold)
+        guide = (
+            'LB / RB   Tabs      ↑ ↓   Select      ‹ ›   Change      A   Confirm      Menu   Play'
+            if self.pad and self.pad.pads
+            else 'Q / E   Tabs      ↑ ↓   Select      ‹ ›   Change      Enter   Confirm      P   Play'
+        )
+        text(33, 570, guide, 16, ivory)
+        back = 'B' if self.pad and self.pad.pads else 'Esc'
+        text(916, 570, back + ('   Back' if self.focus != -1 else '   Exit'), 17, bright, 'e')
+        target(800, 540, 960, 600, lambda: self.key('Escape'))
+
+
+def show(root, *args, **kwargs):
+    panel = Panel(root, *args, **kwargs)
+    try:
+        panel.window.wait_window()
+        return panel.result
+    finally:
+        if panel.poll_id is not None:
+            root.after_cancel(panel.poll_id)
+        if panel.pad:
+            panel.pad.close()
+
+
+if __name__ == '__main__':
+    import tkinter as tk
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        accepted = show(
+            root,
+            'Unicorn Overlord',
+            os.environ['VW_GAME_DIR'],
+            Path(os.environ['VW_DATA_DIR']),
+            [sys.argv[1]],
+            deck=True,
+        )
+    finally:
+        root.destroy()
+    sys.exit(0 if accepted else 2)

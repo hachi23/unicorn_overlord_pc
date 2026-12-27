@@ -738,6 +738,11 @@ void *runtime_low_map(size_t size, int prot) {
     return p==MAP_FAILED ? NULL : p;
 #endif
 }
+#ifndef _WIN32
+void runtime_low_unmap(void *base, size_t size) {
+    if (munmap(base,align_up(size,PAGE))) perror("runtime_low_unmap");
+}
+#endif
 /* ---- GPU library interface (gpu/shim/vwgpu.cpp) ---- */
 /* Optimizations switched off at run time (diagnostics): the number in the file named by
  * VW_TOGGLE_FILE, re-read every 250 ms. Bits: 1 region cache, 2 fetch shader cache,

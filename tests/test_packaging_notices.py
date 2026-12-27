@@ -38,6 +38,17 @@ class NoticeTests(unittest.TestCase):
                     source = notices.tcl_notice(name, version, Path('/missing'))
                     self.assertIn('The authors hereby grant permission', source.read_text())
 
+    def test_source_archive_rejects_missing_or_mismatched_submodules(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            destination = root / 'source.tar.gz'
+            for marker in '-+U':
+                listing = marker + 'a' * 40 + ' vendor/lib\n'
+                with self.subTest(marker=marker), patch.object(subprocess, 'check_output', return_value=listing):
+                    with self.assertRaisesRegex(RuntimeError, 'vendor/lib'):
+                        package.source_archive(destination, root)
+                    self.assertFalse(destination.exists())
+
     def test_source_archive_excludes_untracked_game_data(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

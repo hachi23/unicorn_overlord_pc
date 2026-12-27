@@ -2,9 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """The ports' start program (Windows and Linux): a one-time setup, then straight into the game.
 
-There is no launcher window. The first start asks which dump the user has (a game's `dumps`: for
-Unicorn Overlord the Asia version with or without the fan English patch, each with its caveats and
-text languages; the chosen language goes to vw.ini), then for its folder (a folder dialog),
+First launch asks for the folder, detects the installed text and offers a correction,
 checks that it is the supported game and version, installs it into data/game (hard
 links when the dump is on the same drive, otherwise a copy with a progress window; resumable)
 and remembers it in data/launcher.json; every start then prepares the game image (run.py,
@@ -22,7 +20,7 @@ installation:
     data/               vw.ini, launcher.json, game/ (the installed dump), user/ (saves, caches),
                         out/ (generated), logs/
 
-Arguments: --choose-game asks for the game folder again; --after PID first waits for that
+Arguments: --play uses saved settings without opening launch options. --choose-game asks for the game folder again; --after PID first waits for that
 process to end (the in-game "Change game folder" restart); --export-diagnostics only saves a
 diagnostics ZIP of the newest run (works while the game is still running); --export-text
 [FOLDER] writes the game's text as a translation mod to edit (docs/MODS.md); --mods opens the GUI
@@ -232,59 +230,125 @@ def detect_dump(folder):
     return 'english' if english_text(folder) else 'asia'
 
 
-def choose_dump(game_info, root, kind=None, language=None):
-    """The setup window: which dump the user has, its caveats and (Asia) the text language.
-    (kind, text_language) or None when cancelled."""
+def inspect_edition(folder):
+    """Only identify the unpatched release if both original archives were readable."""
+    from mods import english_text as latin
+    try:
+        files = dump_files(folder)
+    except OSError:
+        return None
+    readable = 0
+    for name in ('unicorn_cn.cpk', 'unicorn_tw.cpk'):
+        if name not in files:
+            continue
+        try:
+            if latin(files[name][0], strict=True):
+                return 'english'
+        except (OSError, ValueError, KeyError):
+            continue
+        readable += 1
+    return 'asia' if readable == 2 else None
+
+
+def choose_dump(game_info, root, detected, language=None, folder='', version=''):
+    """Confirm detected text, with manual selection for unknown or misidentified files."""
     import tkinter as tk
-    from tkinter import ttk
+    from tkinter import messagebox
     dumps = game_info['dumps']
-    kind_var = tk.StringVar(value=kind if kind in dumps else next(iter(dumps)))
-    language_var = tk.StringVar()
-    result = {}
     window = tk.Toplevel(root)
-    window.title(f"{game_info['name']}: setup")
-    window.resizable(False, False)
+    window.title(game_info['name'] + ' setup')
     window.attributes('-topmost', True)
-    body = ttk.Frame(window, padding=16)
-    body.pack(fill='both')
-    ttk.Label(body, wraplength=520,
-              text=f"Which {game_info['name']} dump do you have? Both are {game_info['title_id']} "
-                   f"version {game_info['app_version']} ({game_info['version_hint']}), from your "
-                   'own console.').pack(anchor='w')
-    for key, dump in dumps.items():
-        ttk.Radiobutton(body, text=dump['label'], value=key, variable=kind_var,
-                        command=lambda: refresh()).pack(anchor='w', pady=(8, 0))
-    caveats = ttk.Label(body, wraplength=520, justify='left')
-    caveats.pack(anchor='w', pady=(10, 4))
-    row = ttk.Frame(body)
-    row.pack(anchor='w', pady=(4, 0))
-    ttk.Label(row, text='Text language').pack(side='left')
-    languages = ttk.Combobox(row, textvariable=language_var, state='readonly', width=36)
-    languages.pack(side='left', padx=8)
+    ink, gold, light, muted = '#1d1a17', '#eed396', '#fff9ea', '#d2c8b6'
+    window.configure(bg=ink)
+    body = tk.Frame(window, bg=ink, padx=30, pady=22)
+    body.pack(fill='both', expand=True)
+    title = ('Noto Serif', -26, 'bold')
+    face = ('Noto Sans', -17)
+    result = {}
+    kind = tk.StringVar(window, detected or '')
+    choice = tk.StringVar(window)
+    language_keys = {}
 
-    def refresh():
-        dump = dumps[kind_var.get()]
-        caveats.configure(text='\n'.join(f'•  {line}' for line in dump['caveats']))
-        names = [name for _, name in dump['languages']]
-        languages.configure(values=names, state='readonly' if len(names) > 1 else 'disabled')
-        keys = [key for key, _ in dump['languages']]
-        language_var.set(names[keys.index(language)] if language in keys else names[0])
+    def line(text, color=light, font=face, gap=4):
+        item = tk.Label(body, text=text, fg=color, bg=ink, font=font, anchor='w',
+                        wraplength=654, justify='left', highlightthickness=0)
+        item.pack(fill='x', pady=gap)
+        return item
 
-    def done(ok):
-        if ok:
-            dump = dumps[kind_var.get()]
-            result['value'] = (kind_var.get(), next(key for key, name in dump['languages']
-                                                   if name == language_var.get()))
+    def button(parent, text, action, primary=False):
+        return tk.Button(parent, text=text, command=action, font=face, padx=14, pady=7,
+                         relief='flat', bd=0, bg=gold if primary else '#373129',
+                         fg=ink if primary else light, activebackground='#fff0c4',
+                         activeforeground=ink, highlightbackground=ink, highlightcolor='#ffd86e',
+                         highlightthickness=2, cursor='hand2')
+
+    def done(value):
+        result['value'] = value
         window.destroy()
-    buttons = ttk.Frame(body)
-    buttons.pack(fill='x', pady=(14, 0))
-    ttk.Button(buttons, text='Choose the game folder…', command=lambda: done(True)).pack(side='left')
-    ttk.Button(buttons, text='Cancel', command=lambda: done(False)).pack(side='right')
-    ttk.Label(body, wraplength=520, foreground='#666',
-              text='Later starts go straight into the game; the settings are in the in-game menu '
-                   '(Insert, or R3+L2 on a controller).').pack(anchor='w', pady=(12, 0))
-    window.protocol('WM_DELETE_WINDOW', lambda: done(False))
-    refresh()
+
+    def confirm():
+        if kind.get() and choice.get() in language_keys:
+            done((kind.get(),language_keys[choice.get()]))
+
+    line('Confirm game files',gold,title)
+    line(version or game_info['name'])
+    line(str(folder),muted,('Noto Sans',-14))
+    tk.Frame(body,height=1,bg='#877559',width=654).pack(fill='x',pady=12)
+    line({'english':'English patch detected', 'asia':'Original Asian release detected'}.get(
+        detected, 'Could not verify the text archives. Check the folder or select the edition manually.'),gold)
+    editions = {'english':'English patch', 'asia':'Original Asian release'}
+    row = tk.Frame(body,bg=ink)
+    row.pack(fill='x',pady=4)
+    edition = tk.OptionMenu(row,kind,'')
+    language_menu = tk.OptionMenu(row,choice,'')
+    for widget in (edition,language_menu):
+        widget.configure(font=face,bg='#373129',fg=light,activebackground='#544733',
+                         activeforeground=light,bd=0,highlightcolor=gold,highlightthickness=2,
+                         highlightbackground=ink,disabledforeground=muted,padx=10,pady=5,
+                         anchor='w',relief='flat',takefocus=True)
+        widget['menu'].configure(font=face,bg=ink,fg=light,activebackground=gold,activeforeground=ink)
+    edition_name = tk.StringVar(window)
+    edition.configure(textvariable=edition_name)
+    edition.pack(side='left')
+    language_menu.pack(side='right')
+    hint = line('',muted,gap=12)
+    actions = tk.Frame(body,bg=ink)
+    actions.pack(fill='x',pady=(8,0))
+    start = button(actions,'Continue',confirm,True)
+    start.pack(side='right')
+    button(actions,'Change folder',lambda:done('folder')).pack(side='left')
+    notes = button(actions,'Edition notes',lambda:messagebox.showinfo(
+        'Edition notes','\n\n'.join(dumps[kind.get()]['caveats']),parent=window))
+    notes.pack(side='left',padx=5)
+    button(actions,'Cancel',lambda:done(None)).pack(side='right',padx=5)
+
+    def select(key):
+        kind.set(key)
+        edition_name.set(editions.get(key,'Select edition'))
+        language_keys.clear()
+        language_menu['menu'].delete(0,'end')
+        for code,name in dumps.get(key,{}).get('languages',()):
+            name = name.replace(" (the game's default)",'')
+            language_keys[name] = code
+            language_menu['menu'].add_command(label=name,command=lambda n=name:choice.set(n))
+        choice.set(next((n for n,c in language_keys.items() if c==language),next(iter(language_keys),'Text language')))
+        language_menu.configure(state='normal' if len(language_keys)>1 else 'disabled')
+        for ctl in (notes,start):
+            ctl.configure(state='normal' if key else 'disabled')
+        hint.configure(text={'english':'The patch replaces Chinese text. Leave Text Language on Game Default for English. Choose voices separately in Sound.',
+                             'asia':'Select the text language above. This edition includes Chinese and Japanese text. Voice language is set separately in Sound.'}.get(key,'Select the edition that matches your files to continue.'))
+
+    edition['menu'].delete(0,'end')
+    for key,label in editions.items():
+        edition['menu'].add_command(label=label,command=lambda k=key:select(k))
+    select(kind.get())
+    window.bind('<Escape>',lambda event:done(None))
+    window.bind('<Return>',lambda event:event.widget.invoke() if isinstance(event.widget,tk.Button) else None)
+    window.protocol('WM_DELETE_WINDOW',lambda:done(None))
+    window.update_idletasks()
+    window.geometry('+%d+%d' % (max(0,(window.winfo_screenwidth()-window.winfo_reqwidth())//2),
+                                max(0,(window.winfo_screenheight()-window.winfo_reqheight())//2)))
+    (start if detected else edition).focus_set()
     window.wait_window()
     return result.get('value')
 
@@ -311,47 +375,27 @@ def choose_game(game_info, start, dump=None, language=None):
     from tkinter import filedialog, messagebox
     root = tk_root()
     try:
-        if game_info.get('dumps'):
-            chosen = choose_dump(game_info, root, dump, language)
-            if not chosen:
-                return None
-            dump, language = chosen
-        else:
-            messagebox.showinfo(f"{game_info['name']}: setup",
-                                f"Choose the folder of your own {game_info['name']} dump:\n\n"
-                                f"{game_info['title_id']} version {game_info['app_version']} "
-                                f"({game_info['version_hint']}).\n\n"
-                                'It is the folder that contains eboot.bin, sce_module and sce_sys. It is '
-                                'checked and prepared once, then the game starts. Later starts go straight '
-                                'into the game; the settings are in the in-game menu (Insert, or R3+L2 on a '
-                                'controller).', parent=root)
         folder = start
         while True:
-            folder = filedialog.askdirectory(parent=root, title=f"The {game_info['title_id']} folder "
-                                             '(eboot.bin, sce_module, sce_sys)',
-                                             initialdir=folder or str(Path.home()), mustexist=True)
+            folder = filedialog.askdirectory(parent=root, title=f"Choose {game_info['name']} folder containing eboot.bin",
+                                             initialdir=folder if folder and Path(folder).is_dir() else str(Path.home()),
+                                             mustexist=True)
             if not folder:
                 return None
             ok, message = check_game(game_info, folder)
-            if ok and dump:
-                found = detect_dump(folder)
-                if found != dump:
-                    dumps = game_info['dumps']
-                    if messagebox.askyesno(f"{game_info['name']}: setup",
-                                           f"This folder is the {dumps[found]['label']}, not the "
-                                           f"{dumps[dump]['label']}.\n\nUse it as the "
-                                           f"{dumps[found]['label']}?", parent=root):
-                        chosen = choose_dump(game_info, root, found)
-                        if not chosen:
-                            return None
-                        dump, language = chosen
-                        if chosen[0] == found:
-                            return folder, dump, language
-                    continue
-            if ok:
-                return folder, dump, language
-            if not messagebox.askretrycancel(f"{game_info['name']}: setup", message, parent=root):
+            if not ok:
+                if not messagebox.askretrycancel('Check game folder', message, parent=root):
+                    return None
+                continue
+            if not game_info.get('dumps'):
+                return folder, None, None
+            detected = inspect_edition(folder)
+            chosen = choose_dump(game_info, root, detected, language if detected == dump else None, folder, message)
+            if chosen == 'folder':
+                continue
+            if not chosen:
                 return None
+            return folder, *chosen
     finally:
         root.destroy()
 
@@ -560,6 +604,8 @@ GPU_HINT = ('The graphics card or its driver lacks a Vulkan feature the game nee
 
 def failure_hint(log_text):
     """An explanation for a failure the log shows, or ''."""
+    if 'Display connection lost (X11)' in log_text:
+        return 'The game lost its connection to the display server. Restart the game once the display is available.\n\n'
     if 'of guest memory (error' in log_text:
         return MEMORY_HINT
     return GPU_HINT if 'Required Vulkan ' in log_text and ' unavailable' in log_text else ''
@@ -957,40 +1003,6 @@ def has_shadps4():
     return any((folder / 'shadps4' / name).is_file() for folder in (RUNTIME / 'bin', RUNTIME / 'out'))
 
 
-def ask_renderer(game_info, current):
-    """Once per install (v1.6.1 brought the choice): 'native' or 'shadps4'. Closing the window
-    keeps `current`."""
-    import tkinter as tk
-    from tkinter import ttk
-    root = tk_root()
-    choice = {'value': current}
-    try:
-        window = tk.Toplevel(root)
-        window.title(f"{game_info['name']}: renderer")
-        window.resizable(False, False)
-        window.attributes('-topmost', True)
-        ttk.Label(window, padding=(16, 12, 16, 4), wraplength=480, text=(
-            'This version has two renderers. Pick the one to start with:\n\n'
-            '- Native: the port\'s own renderer. Faster, but experimental.\n'
-            '- shadPS4: the emulated PS4 GPU of v1.5.2 and earlier. Slower, but longer tested.\n\n'
-            'You can switch at any time in the game: Insert (or R3+L2) > Performance > Renderer > '
-            'Apply and restart. If the switch does not work for you, download the shadPS4 edition '
-            '(Unicorn-Overlord-shadPS4-...) from the releases page on GitHub.')).pack(fill='x')
-        buttons = ttk.Frame(window, padding=(16, 4, 16, 12))
-        buttons.pack(fill='x')
-
-        def pick(value):
-            choice['value'] = value
-            window.destroy()
-        ttk.Button(buttons, text='Native (faster)', command=lambda: pick('native')).pack(side='left')
-        ttk.Button(buttons, text='shadPS4 (as in v1.5.2)', command=lambda: pick('shadps4')).pack(side='left', padx=8)
-        window.protocol('WM_DELETE_WINDOW', lambda: pick(current))
-        window.wait_window()
-    finally:
-        root.destroy()
-    return choice['value']
-
-
 def main(key):
     """Runs the setup and the game for GAMES[key], or one of the packaged roles (--run, --script)."""
     restore_library_path()
@@ -1046,16 +1058,16 @@ def main(key):
             sys.exit(0)
         folder, dump, language = chosen
         settings['source_dir'] = folder
-        if dump:
-            import graphics_options
-            settings.update(dump=dump, text_language=language)
-            data.mkdir(parents=True, exist_ok=True)
-            graphics_options.write_keys(data / 'vw.ini', {'text_language': language})
         if os.environ.get('VW_INSTALL', '1') != '0' and Path(folder).resolve() != (data / 'game').resolve():
             installed = install_game(game_info, folder, data)
             if not installed:
                 sys.exit(0)
             folder = installed
+        if dump:
+            import graphics_options
+            settings.update(dump=dump, text_language=language)
+            data.mkdir(parents=True, exist_ok=True)
+            graphics_options.write_keys(data / 'vw.ini', {'text_language': language})
         settings['game_dir'] = folder
         save_settings(data, settings)
 
@@ -1070,12 +1082,19 @@ def main(key):
         settings['english_mode'] = 1
         save_settings(data, settings)
     check_for_update(game_info, data, settings)
-    if not settings.get('renderer_asked') and not os.environ.get('VW_RENDERER') and has_shadps4():
+    # The panel writes the same settings that run.py reads before starting the game.
+    if '--play' not in args and '--after' not in args:
+        import launch_panel
         import graphics_options
-        current = graphics_options.startup_options(graphics_options.read_ini(data / 'vw.ini'))['renderer']
-        graphics_options.write_keys(data / 'vw.ini', {'renderer': ask_renderer(game_info, current)})
-        settings['renderer_asked'] = 1
-        save_settings(data, settings)
+        root = tk_root()
+        try:
+            command = [os.environ['APPIMAGE']] if FROZEN and os.environ.get('APPIMAGE') else start_command()
+            if not launch_panel.show(root, game_info['name'], folder, data, command,
+                                     renderer=has_shadps4() and not os.environ.get('VW_RENDERER'),
+                                     deck=graphics_options.is_deck(os.environ)):
+                sys.exit(0)
+        finally:
+            root.destroy()
     os.environ.update(VW_GAME_DIR=folder, VW_DATA_DIR=str(data), VW_CONFIG=str(data / 'vw.ini'))
     if FROZEN:
         # run.py uses the vwport of this bundle (bin/); one placed beside the program replaces it

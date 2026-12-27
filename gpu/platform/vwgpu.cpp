@@ -16,6 +16,7 @@
 #include "../vwgpu.h"
 #include "platform.h"
 #include "sdl_window.h"
+#include "shaders/native_blur_frag.h"
 #include "vw_overlay.h"
 #include "vw_png.h"
 #include "vw_settings.h"
@@ -220,6 +221,11 @@ extern "C" int vwgpu_vulkan_handles(void** instance, void** physical, void** dev
     *family = vk.family;
     return 1;
 }
+extern "C" const uint32_t* vwgpu_blur_shader(uint32_t* bytes) {
+    *bytes = sizeof(NATIVE_BLUR_FRAG);
+    return NATIVE_BLUR_FRAG;
+}
+
 extern "C" void vwgpu_queue_lock(void) {
     Platform::queue_mutex.lock();
 }

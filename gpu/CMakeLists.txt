@@ -75,6 +75,7 @@ function(add_host_shader FILENAME SHADER_NAME)
 endfunction()
 add_host_shader(fullscreen.vert fullscreen_vert)
 add_host_shader(present.frag present_frag)
+add_host_shader(native_blur.frag native_blur_frag)
 add_host_shader(fsr.comp fsr_easu_comp SAMPLE_EASU=1)
 add_host_shader(fsr.comp fsr_rcas_comp SAMPLE_RCAS=1)
 include(${SHADER_SRC}/anime4k/shaders.cmake) # tools/anime4k.py
@@ -205,3 +206,7 @@ add_executable(graphics-settings-test EXCLUDE_FROM_ALL ../tests/test_graphics_se
     platform/vw_settings.cpp)
 target_include_directories(graphics-settings-test PRIVATE platform)
 target_compile_options(graphics-settings-test PRIVATE -UNDEBUG)
+
+add_executable(trophy-art-test EXCLUDE_FROM_ALL ../tests/test_trophy_art.cpp)
+target_include_directories(trophy-art-test PRIVATE platform third_party/imgui)
+target_compile_options(trophy-art-test PRIVATE -UNDEBUG)
