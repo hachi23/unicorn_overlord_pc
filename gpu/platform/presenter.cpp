@@ -592,6 +592,10 @@ struct Swapchain {
         u32 count = caps.minImageCount + 1;
         if (caps.maxImageCount) count = std::min(count, caps.maxImageCount);
         const VkSwapchainKHR old = handle;
+        if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+            std::printf("Swapchain: surface does not support VK_IMAGE_USAGE_TRANSFER_DST_BIT\n");
+            return false;
+        }
         const VkSwapchainCreateInfoKHR info{
             .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
             .surface = vk.surface,

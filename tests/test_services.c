@@ -80,8 +80,13 @@ int main(void) {
     assert(playgo_close(handle)==0 && playgo_close(handle)==PLAYGO_BAD_HANDLE && playgo_terminate()==0);
 
     /* Trophies: local offline store starts with 0 of 51 unlocked. */
+#ifdef _WIN32
+    char tdir[]="uo-svc-trophy-XXXXXX";
+    assert(mkdtemp(tdir) && !_putenv_s("VW_TROPHY_DIR", tdir));
+#else
     char tdir[]="/tmp/uo-svc-trophy-XXXXXX";
     assert(mkdtemp(tdir) && !setenv("VW_TROPHY_DIR",tdir,1));
+#endif
     uint32_t flags[4]={~0u,~0u,~0u,~0u}, count=7;
     assert(trophy_unlock_state(1,1,flags,&count)==0 && !flags[0] && !flags[1] && !flags[3] && count==TROPHY_COUNT);
     assert(trophy_unlock_state(1,1,NULL,&count)==TROPHY_INVALID && trophy_release(0)==TROPHY_INVALID);

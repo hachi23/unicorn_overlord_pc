@@ -10,6 +10,12 @@
  *   VW_NATIVE_SHOT_TARGET   (hex address) write that render target instead
  *   VW_NATIVE_SHOT_ALPHA, VW_NATIVE_WATCH, VW_NATIVE_WHITE, VW_NATIVE_LOG_TARGETS: see below */
 #define _GNU_SOURCE
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -158,6 +164,7 @@ typedef struct Target {
     uint64_t address;
     uint32_t width, height, swap, tiling;
     Image image;
+    uint64_t used;
     uint32_t clear_color;
     int clear_only;
     struct Target *next;
@@ -235,9 +242,10 @@ static void pipeline_cache_save(void) {
                 const int ok = fwrite(data, 1, bytes, f) == bytes;
                 if (fclose(f) == 0 && ok) {
 #ifdef _WIN32
-                    remove(path);   /* rename does not replace an existing file there */
-#endif
+                    if (MoveFileExA(temp, path, MOVEFILE_REPLACE_EXISTING)) saved = 1;
+#else
                     if (rename(temp, path) == 0) saved = 1;
+#endif
                 }
             }
             free(data);
@@ -738,6 +746,7 @@ static void end_rendering(void) {
     state.rendering = NULL;
 }
 static void begin_rendering(Target *target, const VkClearColorValue *clear) {
+    target->used = frame_number;
     if (!clear) {
         target->clear_only = 0;
         if (state.rendering == target) return;
@@ -791,29 +800,76 @@ static VkDeviceSize staging_collect(Frame *completed) {
     return bytes;
 }
 
+/* Under pressure only the other slot can be drained. The recording slot's
+ * fence has been reset and its resources must survive the upcoming submit. */
+_Static_assert(FRAMES == 2, "pressure recovery drains the single previous frame");
+static VkDeviceSize collect_previous_frame(void) {
+    if (frame_number <= 1 || completed_frame >= frame_number - 1) return 0;
+    Frame *previous = &frames[(frame_number - 1) % FRAMES];
+    WAIT_FENCE(previous->fence);
+    completed_frame = frame_number - 1;
+    VkDeviceSize bytes = targets_collect(previous);
+    bytes += staging_collect(previous);
+    return bytes + frame_reclaim_idle_chunks(previous, 0);
+}
+
+/* Reclaim the least-recently-used render target that is no longer referenced by any in-flight
+ * frame or currently bound state, preventing unbounded VRAM/allocation growth across scenes. */
+static VkDeviceSize target_evict(uint64_t completed) {
+    Target *victim = NULL;
+    for (uint32_t i = 0; i < target_slots; ++i) {
+        Target *t = &targets[i];
+        if (!t->image.image || t->used > completed) continue;
+        if (t == state.target || t == state.rendering || t == state.display) continue;
+        if (map_get(&target_map, t->address) != i + 1) continue;
+        if (!victim || t->used < victim->used) victim = t;
+    }
+    if (!victim) return 0;
+    map_remove(&target_map, victim->address);
+    const VkDeviceSize bytes = victim->image.bytes;
+    image_destroy(&victim->image);
+    target_bytes -= bytes;
+    --target_count;
+    victim->next = free_targets;
+    free_targets = victim;
+    return bytes;
+}
+
+static Target *target_reserve(void) {
+    if (!free_targets && target_slots == MAX_TARGETS && frame_number > 1 &&
+        frames[(frame_number - 1) % FRAMES].retired_targets)
+        collect_previous_frame();
+    if (!free_targets && target_slots == MAX_TARGETS && completed_frame)
+        target_evict(completed_frame);
+    if (free_targets) {
+        Target *slot = free_targets;
+        free_targets = slot->next;
+        return slot;
+    }
+    if (target_slots < MAX_TARGETS) return &targets[target_slots++];
+    static int warned;
+    if (!warned) fprintf(stderr, "Native: all %d render targets busy, skipping target bind\n", MAX_TARGETS);
+    warned = 1;
+    return NULL;
+}
+
 static Target *target_get(const GnmTarget *t) {
     Target *target = target_of(t->address);
     if (target && target->width == t->width && target->height == t->height) {
         target->swap = t->swap;
         target->tiling = t->tiling;
+        target->used = frame_number;
         return target;
     }
     if (!t->width || !t->height || (max_image_dim && (t->width > max_image_dim || t->height > max_image_dim))) return NULL;
+    /* Keep the old mapping alive until a replacement is ready. */
+    Target *old = target;
+    target = target_reserve();
+    if (!target) return NULL;
     end_rendering();
-    if (target) {
-        /* Earlier commands in this frame may still reference the old image and its descriptor. */
-        target->next = frame->retired_targets;
-        frame->retired_targets = target;
-    }
-    if (free_targets) {
-        target = free_targets;
-        free_targets = target->next;
-    } else {
-        if (target_slots == MAX_TARGETS) { fprintf(stderr, "Native: more than %d render targets\n", MAX_TARGETS); abort(); }
-        target = &targets[target_slots++];
-    }
     target->address = t->address; target->width = t->width; target->height = t->height;
     target->swap = t->swap; target->tiling = t->tiling;
+    target->used = frame_number;
     target->clear_only = 0;
     target->image = (Image){0};
     if (getenv("VW_NATIVE_LOG_TARGETS"))
@@ -825,7 +881,14 @@ static Target *target_get(const GnmTarget *t) {
     if (!map_set(&target_map, t->address, (uint32_t)(target - targets) + 1)) {
         image_destroy(&target->image);
         fprintf(stderr, "Native: render target address map full\n");
-        abort();
+        target->next = free_targets;
+        free_targets = target;
+        return NULL;
+    }
+    if (old) {
+        /* Earlier commands in this frame may still reference the old image and its descriptor. */
+        old->next = frame->retired_targets;
+        frame->retired_targets = old;
     }
     target_bytes += target->image.bytes;
     ++targets_created;
@@ -940,38 +1003,83 @@ static void untile_rows(const uint8_t *src, uint8_t *dst, uint32_t width, uint32
 }
 #undef UNTILE_ROWS
 typedef struct { const uint8_t *src; uint8_t *dst; uint32_t width, pitch, bytes, y0, y1; } UntileJob;
-static void *untile_job(void *arg) {
-    const UntileJob *j = arg;
-    untile_rows(j->src, j->dst, j->width, j->pitch, j->bytes, j->y0, j->y1);
+enum { UNTILE_THREADS = 4, UNTILE_WORKERS = UNTILE_THREADS - 1 };
+static pthread_mutex_t untile_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t untile_start_cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t untile_done_cv = PTHREAD_COND_INITIALIZER;
+static UntileJob untile_jobs[UNTILE_THREADS];
+static uint64_t untile_gen;
+static int untile_pending, untile_pool_ready;
+static int untile_worker_alive[UNTILE_WORKERS];
+
+static void *untile_worker(void *arg) {
+    const int slot = (int)(intptr_t)arg;
+    uint64_t seen = 0;
+    pthread_mutex_lock(&untile_mutex);
+    for (;;) {
+        while (untile_gen == seen) pthread_cond_wait(&untile_start_cv, &untile_mutex);
+        seen = untile_gen;
+        const UntileJob job = untile_jobs[slot];
+        pthread_mutex_unlock(&untile_mutex);
+        untile_rows(job.src, job.dst, job.width, job.pitch, job.bytes, job.y0, job.y1);
+        pthread_mutex_lock(&untile_mutex);
+        if (--untile_pending == 0) pthread_cond_signal(&untile_done_cv);
+    }
     return NULL;
 }
+
+static void untile_pool_init(void) {
+    if (untile_pool_ready) return;
+    untile_pool_ready = 1;
+    for (int i = 0; i < UNTILE_WORKERS; ++i) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, untile_worker, (void *)(intptr_t)(i + 1)) == 0) {
+            pthread_detach(th);
+            untile_worker_alive[i] = 1;
+        }
+    }
+}
+
 static void untile(const uint8_t *src, uint8_t *dst, uint32_t width, uint32_t height, uint32_t pitch, uint32_t bytes) {
     if (!morton[63])
         for (uint32_t i = 0; i < 64; ++i) {
             const uint32_t x = (i & 1) | ((i >> 1) & 2) | ((i >> 2) & 4), y = ((i >> 1) & 1) | ((i >> 2) & 2) | ((i >> 3) & 4);
             morton[y * 8 + x] = (uint8_t)i;
         }
-    /* Large textures (scene backgrounds, 4-48 MiB) in bands of whole tile rows on 4 threads:
-     * one thread reaches about 3 GB/s. */
-    enum { THREADS = 4, PARALLEL_BYTES = 4 << 20 };
-    if ((size_t)width * height * bytes < PARALLEL_BYTES || height < 8 * THREADS) {
+    /* Large textures (scene backgrounds, 4-48 MiB) in bands of whole tile rows on a persistent
+     * 4-thread pool (3 workers + caller): avoids per-texture OS thread creation/DLL attach stalls. */
+    enum { PARALLEL_BYTES = 4 << 20 };
+    if ((size_t)width * height * bytes < PARALLEL_BYTES || height < 8 * UNTILE_THREADS) {
         untile_rows(src, dst, width, pitch, bytes, 0, height);
         return;
     }
-    UntileJob jobs[THREADS];
-    pthread_t threads[THREADS];
-    int started[THREADS] = {0};
-    const uint32_t band = ((height + THREADS - 1) / THREADS + 7) & ~7u;
-    for (int i = 0; i < THREADS; ++i) {
+    untile_pool_init();
+    const uint32_t band = ((height + UNTILE_THREADS - 1) / UNTILE_THREADS + 7) & ~7u;
+    int active = 0;
+    pthread_mutex_lock(&untile_mutex);
+    for (int i = 0; i < UNTILE_THREADS; ++i) {
         const uint32_t y0 = (uint32_t)i * band < height ? (uint32_t)i * band : height;
         const uint32_t y1 = y0 + band < height ? y0 + band : height;
-        jobs[i] = (UntileJob){src, dst, width, pitch, bytes, y0, y1};
-        if (i > 0) started[i] = pthread_create(&threads[i], NULL, untile_job, &jobs[i]) == 0;
-        if (i > 0 && !started[i]) untile_job(&jobs[i]);
+        untile_jobs[i] = (UntileJob){src, dst, width, pitch, bytes, y0, y1};
+        if (i > 0 && untile_worker_alive[i - 1]) ++active;
     }
-    untile_job(&jobs[0]);
-    for (int i = 1; i < THREADS; ++i)
-        if (started[i]) pthread_join(threads[i], NULL);
+    if (active) {
+        untile_pending = active;
+        ++untile_gen;
+        pthread_cond_broadcast(&untile_start_cv);
+    }
+    pthread_mutex_unlock(&untile_mutex);
+    untile_rows(untile_jobs[0].src, untile_jobs[0].dst, untile_jobs[0].width, untile_jobs[0].pitch,
+                untile_jobs[0].bytes, untile_jobs[0].y0, untile_jobs[0].y1);
+    for (int i = 1; i < UNTILE_THREADS; ++i)
+        if (!untile_worker_alive[i - 1])
+            untile_rows(untile_jobs[i].src, untile_jobs[i].dst, untile_jobs[i].width, untile_jobs[i].pitch,
+                        untile_jobs[i].bytes, untile_jobs[i].y0, untile_jobs[i].y1);
+    if (active) {
+        pthread_mutex_lock(&untile_mutex);
+        while (untile_pending > 0) pthread_cond_wait(&untile_done_cv, &untile_mutex);
+        pthread_mutex_unlock(&untile_mutex);
+    }
 }
 /* A fast hash of game memory (8 bytes at a time, plus any trailing bytes). */
 static uint64_t memory_hash(const uint8_t *p, size_t n) {
@@ -1136,7 +1244,7 @@ static Texture *texture_slot(void) {
                                           frames[0].retired_present_count + frames[1].retired_present_count;
             const uint32_t approx_allocs = texture_count + target_count + frame_allocs + 32;
             if (approx_allocs + 256 < max_memory_allocations) break;
-            if (!texture_evict(completed_frame)) break;
+            if (!texture_evict(completed_frame) && !target_evict(completed_frame)) break;
         }
     }
     /* When VW_NATIVE_TEX_BUDGET_MB is set, softly trim idle textures above texture_soft_budget
@@ -1162,7 +1270,6 @@ static Texture *texture_slot(void) {
 /* A count limit cannot bound VRAM: two textures can differ in size by orders of magnitude.
  * Reclaim unused images (and completed frame retirements/staging) on allocation failure, even
  * when the cache still has free slots. */
-_Static_assert(FRAMES == 2, "OOM recovery waits on the single previous frame slot");
 static void allocate_device_memory(const VkMemoryAllocateInfo *allocate, VkDeviceMemory *memory, const char *what) {
     const char *label = what ? what : "device";
     VkResult result = vkAllocateMemory(device, allocate, NULL, memory);
@@ -1178,21 +1285,13 @@ static void allocate_device_memory(const VkMemoryAllocateInfo *allocate, VkDevic
         do {
             VkDeviceSize batch = 0;
             while (batch < allocate->allocationSize) {
-                const VkDeviceSize bytes = texture_evict(completed_frame);
+                VkDeviceSize bytes = texture_evict(completed_frame);
+                if (!bytes) bytes = target_evict(completed_frame);
                 if (!bytes) break;
                 batch += bytes;
             }
             if (!batch && completed_frame + 1 < frame_number) {
-                const uint64_t previous_frame = frame_number - 1;
-                Frame *previous = &frames[previous_frame % FRAMES];
-                WAIT_FENCE(previous->fence);
-                completed_frame = previous_frame;
-                for (int i = 0; i < FRAMES; ++i) {
-                    if (&frames[i] == frame) continue;
-                    batch += targets_collect(&frames[i]);
-                    batch += staging_collect(&frames[i]);
-                    batch += frame_reclaim_idle_chunks(&frames[i], 0);
-                }
+                batch += collect_previous_frame();
                 if (!batch) continue;
             }
             if (!batch) break;
@@ -1212,8 +1311,10 @@ static uint32_t texture_index(const uint8_t raw[32]) {
         (max_image_dim && (t.width > max_image_dim || t.height > max_image_dim)))
         return dummy_texture.index;
     Target *target = target_of(t.address);
-    if (target && t.format == GNM_FMT_8_8_8_8 && t.width == target->width && t.height == target->height)
+    if (target && t.format == GNM_FMT_8_8_8_8 && t.width == target->width && t.height == target->height) {
+        target->used = frame_number;
         return target->image.index;
+    }
     const uint32_t found = map_get(&texture_map, t.address);
     if (found) {
         Texture *x = &textures[found - 1];
@@ -1574,51 +1675,12 @@ static uint32_t stream_code(uint32_t format, uint32_t number) {
     return 0;
 }
 
-/* ---- Replaying a frame ---- */
-static void draw(const uint8_t *payload) {
-    const NativeDraw *d = (const NativeDraw *)payload;
+/* Turn the recorder's interleaved ranges into shader inputs as one operation. */
+static int vertex_inputs(const NativeDraw *d, RecordStream inputs[RECORD_STREAMS]) {
+    const uint8_t *payload = (const uint8_t *)d;
     const NativeStream *streams = (const NativeStream *)(d + 1);
     const NativeRange *ranges = (const NativeRange *)(streams + d->stream_count);
-    if (!state.target) SKIP(SKIP_NO_TARGET);
-    if (!(state.mask & 0xf)) SKIP(SKIP_MASK);
-    if (!d->index_count) SKIP(SKIP_EMPTY);
-    const int vs = state.vs_program, ps = state.ps_program;
-    if (vs < 0 || ps < 0) SKIP(SKIP_SHADER);
-    if (frame->record_count == MAX_RECORDS || d->range_count > 32) SKIP(SKIP_FORMAT);
-    /* Validate viewport and scissor before allocating ring/record slots or starting a render pass. */
-    const float vx = (float)state.viewport[0], vy = (float)state.viewport[1];
-    const float vw = (float)(state.viewport[2] - state.viewport[0]), vh = (float)(state.viewport[3] - state.viewport[1]);
-    if (vw <= 0.0f || vh <= 0.0f) SKIP(SKIP_SCISSOR);
-    int32_t sl = state.scissor[0], st = state.scissor[1], sr = state.scissor[2], sb = state.scissor[3];
-    if (sl < 0) sl = 0;
-    if (st < 0) st = 0;
-    if (sr > (int32_t)state.target->width) sr = (int32_t)state.target->width;
-    if (sb > (int32_t)state.target->height) sb = (int32_t)state.target->height;
-    if (sr <= sl || sb <= st) SKIP(SKIP_SCISSOR);
-    const VkViewport viewport = {vx, vy + vh, vw, -vh, 0.0f, 1.0f};
-    const VkRect2D scissor = {{sl, st}, {(uint32_t)(sr - sl), (uint32_t)(sb - st)}};
-    /* Validate primitive topology and index count before touching rings. */
-    VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    const uint8_t *index_data = payload + sizeof(*d) + d->stream_count * sizeof(*streams) + d->range_count * sizeof(*ranges);
-    const uint32_t ib = d->index_bytes, n = d->index_count;
-    const int fan = state.prim == GNM_PRIM_FAN, quads = state.prim == GNM_PRIM_QUADS;
-    if (state.prim == GNM_PRIM_STRIP) topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
-    if (!fan && !quads && state.prim != GNM_PRIM_LIST && state.prim != GNM_PRIM_STRIP) {
-        for (int i = 0; i < 8; ++i)
-            if (skipped_prims[i] == state.prim) break;
-            else if (!skipped_prims[i]) { skipped_prims[i] = state.prim; report = 1, printf("Native: primitive type %#x not drawn yet\n", state.prim); break; }
-        SKIP(SKIP_PRIM);
-    }
-    if ((fan || quads) && n > 0x10000000u) SKIP(SKIP_FORMAT);
-    const uint32_t index_count = fan ? (n >= 3 ? (n - 2) * 3 : 0) : quads ? n / 4 * 6 : n;
-    if (!index_count) SKIP(SKIP_EMPTY);
-    /* Inputs: each stream feeds the vertex shader input the recorder found for it in the fetch
-     * shader; inputs without one read (0, 0, 0, 1). */
-    RecordStream inputs[RECORD_STREAMS];
-    memset(inputs, 0, sizeof(inputs));
-    VkDeviceAddress range_address[32];
-    for (uint32_t r = 0; r < d->range_count; ++r)
-        range_address[r] = vertex_put(payload + ranges[r].data, ranges[r].bytes);
+    uint32_t codes[32];
     for (uint32_t k = 0; k < d->stream_count; ++k) {
         const NativeStream *s = &streams[k];
         const uint32_t location = s->location == NATIVE_NO_LOCATION ? s->slot : s->location;
@@ -1633,11 +1695,69 @@ static void draw(const uint8_t *payload) {
                 memcpy(seen[seen_count++], key, sizeof(key));
                 report = 1, printf("Native: vs %08x input %u has format %u/%u, not handled\n", state.vs, location, s->format, s->number);
             }
-            SKIP(SKIP_FORMAT);
+            return 0;
         }
-        const VkDeviceAddress at = range_address[s->range] + s->offset;
-        inputs[location] = (RecordStream){(uint32_t)at, (uint32_t)(at >> 32), s->stride, code};
+        /* The recorder caps each copy at the guest buffer end. A large index
+         * can still reach past that copy. Check the full shader fetch in 64 bits
+         * before computing device addresses or consuming any ring space. */
+        const uint32_t width = code == 5 ? 4 : code * 4;
+        const uint64_t end = (uint64_t)s->offset + (uint64_t)(d->vertex_count - 1) * s->stride + width;
+        if (end > ranges[s->range].bytes) return 0;
+        codes[k] = code;
     }
+    VkDeviceAddress range_address[32];
+    for (uint32_t r = 0; r < d->range_count; ++r)
+        range_address[r] = vertex_put(payload + ranges[r].data, ranges[r].bytes);
+    memset(inputs, 0, RECORD_STREAMS * sizeof(*inputs));
+    for (uint32_t k = 0; k < d->stream_count; ++k) {
+        const NativeStream *s = &streams[k];
+        const uint32_t location = s->location == NATIVE_NO_LOCATION ? s->slot : s->location;
+        if (location >= RECORD_STREAMS) continue;
+        const VkDeviceAddress at = range_address[s->range] + s->offset;
+        inputs[location] = (RecordStream){(uint32_t)at, (uint32_t)(at >> 32), s->stride, codes[k]};
+    }
+    return 1;
+}
+
+/* ---- Replaying a frame ---- */
+static void draw(const uint8_t *payload) {
+    const NativeDraw *d = (const NativeDraw *)payload;
+    if (!state.target) SKIP(SKIP_NO_TARGET);
+    if (!(state.mask & 0xf)) SKIP(SKIP_MASK);
+    if (!d->index_count || !d->vertex_count) SKIP(SKIP_EMPTY);
+    const int vs = state.vs_program, ps = state.ps_program;
+    if (vs < 0 || ps < 0) SKIP(SKIP_SHADER);
+    if (frame->record_count == MAX_RECORDS || d->range_count > 32 || d->stream_count > 32 ||
+        (d->index_bytes != 2 && d->index_bytes != 4)) SKIP(SKIP_FORMAT);
+    /* Validate viewport and scissor before allocating ring/record slots or starting a render pass. */
+    const float vx = (float)state.viewport[0], vy = (float)state.viewport[1];
+    const float vw = (float)(state.viewport[2] - state.viewport[0]), vh = (float)(state.viewport[3] - state.viewport[1]);
+    if (vw <= 0.0f || vh <= 0.0f) SKIP(SKIP_SCISSOR);
+    int32_t sl = state.scissor[0], st = state.scissor[1], sr = state.scissor[2], sb = state.scissor[3];
+    if (sl < 0) sl = 0;
+    if (st < 0) st = 0;
+    if (sr > (int32_t)state.target->width) sr = (int32_t)state.target->width;
+    if (sb > (int32_t)state.target->height) sb = (int32_t)state.target->height;
+    if (sr <= sl || sb <= st) SKIP(SKIP_SCISSOR);
+    const VkViewport viewport = {vx, vy + vh, vw, -vh, 0.0f, 1.0f};
+    const VkRect2D scissor = {{sl, st}, {(uint32_t)(sr - sl), (uint32_t)(sb - st)}};
+    /* Validate primitive topology and index count before touching rings. */
+    VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    const uint8_t *index_data = payload + sizeof(*d) + d->stream_count * sizeof(NativeStream) + d->range_count * sizeof(NativeRange);
+    const uint32_t ib = d->index_bytes, n = d->index_count;
+    const int fan = state.prim == GNM_PRIM_FAN, quads = state.prim == GNM_PRIM_QUADS;
+    if (state.prim == GNM_PRIM_STRIP) topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+    if (!fan && !quads && state.prim != GNM_PRIM_LIST && state.prim != GNM_PRIM_STRIP) {
+        for (int i = 0; i < 8; ++i)
+            if (skipped_prims[i] == state.prim) break;
+            else if (!skipped_prims[i]) { skipped_prims[i] = state.prim; report = 1, printf("Native: primitive type %#x not drawn yet\n", state.prim); break; }
+        SKIP(SKIP_PRIM);
+    }
+    if ((fan || quads) && n > 0x10000000u) SKIP(SKIP_FORMAT);
+    const uint32_t index_count = fan ? (n >= 3 ? (n - 2) * 3 : 0) : quads ? n / 4 * 6 : n;
+    if (!index_count) SKIP(SKIP_EMPTY);
+    RecordStream inputs[RECORD_STREAMS];
+    if (!vertex_inputs(d, inputs)) SKIP(SKIP_FORMAT);
     /* Resources. Texture uploads end the open pass, so they come before it begins. A target
      * never samples itself (the game unbinds it; a stale binding reads the dummy instead). */
     for (uint32_t dirty = state.dirty; dirty; dirty &= dirty - 1) {
@@ -1762,6 +1882,7 @@ static void replay(const NativeList *list) {
             memcpy(&address, w, 8);
             Target *target = target_of(address);
             if (target) {
+                target->used = frame_number;
                 const uint32_t v = w[4];
                 /* The unused 4K canvas alone costs 32 MiB of writes per frame.
                  * A full clear remains valid across reads until a draw or resize. */

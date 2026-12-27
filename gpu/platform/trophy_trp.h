@@ -41,7 +41,7 @@ struct Cache {
 
     static bool Seek64(FILE* f, uint64_t offset) {
 #ifdef _WIN32
-        return _fseeki64(f, __int64(offset), SEEK_SET) == 0;
+        return _fseeki64(f, static_cast<int64_t>(offset), SEEK_SET) == 0;
 #else
         return fseeko(f, off_t(offset), SEEK_SET) == 0;
 #endif

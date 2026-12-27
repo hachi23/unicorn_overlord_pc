@@ -17,17 +17,19 @@
 #ifndef VW_CPU_COMPAT_H
 #define VW_CPU_COMPAT_H
 
-#include <cpuid.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
 #include <windows.h>
+/* Load MinGW's two-argument __cpuid declaration before cpuid.h. */
+#include <intrin.h>
 #else
 #include <signal.h>
 #include <ucontext.h>
 #endif
+#include <cpuid.h>
 
 typedef struct {
     int has_avx;
@@ -115,8 +117,7 @@ static CpuCompatCaps cpu_compat_detect(void) {
         __cpuid_count(7, 0, eax, ebx, ecx, edx);
         c.has_bmi1 = (ebx & (1u << 3)) != 0;
     }
-    if (__get_cpuid_max(0x80000000u, NULL) >= 0x80000001u) {
-        __cpuid(0x80000001u, eax, ebx, ecx, edx);
+    if (__get_cpuid(0x80000001u, &eax, &ebx, &ecx, &edx)) {
         c.has_lzcnt = (ecx & (1u << 5)) != 0;
     }
     const char *force = getenv("VW_FORCE_CPU_COMPAT");

@@ -22,6 +22,7 @@
 #define vkCmdEndRendering test_end_rendering
 #define vkCmdPipelineBarrier test_pipeline_barrier
 #define vkCmdCopyBufferToImage test_copy_buffer_to_image
+#define vkCmdClearColorImage test_clear_color
 #define vkCmdCopyImage test_copy_image
 #define vkCreateShaderModule test_create_shader_module
 #define vkGetBufferDeviceAddress test_buffer_address
@@ -163,6 +164,11 @@ VKAPI_ATTR void VKAPI_CALL test_copy_buffer_to_image(VkCommandBuffer cb, VkBuffe
         ++reload_copies;
     }
     (void)cb; (void)src; (void)dst; (void)l; (void)count; (void)regions;
+}
+
+VKAPI_ATTR void VKAPI_CALL test_clear_color(VkCommandBuffer cb, VkImage image, VkImageLayout layout,
+        const VkClearColorValue *color, uint32_t count, const VkImageSubresourceRange *ranges) {
+    (void)cb; (void)image; (void)layout; (void)color; (void)count; (void)ranges;
 }
 
 VKAPI_ATTR void VKAPI_CALL test_copy_image(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst,
@@ -1126,8 +1132,121 @@ static void test_fence_retry(void) {
     waits = frame_number = 0;
 }
 
+static void test_target_resize_pressure(void) {
+    reset_state();
+    memory_properties.memoryTypeCount = 1;
+    memory_properties.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    available = MAX_TARGETS * 64;
+    frame_number = 1;
+    frame = &frames[1];
+    GnmTarget t = {.address = 0x1000, .height = 8};
+    for (uint32_t i = 0; i < MAX_TARGETS; ++i) {
+        t.width = 8 + (i & 1);
+        assert(target_get(&t));
+    }
+    Target *last = target_of(t.address);
+    Target *retired = frame->retired_targets;
+    t.width = 16;
+    assert(!target_get(&t));
+    assert(target_of(t.address) == last && frame->retired_targets == retired);
+    assert(!waits && !destroyed_images);
+    frame_number = 2;
+    frame = &frames[0];
+    Target *replacement = target_get(&t);
+    assert(replacement && replacement != last && target_of(t.address) == replacement);
+    assert(waits == 1 && destroyed_images == MAX_TARGETS - 1);
+    assert(frame->retired_targets == last && target_count == 2 && target_bytes == 128);
+}
+
+static void test_target_idle_eviction_and_oom(void) {
+    reset_state();
+    memory_properties.memoryTypeCount = 1;
+    memory_properties.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    frame_number = 20;
+    completed_frame = 18;
+    target_slots = target_count = 4;
+    target_bytes = 400;
+    /* Targets 0..1 are idle (used <= 18); target 2 is active (used == 19); target 3 is bound as state.display. */
+    for (uint32_t i = 0; i < 4; ++i) {
+        targets[i] = (Target){.address = 0x8000 + i * 0x100, .width = 8, .height = 8,
+                              .used = i == 0 ? 10 : i == 1 ? 15 : i == 2 ? 19 : 5,
+                              .image = test_image(i + 1, 100)};
+        map_set(&target_map, targets[i].address, i + 1);
+    }
+    state.display = &targets[3];
+    /* Evict LRU idle target first (target 0, used=10), never evict bound display (target 3, used=5). */
+    assert(target_evict(completed_frame) == 100);
+    assert(target_of(0x8000) == NULL && target_of(0x8100) != NULL && target_of(0x8300) == &targets[3]);
+    assert(target_count == 3 && target_bytes == 300);
+    /* Second eviction reclaims target 1 (used=15); third finds none (target 2 active, target 3 display). */
+    assert(target_evict(completed_frame) == 100);
+    assert(target_evict(completed_frame) == 0);
+    assert(target_count == 2 && target_bytes == 200);
+
+    /* OOM recovery must also reclaim idle render targets when no idle textures remain. */
+    reset_state();
+    memory_properties.memoryTypeCount = 1;
+    memory_properties.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    frame_number = 10;
+    completed_frame = 8;
+    target_slots = target_count = 1;
+    target_bytes = 256;
+    targets[0] = (Target){.address = 0x9000, .width = 8, .height = 8, .used = 5, .image = test_image(1, 256)};
+    map_set(&target_map, 0x9000, 1);
+    available = 0;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    const VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = 128};
+    allocate_device_memory(&alloc, &mem, "oom-target");
+    assert(mem != VK_NULL_HANDLE && target_count == 0 && target_bytes == 0 && destroyed_images == 1);
+}
+
+static void test_draw_out_of_range_vertex(void) {
+    reset_state();
+    Target target = {.width = 64, .height = 64};
+    state.target = &target;
+    state.mask = 15;
+    state.prim = GNM_PRIM_LIST;
+    state.viewport[2] = state.viewport[3] = state.scissor[2] = state.scissor[3] = 64;
+    struct Packet {
+        NativeDraw draw;
+        NativeStream stream;
+        NativeRange range;
+        uint32_t indices[4];
+        uint8_t vertices[48];
+    } packet = {
+        .draw = {.index_count = 3, .index_bytes = 4, .vertex_count = 0x10000001,
+                 .stream_count = 1, .range_count = 1},
+        .stream = {.stride = 16, .format = GNM_FMT_32_32_32_32, .number = GNM_NUM_FLOAT},
+        .range = {.bytes = 48, .data = offsetof(struct Packet, vertices)},
+        .indices = {0, 1, 0x10000000}
+    };
+    draw((const uint8_t *)&packet);
+    assert(skips[SKIP_FORMAT] == 1 && !frame->record_count && !vertex_ring.used);
+
+    uint8_t storage[128];
+    vertex_ring = (Ring){.size = sizeof(storage), .mapped = storage, .address = chunk_address};
+    frame->vertex_chunk = &vertex_ring;
+    RecordStream inputs[RECORD_STREAMS];
+    packet.indices[2] = 2;
+    packet.draw.vertex_count = 3;
+    packet.range.bytes = 47;
+    assert(!vertex_inputs(&packet.draw, inputs) && !vertex_ring.used);
+    packet.range.bytes = 48;
+    assert(vertex_inputs(&packet.draw, inputs) && vertex_ring.used == 48);
+    assert(inputs[0].format == 4 && inputs[0].address_high == 1);
+
+    vertex_ring.used = 0;
+    packet.stream.format = GNM_FMT_8_8_8_8;
+    packet.stream.number = GNM_NUM_UNORM;
+    packet.stream.offset = 13;
+    assert(!vertex_inputs(&packet.draw, inputs) && !vertex_ring.used);
+}
+
 int main(void) {
     test_fence_retry();
+    test_target_resize_pressure();
+    test_target_idle_eviction_and_oom();
+    test_draw_out_of_range_vertex();
     test_clear_pass();
     test_pressure();
     test_instanced_index_runs();
