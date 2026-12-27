@@ -104,20 +104,19 @@ bool CanPresent(VkPhysicalDevice gpu, u32& family) {
 }
 } // namespace
 
-bool CreateVulkan(Frontend::WindowSDL& w) {
+bool CreateVulkanAttempt(Frontend::WindowSDL& w, bool use_custom_driver) {
     std::vector<const char*> extensions;
 #ifdef __ANDROID__
-    PFN_vkGetInstanceProcAddr custom_gipa = vw_android_custom_vk_proc_addr ? vw_android_custom_vk_proc_addr() : nullptr;
+    PFN_vkGetInstanceProcAddr custom_gipa =
+        (use_custom_driver && vw_android_custom_vk_proc_addr) ? vw_android_custom_vk_proc_addr() : nullptr;
     if (!vw_vk_dispatch_init(custom_gipa)) {
-        if (!custom_gipa || !vw_vk_dispatch_init(nullptr)) {
-            std::printf("Vulkan: failed to initialize Vulkan loader\n");
-            return false;
-        }
-        std::printf("Vulkan: custom Turnip loader init failed; fell back to system libvulkan.so\n");
+        std::printf("Vulkan: failed to initialize %s loader\n", custom_gipa ? "custom Turnip" : "system libvulkan.so");
+        return false;
     }
     extensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
     extensions.push_back(VK_KHR_ANDROID_SURFACE_EXTENSION_NAME);
 #else
+    (void)use_custom_driver;
     Uint32 extension_count = 0;
     const char* const* sdl_extensions = SDL_Vulkan_GetInstanceExtensions(&extension_count);
     if (!sdl_extensions) {
@@ -141,47 +140,57 @@ bool CreateVulkan(Frontend::WindowSDL& w) {
                                              .ppEnabledLayerNames = layers.data(),
                                              .enabledExtensionCount = u32(extensions.size()),
                                              .ppEnabledExtensionNames = extensions.data()};
-    if (vkCreateInstance(&instance_info, nullptr, &vk.instance) != VK_SUCCESS) {
-#ifdef __ANDROID__
-        if (vw_vk_dispatch_is_custom()) {
-            std::printf("Vulkan: custom Turnip vkCreateInstance failed; retrying with system libvulkan.so\n");
-            if (!vw_vk_dispatch_init(nullptr) ||
-                vkCreateInstance(&instance_info, nullptr, &vk.instance) != VK_SUCCESS) {
-                std::printf("Vulkan: no instance (is a Vulkan driver installed?)\n");
-                return false;
-            }
-        } else {
-            std::printf("Vulkan: no instance (is a Vulkan driver installed?)\n");
-            return false;
-        }
-#else
-        std::printf("Vulkan: no instance (is a Vulkan driver installed?)\n");
+    const VkResult inst_res = vkCreateInstance(&instance_info, nullptr, &vk.instance);
+    if (inst_res != VK_SUCCESS) {
+        std::printf("Vulkan: vkCreateInstance failed (%d)\n", int(inst_res));
+        vk.instance = VK_NULL_HANDLE;
         return false;
-#endif
     }
+    auto cleanup_partial = [] {
+        if (vk.surface && vk.instance) {
+            vkDestroySurfaceKHR(vk.instance, vk.surface, nullptr);
+            vk.surface = VK_NULL_HANDLE;
+        }
+        if (vk.instance) {
+            vkDestroyInstance(vk.instance, nullptr);
+            vk.instance = VK_NULL_HANDLE;
+        }
+        vk.physical = VK_NULL_HANDLE;
+        vk.device = VK_NULL_HANDLE;
+        vk.queue = VK_NULL_HANDLE;
+    };
 #ifdef __ANDROID__
     if (!vw_vk_dispatch_load_instance(vk.instance)) {
         std::printf("Vulkan: failed to load instance procs\n");
+        cleanup_partial();
         return false;
     }
-    auto* anw = static_cast<ANativeWindow*>(
-        SDL_GetPointerProperty(SDL_GetWindowProperties(w.GetSDLWindow()),
-                               SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr));
+    ANativeWindow* anw = nullptr;
+    for (int tries = 0; tries < 20 && !anw; ++tries) {
+        anw = static_cast<ANativeWindow*>(
+            SDL_GetPointerProperty(SDL_GetWindowProperties(w.GetSDLWindow()),
+                                   SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr));
+        if (!anw) SDL_Delay(25);
+    }
     if (!anw) {
         std::printf("Vulkan: SDL window has no ANativeWindow\n");
+        cleanup_partial();
         return false;
     }
     const VkAndroidSurfaceCreateInfoKHR surf_info{
         .sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR,
         .window = anw,
     };
-    if (vkCreateAndroidSurfaceKHR(vk.instance, &surf_info, nullptr, &vk.surface) != VK_SUCCESS) {
-        std::printf("Vulkan: vkCreateAndroidSurfaceKHR failed\n");
+    const VkResult surf_res = vkCreateAndroidSurfaceKHR(vk.instance, &surf_info, nullptr, &vk.surface);
+    if (surf_res != VK_SUCCESS) {
+        std::printf("Vulkan: vkCreateAndroidSurfaceKHR failed (%d)\n", int(surf_res));
+        cleanup_partial();
         return false;
     }
 #else
     if (!SDL_Vulkan_CreateSurface(w.GetSDLWindow(), vk.instance, nullptr, &vk.surface)) {
         std::printf("Vulkan: no window surface (%s)\n", SDL_GetError());
+        cleanup_partial();
         return false;
     }
 #endif
@@ -191,9 +200,20 @@ bool CreateVulkan(Frontend::WindowSDL& w) {
     u32 count = 0;
     vkEnumeratePhysicalDevices(vk.instance, &count, nullptr);
     std::vector<VkPhysicalDevice> gpus(count);
-    vkEnumeratePhysicalDevices(vk.instance, &count, gpus.data());
+    if (count) vkEnumeratePhysicalDevices(vk.instance, &count, gpus.data());
+    std::printf("Vulkan: enumerated %u physical device(s)\n", count);
     const char* pick = std::getenv("VW_GPU_ID");
     const int wanted = pick && *pick && std::atoi(pick) >= 0 ? std::atoi(pick) : -1;
+    for (u32 i = 0; i < count; ++i) {
+        VkPhysicalDeviceProperties p{};
+        vkGetPhysicalDeviceProperties(gpus[i], &p);
+        u32 fam = 0;
+        const bool can_present = CanPresent(gpus[i], fam);
+        std::printf("Vulkan:   [%u] %s (vendor=0x%04x, device=0x%04x, type=%d, api=%u.%u.%u, present=%d)\n",
+                    i, p.deviceName, p.vendorID, p.deviceID, int(p.deviceType),
+                    VK_API_VERSION_MAJOR(p.apiVersion), VK_API_VERSION_MINOR(p.apiVersion),
+                    VK_API_VERSION_PATCH(p.apiVersion), int(can_present));
+    }
     int chosen = -1;
     for (int pass = 0; pass < 2 && chosen < 0; ++pass) {
         for (u32 i = 0; i < count && chosen < 0; ++i) {
@@ -210,6 +230,7 @@ bool CreateVulkan(Frontend::WindowSDL& w) {
     if (chosen < 0) {
         std::printf("Vulkan: no GPU with Vulkan 1.3 can show the window%s\n",
                     wanted >= 0 ? " (VW_GPU_ID)" : "");
+        cleanup_partial();
         return false;
     }
     vk.physical = gpus[chosen];
@@ -219,6 +240,7 @@ bool CreateVulkan(Frontend::WindowSDL& w) {
     if (!IsSupportedAndroidGpu(properties)) {
         std::printf("Vulkan: %s (vendor 0x%04x) is not a Snapdragon Adreno GPU; Mali/PowerVR GPUs are not supported\n",
                     properties.deviceName, properties.vendorID);
+        cleanup_partial();
         return false;
     }
 #endif
@@ -239,6 +261,7 @@ bool CreateVulkan(Frontend::WindowSDL& w) {
     if (!avail13.synchronization2 || !avail13.dynamicRendering) {
         std::printf("Vulkan: %s lacks required Vulkan 1.3 features (synchronization2=%u, dynamicRendering=%u)\n",
                     properties.deviceName, avail13.synchronization2, avail13.dynamicRendering);
+        cleanup_partial();
         return false;
     }
     f13.synchronization2 = avail13.synchronization2;
@@ -312,11 +335,15 @@ bool CreateVulkan(Frontend::WindowSDL& w) {
                                          .ppEnabledExtensionNames = device_extensions.data()};
     if (const VkResult r = vkCreateDevice(vk.physical, &device_info, nullptr, &vk.device); r != VK_SUCCESS) {
         std::printf("Vulkan: no device on %s (%d)\n", properties.deviceName, int(r));
+        cleanup_partial();
         return false;
     }
 #ifdef __ANDROID__
     if (!vw_vk_dispatch_load_device(vk.device)) {
         std::printf("Vulkan: driver lacks Vulkan 1.3 dynamic rendering / synchronization2 procs\n");
+        vkDestroyDevice(vk.device, nullptr);
+        vk.device = VK_NULL_HANDLE;
+        cleanup_partial();
         return false;
     }
     vkGetDeviceQueue(vk.device, vk.family, 0, &vk.queue);
@@ -334,6 +361,19 @@ bool CreateVulkan(Frontend::WindowSDL& w) {
                 VK_API_VERSION_MINOR(properties.apiVersion), VK_API_VERSION_PATCH(properties.apiVersion));
 #endif
     return true;
+}
+
+bool CreateVulkan(Frontend::WindowSDL& w) {
+#ifdef __ANDROID__
+    const bool has_custom = vw_android_custom_vk_proc_addr && vw_android_custom_vk_proc_addr() != nullptr;
+    if (has_custom) {
+        if (CreateVulkanAttempt(w, true)) return true;
+        std::printf("Vulkan: custom Turnip driver could not initialize this GPU; retrying automatically with system driver\n");
+    }
+    return CreateVulkanAttempt(w, false);
+#else
+    return CreateVulkanAttempt(w, false);
+#endif
 }
 
 u32 MemoryType(u32 bits, VkMemoryPropertyFlags flags) {

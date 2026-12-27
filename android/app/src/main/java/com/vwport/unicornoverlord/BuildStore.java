@@ -17,6 +17,13 @@ final class BuildStore {
     private final Path checksum;
     private final Path started;
 
+    static BuildStore selected(Path base) {
+        return new BuildStore(Files.isRegularFile(base.resolve("mission.pchtxt")) ? base.resolve("slots-v1") : base);
+    }
+
+    boolean fixedSlots() { return directory.getFileName().toString().equals("slots-v1"); }
+    Path base() { return fixedSlots() ? directory.getParent() : directory; }
+
     BuildStore(Path directory) {
         this.directory = directory;
         library = directory.resolve("libuoaot.so");
@@ -56,17 +63,17 @@ final class BuildStore {
     }
 
     void complete() throws IOException {
-        if (!validElf()) throw new IOException("Compiler did not produce an ARM64 shared library. Retry the build.");
+        if (!validElf(library)) throw new IOException("Compiler did not produce an ARM64 shared library. Retry the build.");
         save(checksum, digest(library));
         Files.deleteIfExists(started);
     }
 
     boolean ready() throws IOException {
-        return Files.isRegularFile(checksum) && validElf()
+        return Files.isRegularFile(checksum) && validElf(library)
                 && Arrays.equals(Files.readAllBytes(checksum), digest(library));
     }
 
-    private boolean validElf() throws IOException {
+    static boolean validElf(Path library) throws IOException {
         if (!Files.isRegularFile(library) || Files.size(library) <= 64) return false;
         byte[] h = new byte[20];
         try (java.io.DataInputStream in = new java.io.DataInputStream(Files.newInputStream(library))) {

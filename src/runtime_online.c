@@ -1,7 +1,7 @@
 /* Network and PSN for a console with the cable unplugged and no PSN account: NetCtl
  * disconnected, sockets unreachable, HTTP requests fail, NP calls return signed out (requests
- * and contexts still get ids, so set-up succeeds), voice chat carries no audio, trophies are
- * recorded in the log only. */
+ * and contexts still get ids, so set-up succeeds), voice chat carries no audio, Android trophies
+ * are stored locally. */
 #define _GNU_SOURCE
 #include "runtime_offline.h"
 #include <stdio.h>
@@ -112,6 +112,9 @@ static ABI int32_t trophy_context(int32_t *ctx,int32_t user,uint32_t label,uint6
 }
 static ABI int32_t trophy_handle(int32_t *handle) { if (!handle) return TROPHY_INVALID; *handle=new_id(); return 0; }
 static ABI int32_t trophy_register(int32_t ctx,int32_t handle,uint64_t options) { (void)ctx; (void)handle; (void)options; return 0; }
+#if defined(__ANDROID__) || defined(VW_TEST_ANDROID_TROPHIES)
+#include "android_trophies.h"
+#else
 static ABI int32_t trophy_unlock(int32_t ctx,int32_t handle,int32_t id,int32_t *platinum) {
     (void)ctx; (void)handle;
     printf("Runtime: trophy %d unlocked\n",id);
@@ -134,6 +137,7 @@ static ABI int32_t trophy_unlock_state(int32_t ctx,int32_t handle,uint32_t *flag
     memset(flags,0,16); *count=0;
     return 0;
 }
+#endif
 static ABI int32_t trophy_release(int32_t id) { return id>0 ? 0 : TROPHY_INVALID; }
 
 

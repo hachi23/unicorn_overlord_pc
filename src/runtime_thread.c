@@ -290,7 +290,21 @@ static void *host_start(void *p) {
     if (thread_dtors) guest_cpu_call((uintptr_t)thread_dtors,0,NULL);
     runtime_thread_keys_cleanup();
     guest_cpu_thread_end();
-    pthread_mutex_lock(&lock); t->finished=1; ++exited; pthread_mutex_unlock(&lock);
+    unsigned char *tls_to_free = NULL;
+    pthread_mutex_lock(&lock);
+    t->finished=1;
+    ++exited;
+    tls_to_free = t->tls_block;
+    t->tls_block = NULL;
+    t->tcb = NULL;
+    pthread_mutex_unlock(&lock);
+    if (tls_to_free) {
+#ifdef _WIN32
+        _aligned_free(tls_to_free);
+#else
+        free(tls_to_free);
+#endif
+    }
     return t->result;
 }
 static int32_t create(GuestThread **out,ThreadAttr **attr_slot,GuestEntry entry,void *argument,const char *name) {
@@ -307,7 +321,12 @@ static int32_t create(GuestThread **out,ThreadAttr **attr_slot,GuestEntry entry,
     uint64_t stack=t->attr.stack<MIN_STACK ? MIN_STACK : t->attr.stack;
     /* Stacks below 1 TiB as on PS4; guest code may pack stack addresses. */
     size_t stack_bytes=(size_t)stack+STACK_MARGIN;
-#ifdef _WIN32
+#if defined(__ANDROID__) && defined(__aarch64__)
+    /* The ARM64 runtime maps a separate low guest stack. Let bionic reclaim
+     * the native stack after join and allow room for compiled call frames. */
+    if (stack_bytes < (8u << 20)) stack_bytes = 8u << 20;
+    pthread_attr_setstacksize(&host, stack_bytes);
+#elif defined(_WIN32)
     /* Windows places the stack itself (low: no high-entropy ASLR) and commits all of it:
      * guest code has no stack probes and would step over the guard page. */
     pthread_attr_setstacksize(&host,stack_bytes);

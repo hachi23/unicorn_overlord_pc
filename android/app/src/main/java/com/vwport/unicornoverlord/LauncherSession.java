@@ -15,18 +15,18 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.Base64;
-import java.util.Comparator;
-import java.util.stream.Stream;
 
 final class LauncherSession {
-    enum Screen { HOME, PACKAGES, CHECKING, VERIFIED, BUILDING, READY }
+    enum Screen { HOME, PACKAGES, MISSION_IMPORT, DRIVER_IMPORT, CHECKING, VERIFIED, BUILDING, READY }
     private final Context app;
     private final Handler ui = new Handler(Looper.getMainLooper());
-    private final Path config, builds, worker;
+    private final InstallStore installs;
+    private final Path builds, worker;
     final Path root;
     private native void checkSlots(int game, int patch) throws IOException;
     private native String importPackages(int baseFd, int patchFd, String destination);
     private native String prepare(String game, String output) throws IOException;
+    private native void prepareSlots(String path) throws IOException;
     private native void beginBuild(String executable, String game, String output) throws IOException;
     private native int pollBuild() throws IOException;
     private native void pauseBuild();
@@ -41,6 +41,7 @@ final class LauncherSession {
     private boolean pauseAvailable;
     private String pendingLoadError;
     private Verified active;
+    private Path dataGame;
 
     private static final class Verified {
         final Path game;
@@ -57,22 +58,25 @@ final class LauncherSession {
 
     LauncherSession(Context context) {
         app = context.getApplicationContext();
+        LogStore.installCrashHandler(app, LogStore.LAUNCHER_LOG, "Launcher");
+        LogStore.startLauncherLog(app);
         File external = app.getExternalFilesDir(null);
         root = (external == null ? app.getFilesDir() : external).toPath();
-        config = root.resolve("user/game_dir.txt");
+        installs = new InstallStore(root);
         builds = app.getNoBackupFilesDir().toPath().resolve("builds");
         worker = new File(app.getApplicationInfo().nativeLibraryDir, "libuorecomp.so").toPath();
-        if (Files.isRegularFile(config) || Files.isRegularFile(root.resolve("game/eboot.bin")))
+        LogStore.appendLauncher(app, "LauncherSession initialized (root=" + root + ", worker=" + worker + ")");
+        if (installs.needsCheck())
             verifySource(null, false);
     }
 
-    boolean busy() { return screen == Screen.CHECKING || screen == Screen.BUILDING; }
+    boolean busy() { return screen == Screen.MISSION_IMPORT || screen == Screen.DRIVER_IMPORT || screen == Screen.CHECKING || screen == Screen.BUILDING; }
     boolean canPause() { return pauseAvailable && !pausing; }
     boolean hasGame() { return active != null; }
     boolean resumable() { return active != null && active.build.resumable(); }
     String version() { return active == null ? "" : active.version; }
     String[] launchArgs() {
-        return new String[]{active.game.toString(), active.build.directory.toString()};
+        return new String[]{dataGame.toString(), active.build.base().toString()};
     }
 
     void show(Screen next, String msg) {
@@ -106,6 +110,7 @@ final class LauncherSession {
     private void failed(Throwable e, Screen retry) {
         Log.e("UnicornLauncher", "Launcher operation failed", e);
         String reason = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+        LogStore.appendLauncher(app, "ERROR (" + retry + "): " + reason + " [" + e.getClass().getName() + "]");
         ui.post(() -> show(retry, reason));
     }
 
@@ -121,12 +126,25 @@ final class LauncherSession {
             try {
                 System.loadLibrary("c++_shared");
                 System.loadLibrary("uopkg");
-                Path source = Files.isRegularFile(config)
-                        ? new File(new String(Files.readAllBytes(config), StandardCharsets.UTF_8).trim()).toPath()
-                        : root.resolve("game");
-                Verified verified = packages || folder != null
-                        ? install(source, folder, game, update) : verify(source);
+                Verified verified;
+                if (packages || folder != null) {
+                    verified = install(folder, game, update);
+                } else {
+                    Path source = installs.recover();
+                    if (source.equals(root.resolve("game")) && !Files.isRegularFile(source.resolve("eboot.bin"))) {
+                        ui.post(() -> show(Screen.HOME, "Choose a game folder or PKG files."));
+                        return;
+                    }
+                    verified = verify(source);
+                }
+                try {
+                    installs.finish(verified.game);
+                } catch (IOException e) {
+                    Log.w("UnicornLauncher", "Will retry install cleanup on next launch", e);
+                }
+                Path selected = new DataMod(verified.game, verified.build.base()).selected();
                 ui.post(() -> {
+                    dataGame = selected;
                     active = verified;
                     base = patch = null;
                     if (pendingLoadError != null) {
@@ -156,34 +174,17 @@ final class LauncherSession {
             Path dir = Files.createDirectories(builds.resolve(key + "-" + compiler));
             BuildStore.replace(boot, dir.resolve("boot-linked.bin"));
             BuildStore.replace(temp.resolve("content.bin"), dir.resolve("content.bin"));
-            BuildStore build = new BuildStore(dir);
+            BuildStore build = BuildStore.selected(dir);
             return new Verified(game, version, build, build.ready());
         } finally {
-            discard(temp);
+            InstallStore.discard(temp);
         }
     }
 
-    private static void discard(Path dir) {
-        try (Stream<Path> files = Files.walk(dir)) {
-            files.sorted(Comparator.reverseOrder()).forEach(path -> {
-                try { Files.deleteIfExists(path); } catch (IOException ignored) {}
-            });
-        } catch (Exception ignored) {}
-    }
-
-    private Verified install(Path old, Uri folder, Uri game, Uri update) throws IOException {
-        Path packages = Files.createDirectories(root.resolve("packages"));
-        // Recover from Android terminating the installer before the atomic switch.
-        try (Stream<Path> dirs = Files.list(packages)) {
-            dirs.filter(p -> p.getFileName().toString().startsWith("install-"))
-                    .filter(p -> !Files.isSymbolicLink(p) && Files.isRegularFile(p.resolve(".importing")))
-                    .filter(p -> !old.normalize().startsWith(p)).forEach(LauncherSession::discard);
-        }
-        Path stage = Files.createTempDirectory(packages, "install-");
-        Path target = stage.resolve("CUSA36381");
+    private Verified install(Uri folder, Uri game, Uri update) throws IOException {
+        Path target = installs.begin();
         boolean committed = false;
         try {
-            Files.createFile(stage.resolve(".importing"));
             if (folder != null) {
                 new FolderImport(app.getContentResolver(), folder).copy(target, this::report);
             } else {
@@ -200,18 +201,11 @@ final class LauncherSession {
                 }
             }
             Verified verified = verify(target);
-            Files.createDirectories(config.getParent());
-            BuildStore.replace(stage.resolve(".importing"), stage.resolve(".managed"));
-            BuildStore.save(config, target.toString().getBytes(StandardCharsets.UTF_8));
+            installs.commit(target);
             committed = true;
-            Path previous = old.normalize().getParent();
-            if (previous != null && packages.equals(previous.getParent()) && !previous.equals(stage)
-                    && previous.getFileName().toString().startsWith("install-")
-                    && old.endsWith("CUSA36381") && Files.isRegularFile(previous.resolve(".managed")))
-                discard(previous);
             return verified;
         } finally {
-            if (!committed) discard(stage);
+            if (!committed) InstallStore.discard(target.getParent());
         }
     }
 
@@ -223,6 +217,80 @@ final class LauncherSession {
                 throw new IOException(slot + " read failed. Choose a local file.", e);
             }
         }, file.getStatSize(), slot, false, this::report);
+    }
+
+    boolean supportsMissionMods() {
+        return active != null && active.build.base().getFileName().toString().startsWith(MissionMod.BUILD);
+    }
+
+    private Path missionPath() { return active.build.base().resolve("mission.pchtxt"); }
+
+    String missionName() {
+        try { return MissionMod.identify(missionPath()); }
+        catch (IOException e) { return "Unreadable"; }
+    }
+
+    void changeMission(Uri uri) {
+        if (busy() || !supportsMissionMods()) return;
+        Screen retry = screen;
+        Path path = missionPath();
+        show(Screen.MISSION_IMPORT, "Checking mission mod…");
+        new Thread(() -> {
+            try {
+                String message;
+                if (uri == null) {
+                    Files.deleteIfExists(path);
+                    message = "Mission mod disabled.";
+                } else {
+                    message = MissionMod.install(path, app.getContentResolver().openInputStream(uri)) + " selected.";
+                }
+                BuildStore next = BuildStore.selected(path.getParent());
+                boolean ready = next.ready();
+                ui.post(() -> {
+                    active = new Verified(active.game, active.version, next, ready);
+                    current(message + (ready ? "" : " Build once for this mode."));
+                });
+            } catch (Exception e) { failed(e, retry); }
+        }, "mission-import").start();
+    }
+
+    boolean hasStoredPack() {
+        return active != null && new DataMod(active.game, active.build.base()).hasStoredPack();
+    }
+
+    boolean dataEnabled() { return active != null && !active.game.equals(dataGame); }
+
+    void changeData(Uri uri) {
+        if (busy() || active == null) return;
+        Screen retry = screen;
+        DataMod pack = new DataMod(active.game, active.build.base());
+        show(Screen.MISSION_IMPORT, "Checking data mod archives…");
+        new Thread(() -> {
+            try {
+                if (uri == null) pack.disable();
+                else pack.install(app.getContentResolver().openInputStream(uri));
+                Path selected = pack.selected();
+                ui.post(() -> {
+                    dataGame = selected;
+                    current(dataEnabled() ? "Data mod enabled." : "Data mod disabled.");
+                });
+            } catch (Exception e) { failed(e, retry); }
+        }, "data-import").start();
+    }
+
+    void installDriver(Uri uri) {
+        if (busy()) return;
+        Screen retry = screen;
+        show(Screen.DRIVER_IMPORT, "Checking Turnip driver…");
+        new Thread(() -> {
+            try {
+                long pageSize = android.system.Os.sysconf(android.system.OsConstants._SC_PAGESIZE);
+                DriverStore.install(app.getFilesDir().toPath(), app.getContentResolver().openInputStream(uri),
+                        Math.max(4096L, pageSize));
+                LogStore.appendLauncher(app, "Installed custom Turnip driver (pageSize=" + pageSize + ")");
+                ui.post(() -> show(retry, "Turnip driver installed."));
+            } catch (Exception e) { failed(e, retry); }
+        }, "driver-import").start();
     }
 
     void addDlc(Uri uri) {
@@ -318,6 +386,13 @@ final class LauncherSession {
         new Thread(() -> {
             try {
                 BuildStore store = v.build;
+                if (store.fixedSlots()) {
+                    Files.createDirectories(store.directory);
+                    Path boot = store.directory.resolve("boot-linked.bin");
+                    Files.copy(store.base().resolve("boot-linked.bin"), boot,
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    prepareSlots(boot.toString());
+                }
                 copyTools(store.directory);
                 store.begin();
                 beginBuild(worker.toString(), v.game.toString(), store.directory.toString());

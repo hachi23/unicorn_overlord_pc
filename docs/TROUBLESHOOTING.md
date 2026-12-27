@@ -50,6 +50,24 @@ has a valid data/game folder. On Linux, the program folder is the folder contain
 6. If the game closes right after the `GPU selected:` line, start it once with the environment
    variable `VW_PIPELINE_BINARIES=0` (already the default on NVIDIA) and attach both logs to
    a bug report.
+7. `Guest fault (signal 4)` / exit code 132 during startup (`libc` initializer, e.g. `bextr`):
+   the PS4 game executable requires an x86-64 CPU with **AVX and BMI1** (Intel 4th-gen Haswell
+   or newer, or AMD Jaguar/Excavator/Ryzen or newer). Older CPUs without BMI1 cannot execute
+   the unmodified PS4 x86-64 code natively.
+
+## Camera drifts or shakes when using a controller
+
+If Steam is running in the background with controller desktop configuration enabled (for
+example Switch Pro support), Steam Input can map the left stick to mouse movement while the
+port also reads the controller directly. Exit Steam completely or disable Steam Input's
+desktop configuration for your controller (or launch with `VW_MOUSE=0`).
+
+## Android logs
+
+Android logs are written automatically to the public **`Downloads/UnicornOverlord/`** folder
+(`last_run.log` for the game and `launcher.log` for setup/builds) — no ADB, root, or
+`Android/data` access is required. You can also tap **Logs** in the Android launcher to view
+or share the log directly.
 
 ## The log says the graphics device was lost
 

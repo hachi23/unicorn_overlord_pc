@@ -139,6 +139,8 @@ public class HIDDeviceManager {
         return result;
     }
 
+    // API 31 and 32 lack receiver export flags. The permission intent targets this package.
+    @android.annotation.SuppressLint("UnspecifiedRegisterReceiverFlag")
     private void initializeUSB() {
         mUsbManager = (UsbManager)mContext.getSystemService(Context.USB_SERVICE);
         if (mUsbManager == null) {
@@ -194,7 +196,7 @@ public class HIDDeviceManager {
         filter.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
         filter.addAction(HIDDeviceManager.ACTION_USB_PERMISSION);
         if (Build.VERSION.SDK_INT >= 33) { /* Android 13.0 (TIRAMISU) */
-            mContext.registerReceiver(mUsbBroadcast, filter, Context.RECEIVER_EXPORTED);
+            mContext.registerReceiver(mUsbBroadcast, filter, Context.RECEIVER_NOT_EXPORTED);
         } else {
             mContext.registerReceiver(mUsbBroadcast, filter);
         }
@@ -376,11 +378,13 @@ public class HIDDeviceManager {
         }
     }
 
+    // Direct BLE is optional. Return before Bluetooth calls when access is absent.
+    @android.annotation.SuppressLint("MissingPermission")
     private void initializeBluetooth() {
         Log.d(TAG, "Initializing Bluetooth");
 
         if (Build.VERSION.SDK_INT >= 31 /* Android 12  */ &&
-            mContext.getPackageManager().checkPermission(android.Manifest.permission.BLUETOOTH_CONNECT, mContext.getPackageName()) != PackageManager.PERMISSION_GRANTED) {
+            mContext.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
             Log.d(TAG, "Couldn't initialize Bluetooth, missing android.permission.BLUETOOTH_CONNECT");
             return;
         }
@@ -454,8 +458,10 @@ public class HIDDeviceManager {
     // Chromebooks do not pass along ACTION_ACL_CONNECTED / ACTION_ACL_DISCONNECTED properly.
     // This function provides a sort of dummy version of that, watching for changes in the
     // connected devices and attempting to add controllers as things change.
+    // Direct BLE is optional. Return before Bluetooth calls when access is absent.
+    @android.annotation.SuppressLint("MissingPermission")
     void chromebookConnectionHandler() {
-        if (!mIsChromebook) {
+        if (!mIsChromebook || mContext.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
             return;
         }
 
@@ -528,7 +534,10 @@ public class HIDDeviceManager {
         }
     }
 
+    // Direct BLE is optional. Return before Bluetooth calls when access is absent.
+    @android.annotation.SuppressLint("MissingPermission")
     boolean isSteamController(BluetoothDevice bluetoothDevice) {
+        if (mContext.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) return false;
         // Sanity check.  If you pass in a null device, by definition it is never a Steam Controller.
         if (bluetoothDevice == null) {
             return false;

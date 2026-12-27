@@ -147,8 +147,8 @@ Measured on the test system above, 1080p, with the renderer of v1.6.0 (`VW_VSYNC
 
 ## Not supported (by design, for now)
 
-- Everything online: PSN sign-in, network features and trophies. They all report "signed out"
-  or succeed without doing anything, so the game runs offline.
+- PSN sign-in, network features and trophy syncing are unavailable. Android experimental pre30
+  stores [local trophies](ANDROID_EXPERIMENTAL.md#local-trophies). Desktop trophy calls remain stubs.
 - Remapping sticks, triggers and the menu shortcut. Buttons can be remapped in the in-game
   Controls tab and are saved in `vw.ini`. The `VW_KEY_MAP` (keyboard) and `VW_PAD_MAP`
   (controller) environment variables override saved bindings, e.g. `VW_KEY_MAP="cross=Q"`.

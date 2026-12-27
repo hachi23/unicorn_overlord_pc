@@ -195,6 +195,9 @@ void FlipThread() {
         return true;
     };
     for (;;) {
+#ifdef __ANDROID__
+        vw_android_wait_visible();
+#endif
         if (const u32 limit = current_limit(); limit != frame_limit) {
             frame_limit = limit;
             frame_period = limit ? std::chrono::nanoseconds(1000000000 / limit) : std::chrono::nanoseconds(0);

@@ -30,9 +30,10 @@ static inline unsigned native_blur_pack(const uint8_t *data, uint32_t bytes, uin
     const int horizontal = width == 1920 && height == 1080;
     if (!horizontal && !(width == 960 && height == 540)) return 0;
     const int axis = horizontal ? 0 : 1;
-    const int group = horizontal ? 2 : 4;
+    const int group = 4;
     const float step = horizontal ? 0.000372f : 0.000661f;
     unsigned count = 0;
+    float total_weight = 0.0f;
     for (int first = 39; first < 88;) {
         int end = first + (first == 63 ? 1 : group);
         float moment = 0, weight = 0;
@@ -48,7 +49,11 @@ static inline unsigned native_blur_pack(const uint8_t *data, uint32_t bytes, uin
         memset(packed[count], 0, 4 * sizeof(float));
         packed[count][axis] = moment / weight;
         packed[count++][3] = weight;
+        total_weight += weight;
         first = end;
     }
+    if (!(total_weight > 0.0f)) return 0;
+    const float inv = 1.0f / total_weight;
+    for (unsigned i = 0; i < count; ++i) packed[i][3] *= inv;
     return count;
 }

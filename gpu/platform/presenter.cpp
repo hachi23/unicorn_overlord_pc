@@ -624,6 +624,7 @@ struct Swapchain {
     VkSurfaceFormatKHR format{};
     VkPresentModeKHR mode{};
     bool vsync{};
+    bool supports_transfer_dst = true;
     VkExtent2D extent{};
     std::vector<VkImage> images;
     std::vector<VkImageView> views;
@@ -698,6 +699,9 @@ struct Swapchain {
                 break;
             }
         }
+        supports_transfer_dst = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0;
+        const VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                        (supports_transfer_dst ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0u);
         u32 count = caps.minImageCount + 1;
         if (caps.maxImageCount) count = std::min(count, caps.maxImageCount);
         const VkSwapchainKHR old = handle;
@@ -709,7 +713,7 @@ struct Swapchain {
             .imageColorSpace = format.colorSpace,
             .imageExtent = extent,
             .imageArrayLayers = 1,
-            .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            .imageUsage = usage,
             .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
             .preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
                                 ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
@@ -727,6 +731,13 @@ struct Swapchain {
         }
 #endif
         Check(created, "swapchain");
+        static bool logged_swapchain = false;
+        if (!logged_swapchain) {
+            std::printf("Swapchain: %ux%u, fmt=%d, images=%u, usage=0x%x (transfer_dst=%d), preTransform=0x%x, alpha=0x%x\n",
+                        extent.width, extent.height, int(format.format), count, unsigned(usage),
+                        int(supports_transfer_dst), unsigned(info.preTransform), unsigned(alpha));
+            logged_swapchain = true;
+        }
         handle = next;
         DestroyViews();
         if (old) vkDestroySwapchainKHR(vk.device, old, nullptr);
@@ -874,7 +885,8 @@ void DrawFrame(VkCommandBuffer cmd, VkImage image, u32 width, u32 height, Displa
         if (frame.image) WaitIdle();
         DestroyImage(frame);
         frame = CreateImage(frame_size.width, frame_size.height, FrameFormat,
-                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                VK_IMAGE_USAGE_SAMPLED_BIT);
     }
     const VkExtent2D game_size = size;
     view = anime4k.Render(cmd, view, size, frame_size, s.anime4k, srgb);
@@ -931,9 +943,18 @@ Dump RecordDump(VkCommandBuffer cmd) {
     return d;
 }
 
+void WaitFence(VkFence fence) {
+    for (;;) {
+        const VkResult r = vkWaitForFences(vk.device, 1, &fence, VK_TRUE, UINT64_C(5000000000));
+        if (r == VK_SUCCESS) return;
+        if (r == VK_TIMEOUT) continue;
+        Check(r, "wait fence");
+    }
+}
+
 void WriteDump(Dump& d, VkFence done) {
     static int index;
-    vkWaitForFences(vk.device, 1, &done, VK_TRUE, UINT64_MAX);
+    WaitFence(done);
     const char* dir = std::getenv("VW_DUMP_DIR");
     char path[512];
     std::snprintf(path, sizeof(path), "%s/output_%03d_%ux%u.raw", dir && *dir ? dir : "out/dump", index++, d.width,
@@ -953,7 +974,7 @@ void Show(VkImage image, u32 width, u32 height, DisplayFormat format, bool draw,
     if (!UpdateSwapchain(false)) return;
     Slot& slot = slots[slot_index];
     slot_index = (slot_index + 1) % InFlight;
-    vkWaitForFences(vk.device, 1, &slot.done, VK_TRUE, UINT64_MAX);
+    WaitFence(slot.done);
 
     u32 index = 0;
     VkResult acquired = vkAcquireNextImageKHR(vk.device, swapchain.handle, UINT64_MAX, slot.acquired,
@@ -1050,6 +1071,39 @@ void Show(VkImage image, u32 width, u32 height, DisplayFormat format, bool draw,
         if (dump) dumped = RecordDump(cmd);
 
         const VkImage target = swapchain.images[index];
+        if (!swapchain.supports_transfer_dst) {
+            if (frame_valid) {
+                Barrier(cmd, frame.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                const Image swap_img{target, {}, swapchain.views[index], frame.width, frame.height};
+                present_pass.Render(cmd, frame.view, swap_img, {2u, 0.0f}, swapchain.extent);
+                Barrier(cmd, frame.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+            } else {
+                Barrier(cmd, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0,
+                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+                const VkRenderingAttachmentInfo att{.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                                                    .imageView = swapchain.views[index],
+                                                    .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                                    .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                                    .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                                                    .clearValue = {.color = {{0, 0, 0, 1}}}};
+                const VkRenderingInfo ri{.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                                         .renderArea = {{0, 0}, swapchain.extent},
+                                         .layerCount = 1,
+                                         .colorAttachmentCount = 1,
+                                         .pColorAttachments = &att};
+                vkCmdBeginRendering(cmd, &ri);
+                if (overlay) VwOverlay::Render(cmd, swapchain.views[index], swapchain.extent, true);
+                vkCmdEndRendering(cmd);
+                Barrier(cmd, target, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0);
+            }
+        } else {
         Barrier(cmd, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                 VK_ACCESS_2_TRANSFER_WRITE_BIT);
@@ -1101,6 +1155,7 @@ void Show(VkImage image, u32 width, u32 height, DisplayFormat format, bool draw,
             Barrier(cmd, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                     VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0);
+        }
         }
     }
     vkEndCommandBuffer(cmd);
@@ -1156,7 +1211,15 @@ void PresenterInit() {
     }
     swapchain.ChooseFormat();
     swapchain.ChooseMode();
-    swapchain.Create(u32(std::max(window->GetWidth(), 1)), u32(std::max(window->GetHeight(), 1)));
+    bool sc_ok = swapchain.Create(u32(std::max(window->GetWidth(), 1)), u32(std::max(window->GetHeight(), 1)));
+#ifdef __ANDROID__
+    // During portrait->landscape startup rotation on Android, the SurfaceView can resize or recreate.
+    for (int tries = 0; !sc_ok && tries < 25; ++tries) {
+        SDL_Delay(40);
+        sc_ok = UpdateSwapchain(true);
+    }
+#endif
+    (void)sc_ok;
     const VkCommandPoolCreateInfo pool_info{.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
                                             .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
                                             .queueFamilyIndex = vk.family};
@@ -1190,7 +1253,7 @@ void PresenterInit() {
     anime4k.Create();
     fsr.Create();
     present_pass.Create();
-    VwOverlay::Init(swapchain.format.format, u32(swapchain.images.size()));
+    VwOverlay::Init(swapchain.format.format, std::max<u32>(u32(swapchain.images.size()), 2u));
 }
 
 void Present(VkImage image, u32 width, u32 height, DisplayFormat format) {

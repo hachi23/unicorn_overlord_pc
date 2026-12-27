@@ -91,6 +91,34 @@ class ModTests(unittest.TestCase):
             source.add(name, data)
         mods.cpk.write(path, {name: (source, name) for name in files})
 
+    def test_android_pack_reuses_unchanged_records_and_refuses_executables(self):
+        import android_mod_pack
+        import hashlib
+        import io
+        import struct
+        overlay = self.root / 'overlay'
+        overlay.mkdir()
+        name = 'UnicornPatch.CPK'
+        old = {'OTM/a.otm': b'old', 'Sound/test.awb': b'X' * 2000000}
+        self.archive(self.game / name, old)
+        self.archive(overlay / name, {**old, 'OTM/a.otm': b'longer change'})
+        pack = self.root / 'test.uomod'
+        android_mod_pack.export(self.game, overlay, pack)
+        self.assertLess(pack.stat().st_size, 65536)
+        stream = io.BytesIO(pack.read_bytes())
+        self.assertEqual(stream.read(6), b'UOM1\x01\x00')
+        length, = struct.unpack('>Q', stream.read(8))
+        result = bytearray()
+        original = (self.game / name).read_bytes()
+        while len(result) < length:
+            offset, size = struct.unpack('>qI', stream.read(12))
+            result.extend(stream.read(size) if offset == -1 else original[offset:offset + size])
+        self.assertEqual(result, (overlay / name).read_bytes())
+        self.assertEqual(stream.read(), hashlib.sha256(result).digest())
+        (overlay / 'eboot.bin').write_bytes(b'invalid')
+        with self.assertRaises(ValueError):
+            android_mod_pack.export(self.game, overlay, self.root / 'bad.uomod')
+
     def test_switch_text_archive_merged_into_language_archives(self):
         merge = {'archives': ('Unicorn_US.CPK',), 'into': ('Unicorn_TW.CPK', 'Unicorn_CN.CPK'), 'skip': ('.ftx',)}
         for name in ('Unicorn_TW.CPK', 'Unicorn_CN.cpk'):
@@ -305,6 +333,16 @@ class ModTests(unittest.TestCase):
                 '--out', str(self.root / 'out'), '--mods-dir', str(self.moddir), '--enabled', enabled],
                 capture_output=True, text=True, check=True)
             self.assertEqual((Path(result.stdout.splitlines()[0]) / 'game_data/data/a.wad').read_bytes(), expected)
+
+    def test_direct_switch_exefs_directory_is_reported(self):
+        directory = self.moddir / 'exefs'
+        directory.mkdir(parents=True)
+        (directory / 'main.pchtxt').write_text('@enabled\n00000010 12345678\n')
+        result = subprocess.run([sys.executable, str(ROOT / 'scripts/mods.py'), str(self.game),
+            '--out', str(self.root / 'out'), '--mods-dir', str(self.moddir)],
+            capture_output=True, text=True, check=True)
+        self.assertIn('main.pchtxt', result.stderr)
+        self.assertIn('cannot run directly', result.stderr)
 
     def test_app0_wrapped_mod_discovered(self):
         self.moddir.mkdir()

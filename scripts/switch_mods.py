@@ -16,6 +16,7 @@ CLI:
   python3 scripts/switch_mods.py convert <mod folder or .zip> <out folder> [--game <ps4 game dir>]
 """
 import argparse
+import hashlib
 from dataclasses import dataclass, field
 import json
 import os
@@ -382,9 +383,23 @@ KNOWN_EXEFS_TRANSLATIONS = (
 )
 
 
+# The loader translates these exact releases as data tables. Retain the original
+# file so the game can check both the input and the unmodified target records.
+MISSION_MODS = {
+    'facf4630d4241af77aa94ee16c7ecaabac71d5cd6ea53e16c91cb7ac5293ad8f':
+        ('true_overlord', 'True Overlord 1.1.2'),
+    'b919683b453cfa989874f20897489e561a4594633c1729164123b4531c7237a9':
+        ('smart_enemies', 'Smart Enemies 2 (261103)'),
+}
+
+
 def match_known_exefs(patch):
     """If `patch` (SwitchCodePatch) matches a known Switch exefs mod with a native PS4 hook,
     return its translation descriptor dict; otherwise None."""
+    if patch.fmt == 'pchtxt' and patch.path.is_file() and patch.path.stat().st_size in (32016, 124739):
+        match = MISSION_MODS.get(hashlib.sha256(patch.path.read_bytes()).hexdigest())
+        if match:
+            return {'id': match[0], 'name': match[1] + ' (fixed accessory slots)', 'mission': True, 'env': {}}
     entry_map = {off: data for off, data in patch.entries}
     for spec in KNOWN_EXEFS_TRANSLATIONS:
         if patch.build_id.upper() != spec['build_id']:
@@ -639,6 +654,11 @@ def convert_mod(source, dest, game_dir=None):
     exefs_summary = []
     for p in exefs_patches:
         tr = match_known_exefs(p)
+        if tr and tr.get('mission'):
+            if any((e['translated'] or {}).get('mission') for e in exefs_summary):
+                raise ValueError('Import one mission mod at a time.')
+            (dest / 'exefs').mkdir(exist_ok=True)
+            shutil.copyfile(p.path, dest / 'exefs' / 'main.pchtxt')
         if tr:
             native_env.update(tr['env'])
         exefs_summary.append({

@@ -1,4 +1,5 @@
 from paths import ROOT
+import hashlib
 import importlib.util
 import io
 import json
@@ -7,6 +8,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 sys.path.insert(0, str(ROOT / 'scripts'))
@@ -280,6 +282,28 @@ class SwitchModTests(unittest.TestCase):
         self.assertEqual(res['native_env'], {'VW_BATTLE_PREVIEW': '1'})
         manifest = json.loads((dest / 'mod.json').read_text(encoding='utf-8'))
         self.assertEqual(manifest['native_env'], {'VW_BATTLE_PREVIEW': '1'})
+
+    def test_mission_import_preserves_patch_and_rejects_conflicts(self):
+        source = self.root / 'mission' / 'exefs' / 'main.pchtxt'
+        source.parent.mkdir(parents=True)
+        data = b'@enabled\n0270E818 81004400\n'.ljust(32016, b' ')
+        source.write_bytes(data)
+        original = switch_mods.discover_exefs_patches(source.parent.parent)[0]
+        self.assertIsNone(switch_mods.match_known_exefs(original))
+        specs = {hashlib.sha256(data).hexdigest(): ('test_mission', 'Test Mission')}
+        with patch.dict(switch_mods.MISSION_MODS, specs):
+            dest = self.root / 'imported'
+            switch_mods.convert_mod(source.parent.parent, dest)
+            installed = dest / 'exefs' / 'main.pchtxt'
+            self.assertEqual(installed.read_bytes(), data)
+            layers = [('First', dest)]
+            out = self.root / 'mission_out'
+            mods.build_overlay(self.game, out, layers)
+            self.assertEqual(mods.TRANSLATED_ENV['VW_MISSION_PATCH'], str(installed.resolve()))
+            with self.assertRaisesRegex(ValueError, 'only one mission mod'):
+                mods.build_overlay(self.game, out, layers + [('Second', source.parent.parent)])
+            mods.build_overlay(self.game, out, [])
+            self.assertNotIn('VW_MISSION_PATCH', mods.TRANSLATED_ENV)
 
     def test_exefs_only_and_native_env_mods_discovered_and_applied(self):
         game = self.game

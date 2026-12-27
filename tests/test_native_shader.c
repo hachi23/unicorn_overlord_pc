@@ -49,6 +49,19 @@ static void a_good_container_is_found(void) {
     assert(seen.last_hash == 0x1234abcd && seen.last_words == 8);
 }
 
+static void large_pixel_shader_is_found(void) {
+    enum { DISTANCE = 67576, LENGTH = 67512 };
+    static uint8_t image[CONTAINER + DISTANCE] __attribute__((aligned(4)));
+    container(image, 0, 0x1234abcd, LENGTH);
+    memmove(image + CODE + DISTANCE, image + FOOTER, CONTAINER - FOOTER);
+    memset(image + FOOTER, 0, CONTAINER - FOOTER);
+    const uint32_t offset = DISTANCE / 8 - 1;
+    memcpy(image + CODE + 4, &offset, 4);
+    int failed;
+    const Seen seen = scan(image, sizeof(image), &failed);
+    assert(seen.calls == 1 && !failed && seen.last_words == LENGTH / 4);
+}
+
 static void a_length_past_the_footer_is_a_failure(void) {
     static uint8_t image[CONTAINER] __attribute__((aligned(4)));
     container(image, 0, 0x1234abcd, 0x1000);   /* 4 KiB of code claimed, 32 bytes there */
@@ -102,6 +115,16 @@ static void a_pixel_shader_translates_to_valid_spirv(void) {
     shader.hash = 0xfeedf00d;
     shader.code = white_ps;
     shader.code_words = sizeof(white_ps) / 4;
+    uint32_t original_words;
+    char original_error[256];
+    uint32_t *original = ns_translate(&shader, &original_words, original_error, sizeof(original_error));
+    assert(original && valid_spirv(original, original_words));
+    free(original);
+    /* Also exercise reciprocal square root and median with an absolute source. */
+    static const uint32_t ops[] = {0xbeeb03ffu, 4, 0x7e0002f2u, 0x7e005d00u,
+                                   0xd2ae0200u, 0x04020100u, 0xf800180fu, 0, 0xbf810000u};
+    shader.code = ops;
+    shader.code_words = sizeof(ops) / 4;
     uint32_t words = 0;
     char error[256];
     uint32_t *module = ns_translate(&shader, &words, error, sizeof(error));
@@ -276,6 +299,7 @@ static void backward_execz_branch_is_rejected(void) {
 
 int main(void) {
     a_good_container_is_found();
+    large_pixel_shader_is_found();
     a_length_past_the_footer_is_a_failure();
     a_repeated_hash_is_found_once();
     a_pixel_shader_translates_to_valid_spirv();

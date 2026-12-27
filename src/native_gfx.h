@@ -81,6 +81,9 @@ typedef struct NativeList {
 /* A frame's lists, oldest first; the renderer owns them and frees them with native_list_free. */
 void native_render_frame(NativeList *lists);
 int native_render_init(void);
+#ifdef __ANDROID__
+const char *native_render_error(void);
+#endif
 #if defined(__ANDROID__) || defined(VW_TEST_MOBILE_MEMORY)
 /* Startup only, before any render targets have been allocated. */
 void native_set_raster_height(uint32_t height);

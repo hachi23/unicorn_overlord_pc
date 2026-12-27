@@ -61,6 +61,9 @@ struct Values {
     // Startup: run.py turns them into patches and environment variables; "Apply and restart".
     std::atomic<int> render_resolution{0};
 #ifdef __ANDROID__
+    std::atomic<bool> touch_controls{true};
+    std::atomic<int> touch_opacity{75};
+    std::atomic<int> touch_scale{100};
     std::atomic<bool> reduced_effects{true};
     bool startup_reduced_effects = true;
 #endif

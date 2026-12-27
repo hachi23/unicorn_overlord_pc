@@ -337,6 +337,7 @@ static uint32_t mouse_buttons(void) {
     return b;
 #endif
 }
+static uint64_t last_gamepad_stick_ns;
 static void sample_host(PadData *d) {
     memset(d,0,sizeof(*d));
     d->left_x=d->left_y=d->right_x=d->right_y=128;
@@ -355,6 +356,8 @@ static void sample_host(PadData *d) {
         const int zone=vwgpu_stick_dead_zone();
         stick(SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_LEFTX),SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_LEFTY),zone,&d->left_x,&d->left_y);
         stick(SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_RIGHTX),SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_RIGHTY),zone,&d->right_x,&d->right_y);
+        if (d->left_x!=128 || d->left_y!=128 || d->right_x!=128 || d->right_y!=128)
+            __atomic_store_n(&last_gamepad_stick_ns, SDL_GetTicksNS(), __ATOMIC_RELAXED);
         d->l2=trigger(SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_LEFT_TRIGGER)); d->r2=trigger(SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_RIGHT_TRIGGER));
         if (d->l2>30) d->buttons|=BTN_L2;
         if (d->r2>30) d->buttons|=BTN_R2;
@@ -665,7 +668,9 @@ void runtime_mouse_take(float *dx, float *dy, int *window_w, int *window_h) {
     if (SDL_WasInit(SDL_INIT_VIDEO)) {
         SDL_GetRelativeMouseState(&x,&y);
         SDL_Window *w=SDL_GetMouseFocus();
-        if (!w || !(SDL_GetWindowFlags(w)&SDL_WINDOW_INPUT_FOCUS) || vwgpu_overlay_captures_input()) x=y=0;
+        const uint64_t pad_ns=__atomic_load_n(&last_gamepad_stick_ns, __ATOMIC_RELAXED);
+        const bool stick_active=pad_ns && (SDL_GetTicksNS()-pad_ns)<150000000ull;
+        if (!w || !(SDL_GetWindowFlags(w)&SDL_WINDOW_INPUT_FOCUS) || vwgpu_overlay_captures_input() || stick_active) x=y=0;
         else SDL_GetWindowSize(w,&w_px,&h);
     }
     pthread_mutex_lock(&lock);

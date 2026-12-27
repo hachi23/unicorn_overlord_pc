@@ -11,7 +11,15 @@ void bbr_dispatch(GuestState* s);
 void bbr_dirty_entry(GuestState* s, uint64_t vaddr);
 
 __attribute__((visibility("default"))) uint32_t bbr_abi_version = 2;
-__attribute__((visibility("default"))) uint64_t bbr_abi_flags = 0;
+__attribute__((visibility("default"))) uint64_t bbr_abi_flags = 24;
+struct Func { uint32_t start, end, first, count; };
+Func bbr_funcs[] = {{0x1000,0x1100,0,1}, {0x2000,0x2100,1,1}};
+uint64_t bbr_func_count = 2;
+uint8_t bbr_func_granular[] = {0, 1};
+struct Site { uint64_t offset; uint32_t length, flags, first, count; };
+Site bbr_hook_sites[] = {{0x2000, 5, 1, 0, 0}};
+uint64_t bbr_hook_count = 1;
+uint64_t (*bbr_hook_slot[1])(GuestState*, uint64_t) = {};
 __attribute__((visibility("default"))) uint64_t bbr_image_base = 0;
 __attribute__((visibility("default"))) uint8_t bbr_dirty[3] = {0, 0, 0};
 
@@ -36,6 +44,11 @@ static void unit_0(GuestState* s) {
 
 // Unit 1 (vaddr 0x2000): doubles RAX, then pops return address from guest RSP and returns.
 static void unit_1(GuestState* s) {
+    if (s->resume) {
+        if (s->rip != bbr_image_base + 0x2004) return;
+        s->resume = 0;
+        s->gregs[vwaot::RAX] = 21;
+    } else if (bbr_hook_slot[0] && bbr_hook_slot[0](s, 0) == 2) return;
     if (bbr_dirty[1]) {
         bbr_dirty_entry(s, 0x2000);
         return;

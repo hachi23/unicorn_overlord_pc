@@ -1,4 +1,8 @@
-# Unicorn Overlord PC (vwport)
+# Unicorn Overlord for Android · Experimental
+
+This branch builds the experimental arm64 APK for Snapdragon Adreno phones running Android 12 or later with Vulkan 1.3. See [Android setup and limits](docs/ANDROID_EXPERIMENTAL.md) and [Android mods](docs/MODDING_GUIDE.md). It requires your own game files. PC renderer switching and desktop launcher instructions below apply only to desktop builds.
+
+## Desktop project
 
 [![Build](https://github.com/hachi23/unicorn_overlord_pc/actions/workflows/build.yml/badge.svg)](https://github.com/hachi23/unicorn_overlord_pc/actions/workflows/build.yml)
 [![License: GPL v2+](https://img.shields.io/badge/license-GPL--2.0--or--later-blue.svg)](LICENSE)
@@ -9,7 +13,7 @@ A native Linux and Windows port of the PlayStation 4 version of **Unicorn Overlo
 
 ### In the game: Insert (or R3+L2) > Performance > Renderer > shadPS4 > Apply and restart.
 
-### If that does not work: download the shadPS4 edition (`Unicorn-Overlord-shadPS4-PC-windows.zip` or `Unicorn-Overlord-shadPS4-x86_64.AppImage`) from the [latest release](https://github.com/hachi23/unicorn_overlord_pc/releases/latest).
+The [v1.7.0 PC release](https://github.com/hachi23/unicorn_overlord_pc/releases/tag/v1.7.0) bundles both renderers in the standard Windows ZIP and Linux AppImage. If you cannot reach the menu, set `renderer=shadps4` in `data/vw.ini` before starting the PC launcher. The Android APK uses the native renderer.
 
 The native renderer (the default since v1.6.0) is faster but experimental. shadPS4 is the
 renderer of v1.5.2 and earlier: slower, but longer tested. Since v1.6.1 the game asks which one
@@ -64,8 +68,8 @@ It has both renderers, and you can [switch between them](#switching-the-renderer
 
 The shadPS4 renderer is built from the
 [`shadps4-edition`](https://github.com/hachi23/unicorn_overlord_pc/tree/shadps4-edition) branch.
-Releases also carry the shadPS4 edition (`Unicorn-Overlord-shadPS4-...`), with only the shadPS4
-renderer, so installs of it keep updating. New installs don't need it.
+For v1.7.0, use the standard PC download even if you previously installed the separate
+shadPS4 edition. The `unicorn-shadps4-source-...` archive contains source code only.
 
 - **Linux:** make the `.AppImage` executable (`chmod +x`) and run it. It keeps its `data/`
   folder next to the `.AppImage`.

@@ -25,30 +25,22 @@ layout(location=0) out vec4 color;
 
 void main() {
     uint tex = records.draw[id].slots[0];
-    vec4 base = tint * texture(nonuniformEXT(sampler2D(images[tex & 0xfffffu], filters[tex >> 20u])), uv.xy);
+    mediump vec4 base = tint * textureLod(nonuniformEXT(sampler2D(images[tex & 0xfffffu], filters[tex >> 20u])), uv.xy, 0.0);
     bool fast = records.draw[id].flags.x != 0u;
-    if (fast && base.a == 0.0) {
-        color = vec4(0);
-        return;
+    if (fast && base.a < (0.5 / 255.0)) {
+        discard;
     }
 #ifdef LIGHT_MAP
     uint light = records.draw[id].slots[2];
-    vec4 lighting;
-    if (fast) {
-        lighting = textureLod(nonuniformEXT(sampler2D(images[light & 0xfffffu], filters[light >> 20u])), lightUv.xy, 0.0);
-    } else {
-        lighting = texture(nonuniformEXT(sampler2D(images[light & 0xfffffu], filters[light >> 20u])), lightUv.xy);
-    }
-    base *= lighting * vec4(2, 2, 2, 1);
+    mediump vec4 lighting = textureLod(nonuniformEXT(sampler2D(images[light & 0xfffffu], filters[light >> 20u])), lightUv.xy, 0.0);
+    base *= lighting * vec4(2.0, 2.0, 2.0, 1.0);
 #endif
-    vec2 tone = records.draw[id].tone;
-    uint lut = records.draw[id].slots[4];
-    vec2 coord = vec2(dot(base.rgb, vec3(0.2235, 0.6313, 0.0588)), tone.y);
-    vec3 mapped;
-    if (fast) {
-        mapped = textureLod(nonuniformEXT(sampler2D(images[lut & 0xfffffu], filters[lut >> 20u])), coord, 0.0).rgb;
-    } else {
-        mapped = texture(nonuniformEXT(sampler2D(images[lut & 0xfffffu], filters[lut >> 20u])), coord).rgb;
+    mediump vec2 tone = records.draw[id].tone;
+    if (tone.x != 0.0) {
+        uint lut = records.draw[id].slots[4];
+        vec2 coord = vec2(dot(base.rgb, vec3(0.2235, 0.6313, 0.0588)), tone.y);
+        mediump vec3 mapped = textureLod(nonuniformEXT(sampler2D(images[lut & 0xfffffu], filters[lut >> 20u])), coord, 0.0).rgb;
+        base.rgb = mix(base.rgb, mapped, tone.x);
     }
-    color = vec4(base.rgb + tone.x * (mapped - base.rgb), base.a);
+    color = base;
 }

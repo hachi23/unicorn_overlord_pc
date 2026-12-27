@@ -118,6 +118,10 @@ if [[ ${1:-} == --test ]]; then
     out/pad-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread "${includes[@]}" -I. -Isrc tests/test_audio.c "${libraries[@]}" -lm -o out/audio-test
     out/audio-test
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_audio_meter.c -o out/audio-meter-test
+    out/audio-meter-test
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_mission_mod.c -o out/mission-mod-test
+    out/mission-mod-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread "${includes[@]}" -I. -Isrc tests/test_runtime.c "${runtime[@]}" out/libatrac9.a -lm "${gpu[@]}" "${libraries[@]}" -o out/runtime-test
     out/runtime-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_file_mods.c -o out/file-mods-test
@@ -138,6 +142,8 @@ if [[ ${1:-} == --test ]]; then
     out/json-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -I. -Isrc tests/test_services.c -o out/services-test
     out/services-test
+    "$CC" -std=gnu11 -O2 -g -Wall -Wextra -Werror -pthread -I. -Isrc -ffunction-sections -fdata-sections -Wl,--gc-sections tests/test_android_trophies.c src/runtime.c src/runtime_services.c -o out/android-trophies-test
+    out/android-trophies-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_button_icons.c -o out/button-icons-test
     out/button-icons-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_native_settings.c -o out/native-settings-test
@@ -169,6 +175,8 @@ if [[ ${1:-} == --test ]]; then
     c++ -std=c++20 -O2 -g -Wall -Wextra -Werror -fPIC -shared tests/test_aot_abi_lib.cpp -o out/libtest-aot-abi.so
     c++ -std=c++20 -O2 -g -Wall -Wextra -Werror -rdynamic -Isrc -Icpu tests/test_aot_abi.cpp cpu/guest_cpu_aot.cpp -ldl -o out/aot-abi-test
     out/aot-abi-test out/libtest-aot-abi.so
+    c++ -std=c++20 -O2 -g -Wall -Wextra -Werror tests/test_unit_stats.cpp -o out/unit-stats-test
+    out/unit-stats-test
     c++ -std=c++20 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_prepare_boot_cli.cpp src/prepare_boot.cpp -o out/prepare-boot-cli
     c++ -std=c++20 -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_android_builder.c src/android_builder.cpp -o out/android-builder-test
     out/android-builder-test

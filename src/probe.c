@@ -9,6 +9,7 @@
 #include "runtime.h"
 #include "guest_cpu.h"
 #include "unicorn_build.h"
+#include "unicorn_mission_mod.h"
 #include "unicorn_true_zenoiran.h"
 #include "unicorn_battle_preview.h"
 #include "unicorn_battle_timer.h"
@@ -34,6 +35,11 @@
 #endif
 #include <unistd.h>
 #include <signal.h>
+#ifdef __ANDROID__
+#include <android/log.h>
+void vw_android_launch_error(const char *message);
+void vw_android_log_crash(const char *text);
+#endif
 #include <ucontext.h>
 #include <fcntl.h>
 #include <dlfcn.h>
@@ -55,7 +61,13 @@ static int gpu_enabled;
 int vulkan_smoke(void);
 int gpu_device(void);
 
-static void fail(const char *message) { fprintf(stderr, "ERROR: %s\n", message); exit(1); }
+static void fail(const char *message) {
+    fprintf(stderr, "ERROR: %s\n", message);
+#ifdef __ANDROID__
+    if (!entered_game) vw_android_launch_error(message);
+#endif
+    exit(1);
+}
 static uint64_t read64(FILE *f) {
     unsigned char b[8];
     if (fread(b, 1, 8, f) != 8) fail("truncated boot file");
@@ -243,6 +255,60 @@ static void fault(int sig, siginfo_t *info, void *context) {
     else
         snprintf(line, sizeof(line), "Fault (signal %d) at PC %p, address %p\n", sig, (void *)rip, info->si_addr);
     { ssize_t written_=write(2, line, strlen(line)); (void)written_; }
+#ifdef __ANDROID__
+    // stderr is drained asynchronously. Record both PCs and stack directly to Downloads/UnicornOverlord/last_run.log before _exit.
+    __android_log_write(ANDROID_LOG_ERROR, "UnicornOverlord", line);
+    vw_android_log_crash("=== FATAL NATIVE CRASH ===");
+    vw_android_log_crash(line);
+#if defined(__aarch64__)
+    const mcontext_t *mc = &((const ucontext_t *)context)->uc_mcontext;
+    char reg_line[256];
+    snprintf(reg_line, sizeof(reg_line),
+             "Host pc=%lx sp=%lx lr=%lx fp=%lx | guest rip=%lx rsp=%lx rbp=%lx rax=%lx rbx=%lx r15=%lx\n",
+             (unsigned long)mc->pc, (unsigned long)mc->sp, (unsigned long)mc->regs[30], (unsigned long)mc->regs[29],
+             (unsigned long)gregs.rip, (unsigned long)gregs.gpr[GUEST_RSP], (unsigned long)gregs.gpr[GUEST_RBP],
+             (unsigned long)gregs.gpr[GUEST_RAX], (unsigned long)gregs.gpr[GUEST_RBX],
+             (unsigned long)gregs.gpr[GUEST_R15]);
+    __android_log_write(ANDROID_LOG_ERROR, "UnicornOverlord", reg_line);
+    vw_android_log_crash(reg_line);
+    uintptr_t host_pc = guest_cpu_host_pc(context);
+    if (dladdr((void *)host_pc, &where) && where.dli_fname) {
+        snprintf(reg_line, sizeof(reg_line), "ARM PC %s +0x%lx (%s)\n",
+                 where.dli_fname, (unsigned long)(host_pc - (uintptr_t)where.dli_fbase),
+                 where.dli_sname ? where.dli_sname : "?");
+        __android_log_write(ANDROID_LOG_ERROR, "UnicornOverlord", reg_line);
+        vw_android_log_crash(reg_line);
+    }
+    uintptr_t lr = (uintptr_t)mc->regs[30];
+    if (lr && dladdr((void *)lr, &where) && where.dli_fname) {
+        snprintf(reg_line, sizeof(reg_line), "ARM LR %s +0x%lx (%s)\n",
+                 where.dli_fname, (unsigned long)(lr - (uintptr_t)where.dli_fbase),
+                 where.dli_sname ? where.dli_sname : "?");
+        __android_log_write(ANDROID_LOG_ERROR, "UnicornOverlord", reg_line);
+        vw_android_log_crash(reg_line);
+    }
+    // Walk up to 12 ARM64 frame-pointer entries safely.
+    uintptr_t fp = (uintptr_t)mc->regs[29];
+    for (int depth = 0; depth < 12 && fp && (fp & 7) == 0 && fp > 0x10000; ++depth) {
+        uintptr_t next_fp = ((const uintptr_t *)fp)[0];
+        uintptr_t ret_pc = ((const uintptr_t *)fp)[1];
+        if (!ret_pc) break;
+        if (dladdr((void *)ret_pc, &where) && where.dli_fname)
+            snprintf(reg_line, sizeof(reg_line), "  #%d %s +0x%lx (%s)\n", depth, where.dli_fname,
+                     (unsigned long)(ret_pc - (uintptr_t)where.dli_fbase), where.dli_sname ? where.dli_sname : "?");
+        else
+            snprintf(reg_line, sizeof(reg_line), "  #%d 0x%lx\n", depth, (unsigned long)ret_pc);
+        vw_android_log_crash(reg_line);
+        if (next_fp <= fp || next_fp - fp > 0x100000) break;
+        fp = next_fp;
+    }
+#else
+    uintptr_t host_pc = guest_cpu_host_pc(context);
+    if (dladdr((void *)host_pc, &where) && where.dli_fname)
+        __android_log_print(ANDROID_LOG_ERROR, "UnicornOverlord", "Host PC %s +0x%lx",
+                            where.dli_fname, (unsigned long)(host_pc - (uintptr_t)where.dli_fbase));
+#endif
+#endif
     if (gpu_enabled) vwgpu_dump_guest_writes(context);
 #ifndef __ANDROID__
     /* Host call chain (frames with unwind info; guest frames end it). */
@@ -369,6 +435,9 @@ static float render_scale_value(const char *text) {
     while (*text == ' ' || *text == '\t') ++text;
     if (render_scale_prefix(text, "native") || render_scale_prefix(text, "1080p")) return 1.0f;
     if (render_scale_prefix(text, "480p")) return 4.0f / 9.0f;
+#ifdef __ANDROID__
+    if (render_scale_prefix(text, "540p")) return 0.5f;
+#endif
     if (render_scale_prefix(text, "720p")) return 2.0f / 3.0f;
     if (render_scale_prefix(text, "900p")) return 5.0f / 6.0f;
     /* 1440p was removed (the battle map's foreground blur broke into blocks): native, not
@@ -504,8 +573,22 @@ static int render_scale_ready, map_limit_ready;
 static uint64_t renderbuffer_bytes; /* the RENDERBUFFER heap size when it grows, else 0 */
 static uint32_t render_width, render_height; /* the size prepare_unicorn_render_scale chose */
 static void prepare_unicorn_render_scale(const char *app0, uint64_t size) {
+#ifdef __ANDROID__
+    char effects[32];
+    startup_setting("VW_REDUCED_EFFECTS", "reduced_effects", effects, sizeof(effects));
+    native_set_reduced_effects(!effects[0] || atoi(effects) != 0);
+#endif
     uint32_t width, height;
     if (!unicorn_render_size(app0, &width, &height)) return;
+#ifdef __ANDROID__
+    /* The AOT code already contains its size constants. Keep the guest at
+     * native resolution and scale its screen-space attachments instead. */
+    if (width * 9 == height * 16 && (height == 540 || height == 720 || height == 900)) {
+        native_set_raster_height(height);
+        printf("Render scale: Android Vulkan %ux%u (guest 1920x1080)\n", width, height);
+        return;
+    }
+#endif
     if ((width != 3840 || height != 2160) && !unicorn_render_scale_signature_match(image, size)) {
         printf("Render scale: unavailable (code signature); the game renders at 1920x1080\n");
         return;
@@ -1018,9 +1101,28 @@ int main(int argc, char **argv) {
         CloseHandle(CreateThread(NULL,0,hang_dump,(void *)(uintptr_t)atoi(getenv("VW_HANG_DUMP")),0,NULL));
 #else
     page_size = (size_t)sysconf(_SC_PAGESIZE);
-    struct sigaction sa = {0}; sa.sa_sigaction = fault; sa.sa_flags = SA_SIGINFO;
+#if defined(__x86_64__) && defined(GUEST_CPU_NATIVE)
+    __builtin_cpu_init();
+    if (!__builtin_cpu_supports("avx") || !__builtin_cpu_supports("bmi")) {
+        fail("this CPU lacks required PS4 x86-64 instructions (AVX and BMI1; requires Intel 4th-gen Haswell or newer / AMD Jaguar, Excavator, or Ryzen)");
+    }
+#endif
+#ifdef __ANDROID__
+    static unsigned char alt_stack_mem[65536];
+    stack_t alt_ss = {.ss_sp = alt_stack_mem, .ss_size = sizeof(alt_stack_mem), .ss_flags = 0};
+    (void)sigaltstack(&alt_ss, NULL);
+#endif
+    struct sigaction sa = {0}; sa.sa_sigaction = fault;
+    sa.sa_flags = SA_SIGINFO
+#ifdef __ANDROID__
+                  | SA_ONSTACK
+#endif
+        ;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGSEGV, &sa, NULL); sigaction(SIGILL, &sa, NULL); sigaction(SIGBUS, &sa, NULL);
+#ifdef __ANDROID__
+    sigaction(SIGABRT, &sa, NULL); sigaction(SIGFPE, &sa, NULL);
+#endif
     Dl_info self_info;
     if (dladdr((void *)fail,&self_info)) exe_base=(uintptr_t)self_info.dli_fbase;
     struct sigaction dump = {0}; dump.sa_sigaction = thread_dump; dump.sa_flags = SA_SIGINFO|SA_RESTART;
@@ -1130,6 +1232,13 @@ int main(int argc, char **argv) {
     image = allocate(round_page(size));
     if (fread(image, 1, size, f) != size || fgetc(f) != EOF) fail("incorrect memory image size");
     fclose(f);
+    const char *mission = getenv("VW_MISSION_PATCH");
+    if (mission && *mission) {
+        int edits = mission_apply(image, size, mission);
+        if (!edits) fail("Unsupported mission patch or game data. Disable the mission mod and try again.");
+        printf("Mission mod: %s applied %d data writes, fixed accessory slots enabled\n",
+               edits == 1850 ? "True Overlord" : "Smart Enemies", edits);
+    }
     guest_cpu_init(runtime_low_map);
     guest_cpu_code((uintptr_t)image, round_page(size));
     if (!guest_cpu_is_native()) {
@@ -1158,7 +1267,14 @@ int main(int argc, char **argv) {
         VwGpuConfig gpu={title,serial,user_dir ? user_dir : "user",(uint32_t)sdk,attributes,1920,1080};
         prepare_unicorn_render_scale(app0, size);
         gpu_enabled=1; /* page tracking starts while the rasterizer registers guest memory */
-        if (vwgpu_init(&gpu)) fail("GPU initialization failed");
+        if (vwgpu_init(&gpu)) {
+#ifdef __ANDROID__
+            fail("Could not start Vulkan 1.3 on this device. Reopen the launcher and select GPU driver "
+                 "to try the system driver or a compatible Turnip build for your Adreno GPU.");
+#else
+            fail("GPU initialization failed");
+#endif
+        }
         printf("GPU: window and Vulkan presenter ready; SDK 0x%08x, %u HLE symbols\n",(unsigned)sdk,vwgpu_symbol_count());
     }
     unsigned char *traps = allocate(round_page((import_count + 1) * 32));
@@ -1221,7 +1337,13 @@ int main(int argc, char **argv) {
             fail("this build draws only Unicorn Overlord CUSA36381 v01.04 or the Hong Kong 1.05 package");
         const size_t stub_bytes = 16 * page_size;
         unsigned char *stubs = allocate(stub_bytes);
-        if (!native_gfx_install(image, stubs, stub_bytes, unicorn_address)) fail("the renderer did not start (see the lines above)");
+        if (!native_gfx_install(image, stubs, stub_bytes, unicorn_address)) {
+#ifdef __ANDROID__
+            fail(native_render_error());
+#else
+            fail("the renderer did not start (see the lines above)");
+#endif
+        }
         protect(stubs, stub_bytes, 5);
     }
     install_unicorn_text_language(app0);

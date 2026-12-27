@@ -15,6 +15,9 @@
 #include "native_gnm.h"
 #include "runtime.h"
 #include "guest_cpu.h"
+#ifdef __ANDROID__
+#include "gpu/vwgpu.h"
+#endif
 
 /* The native renderer owns the frame: the hooks record and do not run the game's own graphics
  * code, so the command buffers it submits keep only what the hooks do not cover
@@ -586,6 +589,9 @@ static void submit_list(void *c, int flip) {
     }
     pthread_mutex_unlock(&contexts_mutex);
     if (!flip) return;
+#ifdef __ANDROID__
+    vw_android_wait_visible();
+#endif
     const char *trigger = getenv("VW_NATIVE_DUMP_TRIGGER");
     if (trigger && *trigger) {
         FILE *f = fopen(trigger, "r");

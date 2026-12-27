@@ -20,6 +20,8 @@
 #define vkUpdateDescriptorSets test_update_descriptors
 #define vkCmdClearColorImage test_clear_image
 #define vkCmdBeginRendering test_begin_rendering
+#define vkCmdDrawIndexedIndirect test_map_submit
+#define vkCmdPushConstants test_map_push
 #define vkCmdEndRendering test_end_rendering
 #define vkCmdPipelineBarrier test_pipeline_barrier
 #define vkCmdCopyBufferToImage test_copy_buffer_to_image
@@ -621,15 +623,32 @@ static void test_small_texture_hash_and_constants_unbind_and_topology(void) {
     const uint8_t b[13] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 99};
     assert(memory_sample_hash(a, sizeof(a)) != memory_sample_hash(b, sizeof(b)));
 
-    /* Unbinding a constant buffer (bytes == 0) must clear the slot to 0. */
-    state.constants[1][3] = 0x12345678ull;
-    struct { NativeCommand hdr; uint32_t w[6]; } unbind = {
-        .hdr = {.op = NC_CONSTANTS, .bytes = 24},
-        .w = {GNM_STAGE_PS, 3, 0, 0, 0, 0}
+    /* An explicit unbind and a fresh list both restore the current
+     * frame's zero buffer. Exercise a real bind first in the same list. */
+    static uint8_t storage[2 * CONSTANT_RANGE + 1024];
+    frame->constants = (Ring){.mapped = storage, .size = sizeof(storage), .used = 256, .address = 0x300000000ull};
+    frame->constants_chunk = &frame->constants;
+    struct {
+        NativeCommand bind;
+        uint32_t words[8];
+        NativeCommand unbind;
+        uint32_t clear[6];
+    } commands = {
+        {NC_CONSTANTS, 32}, {GNM_STAGE_PS, 3, 8, 0, 0, 0, 45, 46},
+        {NC_CONSTANTS, 24}, {GNM_STAGE_PS, 3, 0, 0, 0, 0}
     };
-    NativeList list = {.data = (uint8_t *)&unbind, .used = sizeof(unbind)};
+    NativeList list = {.data = (uint8_t *)&commands, .used = sizeof(NativeCommand) + sizeof(commands.words)};
     replay(&list);
-    assert(state.constants[1][3] == 0);
+    assert(state.constants[1][3] == frame->constants.address + 256);
+    list.used = sizeof(commands);
+    replay(&list);
+    assert(state.constants[1][3] == frame->constants.address);
+    frame->constants.address += 0x100000;
+    list.used = 0;
+    replay(&list);
+    for (int stage = 0; stage < 2; ++stage)
+        for (int i = 0; i < GAME_SLOTS; ++i)
+            assert(state.constants[stage][i] == frame->constants.address);
 
     assert(topology_valid(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST));
     assert(!topology_valid(999u));
@@ -858,16 +877,17 @@ static void test_sprite_instances(void) {
     assert(batch_count == (MOBILE_MEMORY ? 2u : 4u));
     assert(commands[0].instanceCount == (MOBILE_MEMORY ? 2u : 1u));
     const unsigned last = batch_count - 1;
+    /* Starting a new command commits the preceding instance group. */
+    append_sprite(4, GNM_PRIM_STRIP, b);
     assert(commands[last].firstInstance == (MOBILE_MEMORY ? 2u : 3u));
     assert(commands[last].firstIndex == (MOBILE_MEMORY ? 12u : 18u));
     assert(commands[last].instanceCount == commands[0].instanceCount);
-    append_sprite(4, GNM_PRIM_STRIP, b);
-    assert(batch_count == last + 2 && commands[last + 1].firstInstance == 4);
+    assert(batch_count == last + 2 && pending_draw.firstInstance == 4);
     /* A state change closes the batch even when the indices stay identical. */
     batch_count = 0;
     assert(!same_indices(GNM_PRIM_STRIP, (const uint8_t *)b, 6, 2));
     append_sprite(5, GNM_PRIM_STRIP, b);
-    assert(batch_first == 5 && batch_count == 1 && commands[5].instanceCount == 1);
+    assert(batch_first == 5 && batch_count == 1 && pending_draw.instanceCount == 1);
     batch_count = 0;
     frame->indirect.mapped = NULL;
 }
@@ -883,14 +903,17 @@ static void test_compact_blur(void) {
             table[i][3] = 1.0f / 64;
         }
         unsigned n = native_blur_pack(data, sizeof(table), w, h, packed);
-        assert(n == (axis ? 13u : 25u));
+        /* Six groups of four on each side of the center. The compact shader
+         * sums weighted colors directly, so the packer must preserve brightness. */
+        assert(n == 13);
         float weight = 0;
         for (unsigned i = 0; i < n; ++i) {
             weight += packed[i][3];
+            assert(fabsf(packed[i][3] - (i == 6 ? 1.0f : 4.0f) / 49.0f) < 1e-6f);
             assert(packed[i][1-axis] == 0);
             assert(fabsf(packed[i][axis] + packed[n-1-i][axis]) < 1e-6f);
         }
-        assert(weight == 49.0f / 64);
+        assert(fabsf(weight - 1.0f) < 1e-6f);
         assert(native_blur_pack(data, 2048, w, h, packed) == 0);
         assert(native_blur_pack(data, sizeof(table), 640, 360, packed) == 0);
         table[87][1-axis] = 0.1f;
@@ -962,6 +985,128 @@ VKAPI_ATTR void VKAPI_CALL test_begin_rendering(VkCommandBuffer cb, const VkRend
 }
 
 VKAPI_ATTR void VKAPI_CALL test_end_rendering(VkCommandBuffer cb) { (void)cb; }
+
+static unsigned map_submits, map_pushes;
+static MapPush current_push;
+
+VKAPI_ATTR void VKAPI_CALL test_map_submit(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize offset,
+                                           uint32_t count, uint32_t stride) {
+    (void)cb; (void)buf; (void)offset;
+    assert(count == 1 && stride == sizeof(VkDrawIndexedIndirectCommand));
+    assert(map_submits + 1 == map_pushes);
+    ++map_submits;
+}
+
+VKAPI_ATTR void VKAPI_CALL test_map_push(VkCommandBuffer cb, VkPipelineLayout layout, VkShaderStageFlags stages,
+                                         uint32_t offset, uint32_t bytes, const void *data) {
+    (void)cb; (void)layout;
+    assert(stages == (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT));
+    assert(offset == 8 && bytes == sizeof(MapPush) && map_submits == map_pushes);
+    memcpy(&current_push, data, bytes);
+    ++map_pushes;
+}
+
+static void test_map_batch(void) {
+    reset_state();
+    VkDrawIndexedIndirectCommand commands[6] = {0};
+    frame->indirect.mapped = (uint8_t *)commands;
+    const uint16_t indices[] = {0, 1, 2, 0, 2, 3};
+    MapPush push = {.texture = 3, .contrast = 1.25f};
+    map_submits = map_pushes = batch_count = 0;
+    emit_map_push(push);
+    append_sprite(0, GNM_PRIM_LIST, indices);
+    emit_map_push(push);
+    assert(!map_submits && map_pushes == 1);
+    push.texture++;
+    emit_map_push(push);
+    assert(map_submits == 1 && current_push.texture == 4);
+    append_sprite(1, GNM_PRIM_LIST, indices);
+    push.brightness = 0.01f;
+    emit_map_push(push);
+    assert(map_submits == 2 && current_push.brightness == push.brightness);
+    append_sprite(2, GNM_PRIM_LIST, indices);
+    push.fog[3] = 0.5f;
+    emit_map_push(push);
+    assert(map_submits == 3 && current_push.fog[3] == 0.5f && !batch_count);
+    append_sprite(3, GNM_PRIM_LIST, indices);
+    push.scale[1] = 0.4f;
+    emit_map_push(push);
+    assert(map_submits == 4 && current_push.scale[1] == 0.4f && !batch_count);
+    append_sprite(4, GNM_PRIM_LIST, indices);
+    push.lookup[1] = 0.35f;
+    emit_map_push(push);
+    assert(map_submits == 5 && current_push.lookup[1] == 0.35f);
+    append_sprite(5, GNM_PRIM_LIST, indices);
+    push.lut = 6;
+    emit_map_push(push);
+    assert(map_submits == 6 && current_push.lut == 6);
+    for (unsigned i = 0; i < 6; ++i) {
+        assert(commands[i].firstInstance == i && commands[i].instanceCount == 1);
+    }
+}
+
+static void test_map_lighting(void) {
+    const float data[] = {1.2f, 0.06f, 0, 0, 1, 1, 1, 1};
+    const float block[] = {0, 0, 0, 0, 0.7f, 0.3f, 1.3f, 0.09f, 0.45f, 0.6f, 1, 0.95f};
+    const MapTone wave = map_tone((const uint8_t *)data, sizeof(data), 10);
+    const MapTone sprite = map_tone((const uint8_t *)block, sizeof(block), 13);
+    assert(wave.valid && wave.contrast == data[0] && wave.brightness == data[1]);
+    assert(sprite.valid && sprite.contrast == block[6] && sprite.brightness == block[7]);
+    assert(!memcmp(sprite.lookup, block + 4, sizeof(sprite.lookup)));
+    assert(map_variant(MAP_WAVE_VS, MAP_NIGHT_WAVE_PS, sprite, wave, 0) == MAP_NIGHT_WAVE);
+    assert(map_variant(MAP_SPRITE_VS, MAP_NIGHT_SPRITE_PS, sprite, wave, 0) == MAP_NIGHT_SPRITE);
+    assert(map_variant(MAP_SPRITE_VS, MAP_NIGHT_FOG_PS, sprite, wave, 96) == MAP_NIGHT_FOG);
+    assert(map_variant(MAP_SPRITE_VS, MAP_NIGHT_FOG_PS, sprite, wave, 95) == MAP_DEFAULT);
+    assert(map_variant(MAP_WAVE_VS, MAP_NIGHT_SPRITE_PS, sprite, wave, 96) == MAP_DEFAULT);
+    assert(map_variant(MAP_WAVE_VS, MAP_NIGHT_WAVE_PS, sprite, (MapTone){0}, 0) == MAP_DEFAULT);
+    assert(!memcmp(sprite.scale, block + 8, sizeof(sprite.scale)));
+    assert(!memcmp(wave.scale, data + 4, sizeof(wave.scale)));
+    assert(!map_tone((const uint8_t *)data, 31, 10).valid);
+    assert(!map_tone(NULL, 48, 13).valid);
+    assert(!map_tone((const uint8_t *)block, 47, 13).valid);
+    assert(!map_tone((const uint8_t *)block, 48, 11).valid);
+    assert(map_variant(MAP_WAVE_VS, MAP_WAVE_PS, sprite, wave, 0) == MAP_WAVE);
+    assert(map_variant(MAP_SPRITE_VS, MAP_SPRITE_PS, sprite, wave, 0) == MAP_SPRITE);
+    assert(map_variant(MAP_SPRITE_VS, MAP_FOG_PS, sprite, wave, 96) == MAP_FOG);
+    assert(map_variant(MAP_SPRITE_VS, MAP_FOG_PS, sprite, wave, 95) == MAP_DEFAULT);
+    assert(map_variant(MAP_WAVE_VS, MAP_SPRITE_PS, sprite, wave, 96) == MAP_DEFAULT);
+    assert(map_variant(MAP_SPRITE_VS, MAP_SPRITE_PS, (MapTone){0}, wave, 96) == MAP_DEFAULT);
+}
+
+static void test_black_distortion_map(void) {
+    reset_state();
+    Target effect = {.image.index = 19, .known_clear = 1, .clear_rgba = 0xff000000u};
+    assert(!black_distortion_map(NULL, 19));
+    assert(!black_distortion_map(&effect, 20));
+    assert(black_distortion_map(&effect, 19));
+    for (unsigned bit = 0; bit < 24; ++bit) {
+        effect.clear_rgba = 1u << bit;
+        assert(!black_distortion_map(&effect, 19));
+    }
+    effect.clear_rgba = 0;
+    assert(black_distortion_map(&effect, 19));
+    targets[0] = effect;
+    assert(map_set(&target_map, 0x80000, 1));
+    make_tsharp(state.texture[2], 0x80000, 128, 64, 128, GNM_FMT_8_8_8_8, 8);
+    state.target = &targets[1];
+    const uint32_t code = 0;
+    assert(composite_program(7, 19, &code, sizeof(code)) == 7);
+    state.texture_present[2] = 1;
+    state.target->image.index = 19;
+    assert(composite_program(7, 19, &code, sizeof(code)) == 7);
+    state.target->image.index = 20;
+    shader_module_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+    assert(composite_program(7, 19, &code, sizeof(code)) == 7);
+    shader_module_result = VK_SUCCESS;
+    assert(composite_program(7, 19, &code, sizeof(code)) == MAX_PROGRAMS);
+    targets[0].known_clear = 0;
+    assert(composite_program(7, 19, &code, sizeof(code)) == 7);
+    programs[MAX_PROGRAMS] = (NativeProgram){0};
+
+    begin_rendering(&effect);
+    end_rendering();
+    assert(!black_distortion_map(&effect, 19));
+}
 
 static void test_pending_fill(void) {
     reset_state();
@@ -1066,6 +1211,18 @@ static void test_repeated_fill(void) {
 }
 
 int main(void) {
+    const VkPhysicalDeviceProperties gpu = {.vendorID = 0x5143, .deviceID = 660, .pipelineCacheUUID = {1}};
+    VkPipelineCacheHeaderVersionOne header = {sizeof header, VK_PIPELINE_CACHE_HEADER_VERSION_ONE,
+                                              gpu.vendorID, gpu.deviceID, {1}};
+    assert(cache_matches(&header, &gpu));
+    header.pipelineCacheUUID[15] = 1;
+    assert(!cache_matches(&header, &gpu));
+    header.pipelineCacheUUID[15] = 0;
+    header.headerSize = 0;
+    assert(!cache_matches(&header, &gpu));
+    test_map_lighting();
+    test_map_batch();
+    test_black_distortion_map();
     test_pending_fill();
     test_repeated_fill();
     test_raster_extent();

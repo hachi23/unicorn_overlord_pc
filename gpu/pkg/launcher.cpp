@@ -5,6 +5,7 @@
 #include <string>
 #include "android_builder.h"
 #include "prepare_boot.h"
+#include "unicorn_mission_slots.h"
 
 namespace {
 std::string text(JNIEnv* env, jstring value) {
@@ -46,6 +47,27 @@ Java_com_vwport_unicornoverlord_LauncherSession_prepare(
         return nullptr;
     }
     return env->NewStringUTF(result.is_hk_105 ? "HK 1.05" : "01.04");
+}
+
+// The compiler reads this private copy. The verified original remains available for vanilla play.
+extern "C" JNIEXPORT void JNICALL
+Java_com_vwport_unicornoverlord_LauncherSession_prepareSlots(JNIEnv* env, jobject, jstring path) {
+    std::fstream file(text(env, path), std::ios::binary | std::ios::in | std::ios::out);
+    uint64_t size = 0;
+    unsigned char block[MISSION_SLOT_END - MISSION_SLOT_START];
+    file.seekg(8);
+    file.read(reinterpret_cast<char*>(&size), sizeof(size));
+    if (!file || size < MISSION_SLOT_END || size > 128*1024*1024)
+        return fail(env, "Invalid mission build image.");
+    const auto offset = std::streamoff(MISSION_SLOT_START) - std::streamoff(size);
+    file.seekg(offset, std::ios::end);
+    if (!file.read(reinterpret_cast<char*>(block), sizeof(block)) ||
+        !mission_fixed_slots(block, sizeof(block)))
+        return fail(env, "Unsupported mission equipment layout.");
+    file.seekp(offset, std::ios::end);
+    file.write(reinterpret_cast<char*>(block), sizeof(block));
+    file.close();
+    if (!file) fail(env, "Cannot prepare mission build.");
 }
 
 extern "C" JNIEXPORT void JNICALL

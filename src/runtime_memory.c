@@ -260,18 +260,41 @@ static int pool(void) {
 static int pool(void) {
     if (pool_fd>=0) return 0;
     pool_fd=memfd_create("vw-guest-memory", MFD_CLOEXEC);
-    if (pool_fd<0 || ftruncate(pool_fd,(off_t)(POOL_SIZE+FLEX_SPAN))) return -1;
+    if (pool_fd<0) {
+        fprintf(stderr, "Runtime: memfd_create failed (errno=%d: %s)\n", errno, strerror(errno));
+        return -1;
+    }
+    if (ftruncate(pool_fd,(off_t)(POOL_SIZE+FLEX_SPAN))) {
+        fprintf(stderr, "Runtime: ftruncate(%" PRIu64 " MiB) failed (errno=%d: %s)\n",
+                (POOL_SIZE+FLEX_SPAN)>>20, errno, strerror(errno));
+        close(pool_fd); pool_fd=-1;
+        return -1;
+    }
     void *view=mmap(NULL,POOL_SIZE+FLEX_SPAN,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_NORESERVE,pool_fd,0);
-    if (view==MAP_FAILED) return -1;
+    if (view==MAP_FAILED) {
+        fprintf(stderr, "Runtime: backing mmap(%" PRIu64 " MiB) failed (errno=%d: %s)\n",
+                (POOL_SIZE+FLEX_SPAN)>>20, errno, strerror(errno));
+        close(pool_fd); pool_fd=-1;
+        return -1;
+    }
     backing_base=view;
     return 0;
 }
 void runtime_memory_reserve(void) {}
-static int host_map(uintptr_t address, uint64_t size, int prot, int reserved, uint64_t phys) {
+static int host_map_impl(uintptr_t address, uint64_t size, int prot, int reserved, uint64_t phys, int noreplace) {
+#ifdef MAP_FIXED_NOREPLACE
+    const int fix = noreplace ? MAP_FIXED_NOREPLACE : MAP_FIXED;
+#else
+    (void)noreplace;
+    const int fix = MAP_FIXED;
+#endif
     void *mapped = !reserved
-        ? mmap((void *)address,size,prot,MAP_SHARED|MAP_FIXED,pool_fd,(off_t)phys)
-        : mmap((void *)address,size,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE|MAP_FIXED,-1,0);
+        ? mmap((void *)address,size,prot,MAP_SHARED|fix,pool_fd,(off_t)phys)
+        : mmap((void *)address,size,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE|fix,-1,0);
     return mapped==MAP_FAILED ? -1 : 0;
+}
+static int host_map(uintptr_t address, uint64_t size, int prot, int reserved, uint64_t phys) {
+    return host_map_impl(address, size, prot, reserved, phys, 0);
 }
 static int host_unmap(uintptr_t address, uint64_t size) { return munmap((void *)address,size); }
 static int host_protect(uintptr_t address, uint64_t size, int prot) { return mprotect((void *)address,size,prot); }
@@ -387,11 +410,28 @@ static int32_t place(void **inout, uint64_t size, int prot, int flags, uint64_t 
     if (flags & MAP_FIXED_FLAG) {
         if (!address || address%PAGE) return INVALID;
         if ((flags & MAP_NO_OVERWRITE) && overlaps(address,address+size,1)) return NO_MEMORY;
+        if (host_map(address,size,host_prot(prot),kind==KIND_RESERVED,phys)) return NO_MEMORY;
     } else {
+#if !defined(_WIN32) && defined(MAP_FIXED_NOREPLACE)
+        /* Never clobber an existing host mapping (ART/Scudo/Vulkan/driver) inside [USER_MIN, USER_MAX). */
+        uintptr_t hint=address;
+        int placed=0;
+        for (int tries=0; tries<1024; ++tries) {
+            address=find_free(hint,size,alignment);
+            if (!address) return NO_MEMORY;
+            if (!host_map_impl(address,size,host_prot(prot),kind==KIND_RESERVED,phys,1)) { placed=1; break; }
+            if (errno!=EEXIST) return NO_MEMORY;
+            const uint64_t step=alignment>(UINT64_C(1)<<20) ? alignment : (UINT64_C(1)<<20);
+            if (address>USER_MAX-step) return NO_MEMORY;
+            hint=address+step;
+        }
+        if (!placed) return NO_MEMORY;
+#else
         address=find_free(address,size,alignment);
         if (!address) return NO_MEMORY;
+        if (host_map(address,size,host_prot(prot),kind==KIND_RESERVED,phys)) return NO_MEMORY;
+#endif
     }
-    if (host_map(address,size,host_prot(prot),kind==KIND_RESERVED,phys)) return NO_MEMORY;
     void *mapped=(void *)address;
     drop_range(address,address+size);
     if (vma_insert(vma_index(address),(Vma){address,address+size,kind,prot,type,phys})) return NO_MEMORY;

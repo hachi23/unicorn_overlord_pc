@@ -77,6 +77,15 @@ int guest_cpu_handle_fault(int sig, void *siginfo, void *ucontext);
 
 /* Native hook slots (used by src/native_rec.c on ARM64 instead of x86-64 inline trampolines). */
 int guest_cpu_hook_slot(uintptr_t address, size_t size, GuestHookEx hook, void *context);
+/* AOT recorder hooks only need the live integer registers and the low
+ * floats of XMM0/1. The borrowed register view is valid for this call. */
+typedef struct {
+    uint64_t *gpr;
+    uint64_t rip;
+    float xmm[2];
+} GuestGraphicsRegs;
+typedef uint32_t (*GuestGraphicsHook)(void *context, GuestGraphicsRegs *regs);
+int guest_cpu_graphics_slot(uintptr_t address, GuestGraphicsHook hook, void *context);
 int guest_cpu_has_hook_slot(uintptr_t address);
 void guest_cpu_hook_slot_clear(uintptr_t address);
 

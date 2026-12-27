@@ -232,14 +232,50 @@ def cmd_import(source, mods_dir, name=None, game_dir=None, overwrite=False):
     if not mod_name or '/' in mod_name or '\\' in mod_name or mod_name in ('.', '..'):
         raise ValueError(f'Invalid mod name: {mod_name!r}')
     dest = Path(mods_dir) / mod_name
-    if dest.exists():
-        if not overwrite:
-            raise ValueError(f'Destination already exists (use --overwrite): {dest}')
-        shutil.rmtree(dest)
+    if dest.exists() and not overwrite:
+        raise ValueError(f'Destination already exists (use --overwrite): {dest}')
+    if dest.is_symlink() or (dest.exists() and not dest.is_dir()):
+        raise ValueError(f'Expected a mod directory: {dest}')
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if source.is_dir() and source.resolve() in (dest.parent.resolve(), *dest.parent.resolve().parents):
+        raise ValueError('The source cannot contain the mods directory.')
+    with tempfile.TemporaryDirectory(dir=dest.parent, prefix='.import-') as tmp:
+        staged = Path(tmp) / mod_name
+        res = _stage_mod(source, staged, game_dir)
+        _publish_mod(staged, dest)
+        res['dest'] = str(dest)
+        return res
 
+
+def _publish_mod(staged, dest):
+    if not dest.exists():
+        staged.rename(dest)
+        return
+    # Keep the backup outside the staging cleanup in case rollback fails.
+    backup = Path(tempfile.mkdtemp(dir=dest.parent, prefix='.previous-'))
+    previous = backup / dest.name
+    try:
+        dest.rename(previous)
+        try:
+            staged.rename(dest)
+        except OSError:
+            previous.rename(dest)
+            raise
+        shutil.rmtree(previous)
+    finally:
+        if not previous.exists():
+            backup.rmdir()
+
+
+def _stage_mod(source, dest, game_dir):
     info = switch_mods.inspect_mod(source)
     if info['is_switch_layout']:
         res = switch_mods.convert_mod(source, dest, game_dir=game_dir)
+        # Conversion skips untranslated executable patches. Check the output
+        # before replacing an existing mod with an empty directory.
+        if res['exefs_patches'] and not res['native_env'] and not mods.is_mod_folder(dest, _names_for(game_dir)):
+            raise ValueError('Only untranslated Switch executable patches were found. '
+                             'No compatible game data or native hooks to install.')
         res['kind'] = 'switch'
         return res
 
@@ -321,7 +357,7 @@ def cmd_validate(mod_dir, game_dir=None):
                     'warnings': warnings, 'stats': stats}
         if exefs:
             if not any(switch_mods.match_known_exefs(p) for p in exefs):
-                warnings.append('Mod has only untranslated Switch exefs patches and no romfs/ data files')
+                errors.append('Mod has only untranslated Switch exefs patches and no romfs/ data files')
         else:
             errors.append('No recognized game files, CPK archives, or romfs/ folders found')
         return {'ok': not errors, 'layout': layout_kind, 'errors': errors,

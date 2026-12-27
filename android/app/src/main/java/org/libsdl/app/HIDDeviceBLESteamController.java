@@ -26,6 +26,9 @@ import java.util.UUID;
 import java.util.regex.Pattern;
 import java.util.regex.Matcher;
 
+// SDL only constructs this callback after HIDDeviceManager checks BLUETOOTH_CONNECT.
+// The experimental app does not request direct BLE access.
+@android.annotation.SuppressLint("MissingPermission")
 class HIDDeviceBLESteamController extends BluetoothGattCallback implements HIDDevice {
 
     private static final String TAG = "hidapi";

@@ -16,6 +16,9 @@ typedef struct {
 } VwGpuConfig;
 /* Registers kernel event queues (needed with or without graphics). */
 void vwgpu_register_kernel(void);
+#ifdef __ANDROID__
+void vw_android_wait_visible(void);
+#endif
 /* Creates window, Vulkan device, presenter and GPU command processor. */
 int vwgpu_init(const VwGpuConfig *config);
 /* Function for an imported NID ("NID#lib#mod"), or 0 when the GPU library does not provide it. */

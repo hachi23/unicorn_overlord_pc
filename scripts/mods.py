@@ -826,10 +826,17 @@ def build_overlay(game, out, mods, languages=None, text_language=None):
                   f'(ARM64 memory codes — not supported on PS4)', file=sys.stderr)
         exefs_patches = switch_mods.discover_exefs_patches(root)
         seen_exefs_ids = set()
+        mission_data = False
         for patch in exefs_patches:
             tr = switch_mods.match_known_exefs(patch)
             if tr:
-                if tr['id'] not in seen_exefs_ids:
+                if tr.get('mission'):
+                    if 'VW_MISSION_PATCH' in TRANSLATED_ENV:
+                        raise ValueError('Enable only one mission mod at a time. True Overlord and Smart Enemies change the same tables.')
+                    mission_data = True
+                    TRANSLATED_ENV['VW_MISSION_PATCH'] = str(patch.path.resolve())
+                    print(f'Mods: {name}: {tr["name"]}.', file=sys.stderr)
+                elif tr['id'] not in seen_exefs_ids:
                     seen_exefs_ids.add(tr['id'])
                     TRANSLATED_ENV.update(tr['env'])
                     print(f'Mods: {name}: translated Switch exefs patch {patch.path.name} -> '
@@ -852,7 +859,8 @@ def build_overlay(game, out, mods, languages=None, text_language=None):
             except (OSError, json.JSONDecodeError):
                 pass
         if not content_roots(root, names) and (exefs_patches or has_native_env):
-            print(f'Mods: {name}: 0 files', file=sys.stderr)
+            if not mission_data:
+                print(f'Mods: {name}: 0 files', file=sys.stderr)
             continue
         for relative, source in mod_files(root, names):
             top = relative.name.casefold() if len(relative.parts) == 1 else None
@@ -969,6 +977,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('game', type=Path)
     parser.add_argument('--out', required=True, type=Path)
+    parser.add_argument('--android-pack', type=Path, help='Export the merged CPK changes for Android')
     parser.add_argument('--mods-dir', required=True, type=Path)
     parser.add_argument('--config', type=Path)
     parser.add_argument('--enabled', choices=('0', '1'), default='1')
@@ -991,12 +1000,30 @@ def main():
             layers.append((legacy.name, legacy))
         # A directly selected loose overlay is also accepted.
         names = game_names(args.game)
-        if args.mods_dir.is_dir() and any(e.name.casefold() in names for e in args.mods_dir.iterdir()):
+        # Accept the extracted mod itself as --mods-dir. Do not unwrap named
+        # subfolders here because that would bypass their disabled state.
+        if args.mods_dir.is_dir() and any(e.name.casefold() in names or
+                (e.name.casefold() in ('romfs', 'exefs') and e.is_dir())
+                for e in args.mods_dir.iterdir()):
             layers.append((args.mods_dir.name, args.mods_dir))
         else:
             for name in selected(args.mods_dir, args.config, names):
                 layers.append((name, args.mods_dir / name))
-    result_dir = build_overlay(args.game, args.out, layers, args.languages_dir, args.text_language)
+    # Android uses the installed language. Leave out the extra Western slot that
+    # the desktop launcher generates automatically from the unmodified game.
+    language = args.text_language or ('game' if args.android_pack else '')
+    result_dir = build_overlay(args.game, args.out, layers, args.languages_dir, language)
+    if args.android_pack:
+        import android_mod_pack
+        try:
+            if TRANSLATED_ENV:
+                raise ValueError('Disable gameplay hooks and mission patches before exporting data mods')
+            android_mod_pack.export(args.game, result_dir, args.android_pack)
+            print(args.android_pack)
+        finally:
+            if not Path(result_dir).samefile(args.game):
+                shutil.rmtree(result_dir)
+        return
     env_file = Path(args.out) / 'mod_env.json'
     if TRANSLATED_ENV:
         Path(args.out).mkdir(parents=True, exist_ok=True)

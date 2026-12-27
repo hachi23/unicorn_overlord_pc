@@ -29,34 +29,39 @@ layout(location = 0) out vec4 color;
 void main() {
     Kernel kernel = records.draws[drawIndex].ps[0];
     uint bindingWord = records.draws[drawIndex].slots[0];
+    uint texIdx = bindingWord & 0xfffffu;
+    uint sampIdx = bindingWord >> 20;
     vec2 limit = kernel.limit;
-    vec4 sum = vec4(0);
     // Keep the loop small on Adreno. The source images have a single mip.
     uvec2 control = records.draws[drawIndex].trim;
     int trim = int(control.x);
-    // The compact kernel has offsets below this margin on both axes.
-    const vec2 margin = vec2(0.03125);
-    if (control.y != 0u && all(greaterThanEqual(uv.xy, margin)) &&
-        all(lessThanEqual(uv.xy, limit - margin))) {
+    // Compact kernel is pre-normalized: clamp UVs inside the loop to eliminate
+    // the divergent 49-tap edge branch (~12% of pixels on 1080p).
+    if (control.y != 0u) {
         Kernel compact = records.draws[drawIndex].ps[14];
+        mediump vec3 sum = vec3(0.0);
         [[dont_unroll]] for (uint i = 0; i < control.y; ++i) {
             vec4 tap = compact.taps[i];
-            vec3 rgb = textureLod(nonuniformEXT(sampler2D(images[bindingWord & 0xfffffu],
-                                             filters[bindingWord >> 20])), uv.xy + tap.xy, 0.0).rgb;
-            sum += vec4(rgb, 1.0) * tap.w;
+            vec2 at = clamp(uv.xy + tap.xy, vec2(0.0), limit);
+            mediump vec3 rgb = textureLod(nonuniformEXT(sampler2D(images[texIdx], filters[sampIdx])),
+                                          at, 0.0).rgb;
+            mediump float w = tap.w;
+            sum += rgb * w;
         }
-        color = vec4(sum.rgb / sum.a, 1.0);
+        color = vec4(sum, 1.0);
         return;
     }
+    mediump vec4 sum = vec4(0.0);
     if (any(lessThan(uv.xy, vec2(0))) || any(greaterThan(uv.xy, limit))) trim = 0;
     [[dont_unroll]] for (int i = trim; i < 127 - trim; ++i) {
         vec4 tap = kernel.taps[i];
         vec2 at = uv.xy + tap.xy;
         if (tap.w != 0.0 && all(greaterThanEqual(at, vec2(0))) && all(lessThanEqual(at, limit))) {
-            vec3 rgb = textureLod(nonuniformEXT(sampler2D(images[bindingWord & 0xfffffu],
-                                                          filters[bindingWord >> 20])), at, 0.0).rgb;
-            sum += vec4(rgb, 1.0) * tap.w;
+            mediump vec3 rgb = textureLod(nonuniformEXT(sampler2D(images[texIdx], filters[sampIdx])),
+                                          at, 0.0).rgb;
+            mediump float w = tap.w;
+            sum += vec4(rgb, 1.0) * w;
         }
     }
-    color = vec4(sum.a != 0.0 ? sum.rgb / sum.a : vec3(0), 1.0);
+    color = vec4(sum.a != 0.0 ? sum.rgb / sum.a : vec3(0.0), 1.0);
 }

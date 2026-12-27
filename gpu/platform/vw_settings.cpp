@@ -63,7 +63,12 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         return;
     }
     if (key == "menu_tab") {
-        v.menu_tab = i >= 0 && i <= 3 ? i : 0;
+#ifdef __ANDROID__
+        constexpr int last_tab = 5;
+#else
+        constexpr int last_tab = 3;
+#endif
+        v.menu_tab = i >= 0 && i <= last_tab ? i : 0;
         return;
     }
     if (key == "show_fps") {
@@ -87,6 +92,12 @@ void Set(Values& v, const std::string& key, const std::string& value) {
     } else if (key == "rcas_strength") {
         v.rcas_strength = VwGraphics::ParseRcasStrength(value.empty() ? -1 : i);
 #ifdef __ANDROID__
+    } else if (key == "touch_controls") {
+        v.touch_controls = i != 0;
+    } else if (key == "touch_opacity") {
+        v.touch_opacity = std::clamp(i, 20, 100);
+    } else if (key == "touch_scale") {
+        v.touch_scale = std::clamp(i, 70, 130);
     } else if (key == "reduced_effects") {
         v.reduced_effects = i != 0;
 #endif
@@ -213,6 +224,8 @@ void Save() {
                  int(v.overlay_items >> 6 & 1), v.overlay_scale.load(), v.overlay_corner.load(),
                  v.overlay_opacity.load(), v.overlay_layout.load(), v.menu_tab.load());
 #ifdef __ANDROID__
+    std::fprintf(file, "touch_controls=%d\ntouch_opacity=%d\ntouch_scale=%d\n",
+                 int(v.touch_controls.load()), v.touch_opacity.load(), v.touch_scale.load());
     std::fprintf(file, "reduced_effects=%d\n", int(v.reduced_effects.load()));
 #endif
     std::fprintf(file,

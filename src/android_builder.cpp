@@ -107,7 +107,10 @@ extern "C" int vw_builder_start(const char* worker_exe, const char* boot_path, c
     std::vector<std::string> args = {
         worker_exe,
         "--boot", boot_path,
-        "--game-dir", game_dir,
+        // --game-dir also generates Bloodborne metadata requiring libbbcpu.so.
+        // Our dispatcher lives in libmain.so and the launcher owns build metadata.
+        "--elf", std::string(game_dir) + "/eboot.bin",
+        "--prx-dir", std::string(game_dir) + "/sce_module",
         "--so", out_so_path,
         "--jobs", std::to_string(std::clamp(jobs, 1, 8)),
         "--shards", "64",

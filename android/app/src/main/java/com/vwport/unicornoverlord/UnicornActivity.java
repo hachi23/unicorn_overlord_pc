@@ -9,6 +9,8 @@ import org.libsdl.app.SDLActivity;
 
 public class UnicornActivity extends SDLActivity {
     private static volatile UnicornActivity sInstance;
+    private static volatile int sLogFd = -1;
+    private static volatile String sLogDir = "";
 
     @Override
     protected String[] getLibraries() {
@@ -20,6 +22,17 @@ public class UnicornActivity extends SDLActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        LogStore.installCrashHandler(this, LogStore.GAME_LOG, "Game");
+        String[] paths = getIntent() != null ? getIntent().getStringArrayExtra("paths") : null;
+        if (paths == null || paths.length != 2 || paths[0] == null || paths[0].isEmpty()
+                || paths[1] == null || paths[1].isEmpty()) {
+            LogStore.appendLauncher(this, "UnicornActivity started without launch paths; returning to launcher.");
+            startActivity(new Intent(this, PackageActivity.class));
+            finish();
+            return;
+        }
+        sLogDir = LogStore.publicDirectoryPath();
+        sLogFd = LogStore.openGameLogFd(this, paths[0], paths[1]);
         // The game runs in a separate process from the installer.
         java.io.File root = getExternalFilesDir(null);
         java.io.File dlc = new java.io.File(root != null ? root : getFilesDir(), "dlc");
@@ -35,8 +48,9 @@ public class UnicornActivity extends SDLActivity {
         }
         try {
             android.system.Os.setenv("VW_ADDCONT", String.join(",", labels), true);
+            android.system.Os.setenv("VW_LOG_DIR", sLogDir, true);
         } catch (android.system.ErrnoException e) {
-            android.util.Log.e("UnicornLauncher", "Cannot load DLC", e);
+            android.util.Log.e("UnicornLauncher", "Cannot set launch env", e);
         }
         sInstance = this;
         super.onCreate(savedInstanceState);
@@ -44,8 +58,36 @@ public class UnicornActivity extends SDLActivity {
         applyImmersiveMode();
     }
 
+    // Called once from native SDL_main to take ownership of the Downloads/UnicornOverlord/last_run.log fd.
+    public static int takeLogFd() {
+        int fd = sLogFd;
+        sLogFd = -1;
+        return fd;
+    }
+
+    public static String getLogDirPath() {
+        return sLogDir != null ? sLogDir : "";
+    }
+
+    // The guest and the presenter run independently of SDL's event pump.
+    private static native void setGameVisible(boolean visible);
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        if (!mBrokenLibraries) setGameVisible(true);
+    }
+
+    @Override
+    protected void onStop() {
+        if (!mBrokenLibraries) setGameVisible(false);
+        super.onStop();
+    }
+
     @Override
     protected void onDestroy() {
+        // SDL joins its main thread during shutdown.
+        if (!mBrokenLibraries) setGameVisible(true);
         if (sInstance == this) {
             sInstance = null;
         }

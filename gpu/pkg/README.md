@@ -43,3 +43,16 @@ Run the Java checks against local fixtures, including simulated damage to V2 and
 javac -d out/pkg-host android/app/src/main/java/com/vwport/unicornoverlord/PackageCheck.java tests/android/PackageCheckTest.java
 java -cp out/pkg-host com.vwport.unicornoverlord.PackageCheckTest /path/to/fixtures/*.pkg
 ```
+
+## Restart and driver tests
+
+A new install stays in a marked staging directory while verification runs. The atomic replacement of `user/game_dir.txt` selects the new game. After an interruption, launch again to discard partial copies or finish retiring the previous managed install after re-verification. A partial transfer requires reselecting the source.
+
+Run these host tests with a Turnip ZIP and its corresponding uncompressed library. They use temporary directories and leave the input files untouched.
+
+```bash
+java_src=android/app/src/main/java/com/vwport/unicornoverlord
+javac -d out/pkg-host "$java_src"/{BuildStore,InstallStore,DriverStore}.java tests/android/{InstallStoreTest,DriverStoreTest}.java
+java -ea -cp out/pkg-host com.vwport.unicornoverlord.InstallStoreTest
+java -ea -cp out/pkg-host com.vwport.unicornoverlord.DriverStoreTest /path/to/turnip.zip /path/to/vulkan.ad07xx.so
+```

@@ -941,8 +941,8 @@ def import_switch_saves(data, source=None):
             return 0
         user = Path(os.environ.get('VW_USER_DIR', data / 'user'))
         try:
-            switch_save.import_all(source, user)
-        except ValueError as error:
+            switch_save.import_all(source, user, eboot=data / 'out' / 'eboot.elf')
+        except (ValueError, OSError) as error:
             messagebox.showerror(title, str(error), parent=root)
             return 1
         messagebox.showinfo(title, 'Done. They are in Load Game.', parent=root)
