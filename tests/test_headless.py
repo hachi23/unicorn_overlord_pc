@@ -1,0 +1,221 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+from contextlib import ExitStack
+import importlib.util
+import os
+import signal
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+from tools.native import headless
+
+
+@unittest.skipUnless(sys.platform == 'linux', 'Linux process groups and Wayland')
+class HeadlessTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.artifacts = self.root / 'logs'
+        self.user = self.root / 'user'
+        (self.user / 'savedata').mkdir(parents=True)
+        (self.user / 'savedata/slot').write_text('original')
+        (self.user / 'private').touch()
+        self.children = []
+        self.program = 'import time; time.sleep(30)'
+        popen = subprocess.Popen
+
+        def launch(command, **kwargs):
+            env = kwargs['env']
+            self.assertNotIn('DISPLAY', env)
+            self.assertNotIn('VK_ICD_FILENAMES', env)
+            if command[0] == 'dbus-run-session':
+                self.assertIn('kwin_wayland', command)
+                program = """import os, time
+from pathlib import Path
+(Path(os.environ["XDG_RUNTIME_DIR"]) / "uo-display").touch()
+time.sleep(30)"""
+            else:
+                self.assertEqual(command[0], sys.executable)
+                self.assertEqual(Path(command[1]), Path(__file__).resolve().parents[1] / 'run.py')
+                self.env = env
+                if self.program is None:
+                    raise OSError("launch failed")
+                program = self.program
+            child = popen([sys.executable, '-uc', program], **kwargs)
+            self.children.append(child)
+            return child
+
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.dict(os.environ, DISPLAY=':1', VK_ICD_FILENAMES='fake'))
+        # Sandboxed test hosts may prohibit binding Unix sockets.
+        stack.enter_context(patch.object(Path, 'is_socket', Path.is_file))
+        stack.enter_context(patch('subprocess.Popen', side_effect=launch))
+
+    def runner(self, timeout=3):
+        return headless.Game(self.root, self.user, self.artifacts, timeout)
+
+    @unittest.skipUnless(importlib.util.find_spec('PIL'), 'Frame decoding requires Pillow')
+    def test_isolated_run_and_presented_frames(self):
+        self.program = """import os, time
+from pathlib import Path
+dump = Path(os.environ['VW_DUMP_DIR'])
+trigger = Path(os.environ['VW_FRAME_DUMP_TRIGGER'])
+pad = Path(os.environ['VW_PAD_FILE'])
+(dump / 'output_000_1x1.raw').write_bytes(bytes(4))
+print('ready')
+for i in (1, 2):
+    while not trigger.exists():
+        if pad.exists() and pad.read_text().strip() == 'l2 r3':
+            print('combo')
+        time.sleep(.005)
+    trigger.unlink()
+    (dump / 'guest_001_1x1.raw').write_bytes(bytes(4))
+    with (dump / f'output_{i:03}_1x1.raw').open('wb') as f:
+        f.write(bytes([i, 2]))
+        f.flush()
+        time.sleep(.05)
+        f.write(bytes([3, 0]))
+print('Window closed by user')"""
+        with self.runner() as g:
+            env = self.env
+            user = Path(env['VW_USER_DIR'])
+            self.assertEqual(list(user.iterdir()), [user / 'savedata'])
+            slot = user / 'savedata/slot'
+            self.assertEqual(slot.read_text(), 'original')
+            slot.write_text('changed')
+            self.assertEqual(env['WAYLAND_DISPLAY'], 'uo-display')
+            self.assertEqual(env['SDL_VIDEO_DRIVER'], 'wayland')
+            self.assertIn('fps_limit=30', (Path(env['VW_DATA_DIR']) / 'vw.ini').read_text())
+            while 'ready' not in g.log():
+                time.sleep(min(.01, g.remaining()))
+            g.press('l2 r3')
+            self.assertFalse(Path(env['VW_PAD_FILE']).read_text().strip())
+            for i in (1, 2):
+                image = g.frame()
+                self.assertFalse((g.dumps / f'output_{i:03}_1x1.raw').exists())
+                self.assertEqual(image.mode, 'RGB')
+                self.assertEqual(image.getpixel((0, 0)), (3, 2, i))
+            g.wait_exit()
+        self.assertFalse(user.exists())
+        self.assertEqual((self.user / 'savedata/slot').read_text(), 'original')
+        self.assertIn('combo', (self.artifacts / 'game.log').read_text())
+        self.assertTrue((self.artifacts / 'kwin.log').exists())
+        self.assertTrue(all(p.poll() is not None for p in self.children))
+
+    def test_exit_requires_marker_and_success(self):
+        for code, message in [(0, 'quit'), (1, 'Window closed by user')]:
+            with self.subTest(code=code):
+                self.artifacts = self.root / str(code)
+                self.program = f'print({message!r}); exit({code})'
+                with self.runner() as g:
+                    with self.assertRaises(RuntimeError):
+                        g.wait_exit()
+
+    def test_deadline_releases_pad_and_cleans_up(self):
+        with self.assertRaises(TimeoutError):
+            with self.runner(.5) as g:
+                try:
+                    g.press('cross', seconds=10)
+                finally:
+                    self.assertFalse(Path(self.env['VW_PAD_FILE']).read_text().strip())
+                    with self.assertRaises(TimeoutError):
+                        g.remaining()
+        self.assertEqual(len(self.children), 2)
+        self.assertTrue(all(p.poll() is not None for p in self.children))
+
+    def test_rejects_linked_save_before_launch(self):
+        (self.user / 'savedata/link').symlink_to(self.user / 'private')
+        with self.assertRaises(ValueError):
+            with self.runner():
+                self.fail()
+        self.assertFalse(self.children)
+
+    def test_failed_game_launch_stops_compositor_and_removes_data(self):
+        self.program = None
+        with self.assertRaisesRegex(OSError, 'launch failed'):
+            with headless.Game(self.root, None, self.artifacts, 3):
+                self.fail()
+        self.assertEqual(len(self.children), 1)
+        self.assertIsNotNone(self.children[0].poll())
+        self.assertFalse(Path(self.env['HOME']).exists())
+        self.assertTrue((self.artifacts / 'kwin.log').exists())
+
+    def test_missing_savedata(self):
+        with self.assertRaisesRegex(ValueError, 'savedata'):
+            with headless.Game(self.root, self.root, self.artifacts, 3):
+                self.fail()
+        self.assertFalse(self.children)
+
+    def test_atomic_press_and_interrupted_release(self):
+        with self.runner() as g, g.pad.open() as before:
+            def interrupt(seconds):
+                self.pressed = g.pad.open()
+                self.addCleanup(self.pressed.close)
+                raise KeyboardInterrupt
+
+            with patch('time.sleep', interrupt), self.assertRaises(KeyboardInterrupt):
+                g.press('cross')
+            self.assertEqual(before.read(), '')
+            self.assertEqual(self.pressed.read(), 'cross')
+            self.assertEqual(g.pad.read_text(), '')
+
+    @unittest.skipUnless(importlib.util.find_spec('PIL'), 'Frame decoding requires Pillow')
+    def test_frame_timeout_with_live_game(self):
+        with self.runner() as g:
+            with self.assertRaisesRegex(TimeoutError, 'frame'):
+                g.frame(timeout=.03)
+            self.assertIsNone(g.process.poll())
+            self.assertGreater(g.remaining(), 1)
+
+    @unittest.skipUnless(importlib.util.find_spec('PIL'), 'Frame decoding requires Pillow')
+    def test_frame_read_crosses_deadline(self):
+        with self.runner() as g:
+            path = g.dumps / 'output_001_1x1.raw'
+            def read():
+                time.sleep(.06)
+                return bytes(4)
+
+            with patch.object(Path, 'touch', lambda _: path.write_bytes(bytes(4))), \
+                    patch.object(Path, 'read_bytes', side_effect=read), \
+                    self.assertRaisesRegex(TimeoutError, 'frame'):
+                g.frame(timeout=.04)
+            self.assertFalse(path.exists())
+
+    def test_interrupt_after_launcher_exit_stops_child(self):
+        self.program = """import os, signal, time
+if os.fork() == 0:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    print(os.getpid())
+    time.sleep(30)"""
+        with self.assertRaises(KeyboardInterrupt):
+            with self.runner() as g:
+                g.process.wait(timeout=g.remaining())
+                while not g.log().strip():
+                    time.sleep(min(.01, g.remaining()))
+                stat = Path(f'/proc/{int(g.log())}/stat')
+                raise KeyboardInterrupt
+        self.assertFalse(g.pad.parent.exists())
+        self.assertIsNotNone(g.kwin.poll())
+        end = time.monotonic() + 1
+        while stat.exists():
+            try:
+                if stat.read_text().split()[2] == 'Z':
+                    break
+            except FileNotFoundError:
+                break
+            self.assertLess(time.monotonic(), end)
+            time.sleep(.01)
+
+    def test_interrupted_stop_still_kills_group_and_reaps_launcher(self):
+        with self.runner() as g:
+            with patch.object(g.process, 'wait', side_effect=[KeyboardInterrupt, 0]) as wait, \
+                    patch('os.killpg') as kill, self.assertRaises(KeyboardInterrupt):
+                headless._stop(g.process)
+            kill.assert_called_with(g.process.pid, signal.SIGKILL)
+            self.assertEqual(wait.call_count, 2)

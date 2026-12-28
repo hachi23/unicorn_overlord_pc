@@ -1,10 +1,38 @@
 # Renderer tools
 
 For working on the renderer ([docs/dev/NATIVE_RENDERER.md](../../docs/dev/NATIVE_RENDERER.md)).
-Linux, run from anywhere in the repository. The scripts that start the game need
+Linux, run from anywhere in the repository. The older shell scripts that start the game need
 `VW_GAME_DIR` (the game folder) and use `run_uo/` as the data folder; they kill a running game
 first (`pkill -x vwport`). Don't pipe their output into another command: the game inherits the
 pipe and the command never ends.
+
+## Headless battle replay on Linux
+
+Run this optional check from the repository root after building the native desktop executable. It needs Python 3.10+, Pillow, KWin with the virtual Wayland backend, `dbus-run-session`, Vulkan and your own English CUSA36381 v01.04 installation. The runner launches the real game on a private display at 720p with a 30 FPS cap. Audio and mods are disabled. Use a short temporary directory path with space for shaders and prepared game data.
+
+```bash
+python3 -m tools.native.gameplay "$VW_GAME_DIR" "$FIXTURES" "$RESULTS" --timeout 240
+```
+
+Choose a **new** results directory. Keep the fixtures and results outside the repository. The runner copies only `$FIXTURES/savedata` into temporary storage. It rejects linked save entries. Each run has its own pad input file, private home directory and process groups. It leaves other running games alone.
+
+### Reproducing this route
+
+Use a local copy of the early battle autosave with the objective **Defeat Hodrick**. The game must continue from slot 0, paused on Alain's unit, with the first enemy immediately to the right. The route assumes that two short pushes to the right on the left stick target that enemy and that the encounter ends in victory. Different saves need separate routes.
+
+Capture trusted full presenter frames with `VW_FRAME_DUMP_TRIGGER` and `VW_DUMP_DIR` during a manual run. Convert each raw file using `python3 tools/uo_raw2png.py INPUT.raw OUTPUT.png`. Save the following English 16:9 frames under `$FIXTURES/references/` using the listed names and a `.png` extension.
+
+| Files | Visible state |
+| --- | --- |
+| `start`, `continue` | Title prompt, then the highlighted Continue entry |
+| `paused`, `stage` | Initial battlefield, then Stage Menu with Unit Overview highlighted |
+| `unit`, `move`, `ordered` | Move command highlighted, destination selection, then paused map with destination marker |
+| `preview`, `combat`, `win` | Battle forecast, active combat with faction banners, then WIN |
+| `return`, `system`, `exit`, `confirm` | Paused map after victory, System submenu, Exit Game highlighted, then confirmation |
+
+The test compares UI regions across two consecutive presenter frames at each checkpoint. It also checks the slot mount, native renderer and normal exit. Review `report.json` for elapsed seconds at each milestone, `game.log` for frame statistics and `kwin.log` for compositor errors. A timeout can leave a `failed-*.png` with the last available frame. Captures and logs can contain private information. Never refresh reference images automatically after a failure.
+
+This route covers one encounter. It does not verify an entire campaign, save compatibility across machines, audio, physical display output or sustained performance. The standard Python suite uses synthetic inputs and needs no game files.
 
 ## Building and checking
 

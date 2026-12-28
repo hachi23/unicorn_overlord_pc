@@ -13,7 +13,7 @@ Desktop development starts from v1.9.2. Android pre32 builds on experimental pre
 | 6. Audio and accessibility | Battle-map mouse sensitivity, remapping, language and gameplay options | Fast-forward mixing, keyboard and mouse coverage, accessibility and localization |
 | 7. Modding | Profiles, dependency warnings and path conflict review | Version constraints, deeper merge analysis, tooling and Android parity |
 | 8. Launcher | Recovery, saves and graphics in the launch panel | Integrate standalone utilities, diagnostics and update rollback |
-| 9. Full-game verification | Build and regression checks | Complete campaign, DLC, endgame, clean upgrades and real hardware sign-off before v2.0 |
+| 9. Full-game verification | Build checks and [headless battle replay](../../tools/native/README.md#headless-battle-replay-on-linux) | Complete campaign, DLC, endgame, clean upgrades and real hardware sign-off before v2.0 |
 | 10. Future targets | Research only | Revisit experimental platforms after the core releases are stable |
 
 See the [preview guide](../PREVIEW.md), [known issues](../KNOWN_ISSUES.md) and [release procedure](../RELEASING.md).
