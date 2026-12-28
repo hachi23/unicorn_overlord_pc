@@ -157,6 +157,7 @@ class Pad:
             ('CloseGamepad', None, [ptr]),
             ('free', None, [ptr]),
             ('GetGamepadButton', flag, [ptr, num]),
+            ('RumbleGamepad', flag, [ptr, ct.c_uint16, ct.c_uint16, ct.c_uint32]),
             ('GetGamepadAxis', ct.c_int16, [ptr, num]),
             ('PumpEvents', None, []),
             ('FlushEvents', None, [ct.c_uint, ct.c_uint]),
@@ -211,6 +212,11 @@ class Pad:
             self.repeat = now + 0.12
             return next(iter(held & {'Up', 'Down', 'Left', 'Right'}), None)
 
+    def rumble(self, percent, duration):
+        strength = 65535 * percent // 100
+        return any(self.lib.SDL_RumbleGamepad(handle, strength, strength, duration)
+                   for handle in self.pads.values())
+
     def close(self):
         for handle in self.pads.values():
             self.lib.SDL_CloseGamepad(handle)
@@ -260,6 +266,21 @@ class Panel:
         self.tabs.append('Saves')
         self.pages.append([])
         self.refresh_saves()
+        self.tabs.append('Tools')
+        tools = [
+            ('mods', 'Mod Manager', {'0': 'Open'}),
+            ('switch', 'Switch saves', {'0': 'Import folder'}),
+            ('diagnostics', 'Diagnostics', {'0': 'Review log'}),
+            ('folder', 'Save location', {'0': 'Open folder'}),
+            ('feedback', 'Launcher vibration', {'0': 'Off', '10': 'Light', '25': 'Medium', '50': 'Strong'}),
+            ('test_pad', 'Controller test', {'0': 'Vibrate'}),
+        ]
+        self.pages.append(tools)
+        self.values.update({k: '0' for k, _, _ in tools})
+        self.feedback_path = self.data / 'launcher-input.ini'
+        self.values['feedback'] = graphics.read_ini(self.feedback_path).get('launcher_vibration', '0')
+        if self.values['feedback'] not in ('0', '10', '25', '50'):
+            self.values['feedback'] = '0'
         self.window = win = tk.Toplevel(root)
         win.title(title + ' — Launch options')
         win.configure(bg='#130f0c')
@@ -300,6 +321,8 @@ class Panel:
         if bool(self.pad.pads) != connected:
             self.draw()
         if key and self.window.focus_displayof() is not None and not self.window.grab_current():
+            if key in ('Up', 'Down', 'Left', 'Right', 'Prior', 'Next') and self.values['feedback'] != '0':
+                self.pad.rumble(int(self.values['feedback']), 35)
             self.key(key)
         if self.window.winfo_exists():
             self.poll_id = self.root.after(25, self.poll)
@@ -337,7 +360,9 @@ class Panel:
             return
         if k != 'execute':
             self.confirming = False
-        if k == 'execute':
+        if self.tabs[self.page] == 'Tools' and k != 'feedback':
+            self.tool_action(k)
+        elif k == 'execute':
             self.save_action()
         elif k == 'browse':
             from tkinter import filedialog
@@ -353,7 +378,12 @@ class Panel:
             keys = list(opts)
             v = self.values
             v[k] = keys[(keys.index(v[k]) + step) % len(keys)]
-            if k == 'preset':
+            if k == 'feedback':
+                try:
+                    graphics.write_keys(self.feedback_path, {'launcher_vibration': v[k]})
+                except OSError as exc:
+                    self.message = str(exc)[:130]
+            elif k == 'preset':
                 if v[k] == 'Custom':
                     v.update({name: self.original[name] for name in PRESET_KEYS})
                 else:
@@ -363,6 +393,33 @@ class Panel:
             elif k in PRESET_KEYS:
                 v['preset'] = 'Custom'
         self.draw()
+
+    def tool_action(self, key):
+        try:
+            if key == 'test_pad':
+                if self.pad and self.pad.rumble(int(self.values['feedback']) or 25, 180):
+                    self.message = 'Vibration sent.'
+                else:
+                    self.message = 'No connected controller accepted vibration.'
+            elif key == 'folder':
+                path = self.user / 'savedata'
+                if not path.is_dir():
+                    self.message = 'Start the game once to create the save folder.'
+                elif os.name == 'nt':
+                    os.startfile(path)
+                else:
+                    subprocess.Popen(['xdg-open', str(path)])
+            else:
+                flag = {'mods': '--mods', 'switch': '--import-switch-save', 'diagnostics': '--export-diagnostics'}[key]
+                args = [*self.command, flag]
+                if key == 'mods':
+                    args.append('--manage-only')
+                result = subprocess.run(args, env={**os.environ, 'PYINSTALLER_RESET_ENVIRONMENT': '1'})
+                if result.returncode:
+                    self.message = 'Tool exited with an error. Check the log.'
+                self.refresh_saves()
+        except (OSError, ValueError) as exc:
+            self.message = str(exc)[:130]
 
     def refresh_saves(self):
         import save_backup
@@ -379,7 +436,7 @@ class Panel:
             ('operation', 'Action', {
                 'backup': 'Back up all', 'restore': 'Restore all', 'copy': 'Duplicate',
                 'export': 'Export slot', 'import': 'Import slot', 'progress': 'Import + progress',
-                'repair': 'Repair import', 'salvage': 'Partial recovery', 'recover': 'Recover battle'}),
+                'repair': 'Repair import', 'salvage': 'Partial recovery', 'recover': 'Recover battle', 'delete': 'Delete manual'}),
             ('execute', 'Selected action', {'0': 'Run'}),
         ]
         self.pages[self.tabs.index('Saves')] = rows
@@ -398,7 +455,7 @@ class Panel:
         op = self.values['operation']
         source, dest = self.values['slot'], self.values['destination']
         snapshot = self.values['snapshot']
-        if op in ('copy', 'export', 'repair', 'salvage', 'recover') and source == '-':
+        if op in ('copy', 'export', 'repair', 'salvage', 'recover', 'delete') and source == '-':
             self.message = 'Select an existing save first.'
             return
         if op in ('copy', 'import', 'progress', 'recover') and dest == '-':
@@ -409,6 +466,7 @@ class Panel:
             return
         prompts = {
             'restore': f'Replace ALL saves with backup {snapshot}? A safety copy will be kept.',
+            'delete': f'Delete manual slot {source}? A full backup will be kept.',
             'salvage': f'Discard damaged gathering spots in slot {source}? A backup will be kept.',
             'repair': f'Repair Switch import {source} in place? A backup will be kept.',
             'recover': f'Copy {source} to {dest} and restart the battle from the map? The original stays intact.',
@@ -416,6 +474,19 @@ class Panel:
             'import': f'Import into slot {dest} and keep local progress?',
             'progress': f'Import into slot {dest} with global progress? Existing progress is protected.',
         }
+        if op == 'salvage':
+            try:
+                data = bytearray(library.slot_file(self.user, int(source)).read_bytes())
+                library.validate(data)
+                switch_save.convert_spots(data, repair=True)
+            except switch_save.DamagedSpots as exc:
+                prompts[op] = str(exc).split('.')[0] + f'. Discard them in slot {source}?'
+            except (ValueError, OSError) as exc:
+                self.message = str(exc)[:120]
+                return
+            else:
+                self.message = 'No partial recovery needed. Choose Repair import.'
+                return
         if op in prompts and not self.confirming:
             self.confirming = True
             self.message = prompts[op] + ' Confirm again or press Back.'
@@ -425,6 +496,9 @@ class Panel:
             if op == 'backup':
                 made = save_backup.backup(self.user)
                 self.message = 'Backup created.' if made else 'No new save changes to back up.'
+            elif op == 'delete':
+                library.remove_slot(self.user, int(source))
+                self.message = f'Slot {source} deleted. Restore the backup to undo.'
             elif op == 'restore':
                 save_backup.restore(self.user, snapshot)
                 self.message = 'Backup restored.'
@@ -502,7 +576,7 @@ class Panel:
                     if key in ('Return', 'space')
                     else self.switch(self.page + (1 if key == 'Right' else -1))
                 )
-            if rows[i][0] in ('browse', 'install', 'execute') and key in ('Left', 'Right'):
+            if len(rows[i][2]) == 1 and key in ('Left', 'Right'):
                 return
             return self.change(i, -1 if key == 'Left' else 1)
         else:
@@ -613,7 +687,14 @@ class Panel:
                 width=460,
             )
         elif self.tabs[self.page] == 'Saves':
-            text(415, 366, 'Close the game before changing saves. Import, duplicate and recovery use an empty slot.',
+            if vals['slot'] != '-':
+                import save_library
+                try:
+                    details = save_library.describe(self.user, int(vals['slot']))
+                except OSError:
+                    details = 'Save file unavailable.'
+                text(415, 326, details, 15, ivory, width=455)
+            text(415, 372, 'Close the game before changing saves. Import, duplicate and recovery use an empty slot.',
                  15, muted, width=455)
         elif self.page == 1 and len(rows) < 7:
             text(
@@ -623,6 +704,10 @@ class Panel:
         if self.focus >= 0:
             key = rows[self.focus][0]
             help_text = HINT.get(key, 'Close Steam before adding a new shortcut.')
+            if self.tabs[self.page] == 'Tools':
+                help_text = 'Vibration applies to launcher navigation only. Test sends a short pulse even when off.'
+            if key in ('preset', 'safe'):
+                help_text = 'Safe launch uses temporary 720p settings at 30 FPS without mods or external patches.'
             if self.tabs[self.page] == 'Saves':
                 help_text = 'Choose a slot and action, then select Run. Back cancels a pending confirmation.'
             if key in self.locked:

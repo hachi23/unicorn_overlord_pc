@@ -3,6 +3,7 @@
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import struct
 import tempfile
 import zipfile
@@ -131,3 +132,58 @@ def copy_to_empty(user, destination, data, progress=None):
         if staged:
             staged.unlink(missing_ok=True)
     return target
+
+
+def remove_slot(user, slot):
+    """Remove a manual slot after snapshotting the whole save set."""
+    if not 1 <= slot < ss.SLOTS:
+        raise ValueError('Only manual slots can be deleted.')
+    target = slot_file(user, slot)
+    if target.is_symlink() or target.parent.is_symlink() or set(target.parent.iterdir()) != {target}:
+        raise ValueError('Unexpected slot contents. No changes made.')
+    data = target.read_bytes()
+    validate(data)
+    index = ss.title_dir(user) / 'GLOBALDATA' / GLOBAL
+    original = index.read_bytes()
+    offset = ss.TABLE + slot * ss.RECORD
+    if (len(original) != GLOBAL_SIZE or original[4:8] != b'UCSG'
+            or original[offset + 4:offset + 8] != ss.MAGIC or data[16] != slot):
+        raise ValueError('Slot and index disagree. No changes made.')
+    # Use an empty record from this installation, including its sentinel fields.
+    records = (original[i:i + ss.RECORD] for i in range(ss.TABLE, ss.TABLE + ss.SLOTS * ss.RECORD, ss.RECORD))
+    empty = next((r for r in records if r[4:8] == b'FNSD' and r[16] == 255), None)
+    if empty is None:
+        raise ValueError('No empty record to use as a template. No changes made.')
+    save_backup.backup(user)
+    staging = Path(tempfile.mkdtemp(dir=user, prefix='delete-'))
+    staged, previous = staging / GLOBAL, staging / 'previous'
+    committed = False
+    try:
+        staged.write_bytes(original[:offset] + empty + original[offset + ss.RECORD:])
+        if index.read_bytes() != original or target.read_bytes() != data:
+            raise ValueError('The save list changed. Close the game first.')
+        target.parent.rename(previous)
+        try:
+            staged.replace(index)
+            committed = True
+        except OSError:
+            previous.rename(target.parent)
+            raise
+    finally:
+        if committed or not previous.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+
+
+def describe(user, slot):
+    from datetime import datetime
+    path = slot_file(user, slot)
+    with path.open('rb') as f:
+        header = f.read(48)
+    if (len(header) < 48 or path.stat().st_size != ss.PS4_SIZE
+            or struct.unpack_from('<4sII', header, 4) != (ss.MAGIC, ss.VERSION, ss.PS4_SIZE)):
+        return 'Unrecognized header or size. Keep a separate backup.'
+    try:
+        date = datetime(*struct.unpack_from('<H5B', header, 20)).strftime('%Y-%m-%d %H:%M')
+    except ValueError:
+        date = 'Date unavailable'
+    return f'{date}  ·  Desktop format  ·  {ss.VERSION:06X}'

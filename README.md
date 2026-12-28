@@ -91,8 +91,8 @@ Settings are saved in `vw.ini`; **Restore Defaults** resets them too.
 ### Launch options
 
 Choose **Display** for resolution, aspect ratio, window settings, frame rate and VSync.
-**Image** controls Anime4K, FSR 1, sharpening, and the performance overlay. It includes a
-renderer selector when both renderers are installed. Press **Play** to save and start with
+**Image** controls Anime4K, FSR 1, sharpening, and the performance overlay.
+Press **Play** to save and start with
 these settings. Use `--play` to skip this panel on later launches.
 
 Use LB/RB or Q/E to switch tabs. Move up and down to select a setting and left or right

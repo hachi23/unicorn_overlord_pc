@@ -121,3 +121,40 @@ class SaveLibrary(unittest.TestCase):
             save_backup.backup(self.user)
         self.assertEqual(save_backup.list_backups(self.user), [])
         self.assertEqual(self.source.read_bytes(), self.save)
+
+    def test_manual_delete_and_restore(self):
+        g = bytearray(self.index.read_bytes())
+        g[ss.TABLE+4:ss.TABLE+8] = b'FNSD'
+        g[ss.TABLE+16] = 255
+        self.index.write_bytes(g)
+        with self.assertRaises(ValueError):
+            lib.remove_slot(self.user, 0)
+        replace = Path.replace
+        def fail(src, dst):
+            if dst == self.index:
+                raise OSError('busy')
+            return replace(src, dst)
+        with patch.object(Path, 'replace', fail), self.assertRaises(OSError):
+            lib.remove_slot(self.user, 7)
+        self.assertEqual(self.source.read_bytes(), self.save)
+        self.assertEqual(self.index.read_bytes(), g)
+        lib.remove_slot(self.user, 7)
+        self.assertFalse(self.source.parent.exists())
+        save_backup.restore(self.user, save_backup.list_backups(self.user)[0])
+        self.assertEqual(self.source.read_bytes(), self.save)
+        self.assertEqual(self.index.read_bytes(), g)
+
+    def test_controller_test_and_tools(self):
+        from unittest.mock import Mock
+        panel = launch_panel.Panel.__new__(launch_panel.Panel)
+        panel.command = ['launcher']
+        panel.values = dict(feedback='0')
+        panel.pad = Mock()
+        panel.tool_action('test_pad')
+        panel.pad.rumble.assert_called_once_with(25, 180)
+        panel.refresh_saves = Mock()
+        with patch('launch_panel.subprocess.run') as run:
+            run.return_value.returncode = 0
+            panel.tool_action('mods')
+            self.assertEqual(run.call_args.args[0], ['launcher', '--mods', '--manage-only'])
+            panel.refresh_saves.assert_called_once()

@@ -1120,7 +1120,7 @@ def main(key):
         launched = mod_manager.run_gui(
             mods_dir, config_path, game_dir=game_dir,
             title=f'{game_info["name"]} — Mod Manager',
-            on_launch=lambda: None,
+            on_launch=None if '--manage-only' in args else lambda: None,
         )
         if not launched:
             sys.exit(0)
