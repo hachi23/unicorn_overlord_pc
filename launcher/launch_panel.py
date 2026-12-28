@@ -231,6 +231,7 @@ class Pad:
 class Panel:
     def __init__(self, root, title, game, data, command, renderer=False, deck=False):
         import tkinter as tk
+        import shader_cache
 
         self.game, self.data, self.command, self.title = Path(game), Path(data), command, title
         self.renderer = renderer
@@ -278,7 +279,7 @@ class Panel:
             ('diagnostics', 'Diagnostics', {'0': 'Review log'}),
             ('folder', 'Save location', {'0': 'Open folder'}),
             ('feedback', 'Launcher vibration', {'0': 'Off', '10': 'Light', '25': 'Medium', '50': 'Strong'}),
-            ('cache', 'Shader cache', {'0': 'Review / clear'}),
+            ('cache', 'Shader cache', {'0': 'Review / clear' if shader_cache.can_clear() else 'Review only'}),
             ('test_pad', 'Controller test', {'0': 'Vibrate'}),
         ]
         self.pages.append(tools)
@@ -307,7 +308,7 @@ class Panel:
                 pass
         self.targets = []
         self.canvas.bind('<Button-1>', self.click)
-        win.bind('<KeyPress>', lambda ev: self.key(ev.keysym))
+        self.bind_keyboard(win)
         win.bind('<MouseWheel>', lambda ev: self.key('Down' if ev.delta < 0 else 'Up'))
         try:
             self.pad = Pad()
@@ -317,6 +318,35 @@ class Panel:
         self.root = root
         self.poll_id = root.after(80, self.poll)
         win.after_idle(win.focus_force)
+
+    def bind_keyboard(self, win):
+        released = {}
+
+        def press(event):
+            key = event.keysym
+            if key in ('Return', 'space'):
+                # X11 can synthesize a release immediately before each repeat.
+                last = released.get(key, event.time - 10)
+                released[key] = None
+                if last is None or (event.time - last) % (1 << 32) < 10:
+                    return
+            self.key(key)
+
+        def release(event):
+            if event.keysym in released:
+                released[event.keysym] = event.time
+
+        def focus_out(event):
+            released.clear()
+            if self.confirming:
+                self.confirming = False
+                self.cache_snapshot = None
+                self.message = ''
+                self.draw()
+
+        win.bind('<FocusOut>', focus_out)
+        win.bind('<KeyPress>', press)
+        win.bind('<KeyRelease>', release)
 
     def poll(self):
         self.poll_id = None
@@ -413,8 +443,13 @@ class Panel:
                     self.cache_snapshot = shader_cache.inventory(self.data, self.user)
                     if self.cache_snapshot:
                         size = sum(item[0] for item in self.cache_snapshot.values()) / (1024 * 1024)
+                        summary = f'{len(self.cache_snapshot)} files ({size:.2f} MiB)'
+                        if not shader_cache.can_clear():
+                            self.cache_snapshot = None
+                            self.message = f'Review only. {summary}. Safe clearing unavailable on this system.'
+                            return
                         self.confirming = True
-                        self.message = (f'Clear {len(self.cache_snapshot)} files ({size:.2f} MiB)? '
+                        self.message = (f'Clear {summary}? '
                                         'Close the game first. Confirm again to clear or Back to cancel.')
                     else:
                         self.message = 'No managed shader cache files found.'

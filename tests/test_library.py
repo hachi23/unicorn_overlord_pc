@@ -5,11 +5,12 @@ import struct
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
 
 import paths
 import graphics_options
+import shader_cache
 import save_backup
 import save_library as lib
 import switch_save as ss
@@ -106,7 +107,7 @@ class SaveLibrary(unittest.TestCase):
             panel.key('Return')
             self.assertTrue(lib.slot_file(self.user, 9).is_file())
 
-    def test_cache_review_cancel_change_and_clear(self):
+    def cache_panel(self):
         panel = launch_panel.Panel.__new__(launch_panel.Panel)
         panel.data, panel.user = self.user.parent, self.user
         panel.tabs, panel.pages = ['Tools'], [[('cache', 'Shader cache', {'0': 'Review / clear'})]]
@@ -117,7 +118,54 @@ class SaveLibrary(unittest.TestCase):
         cache = self.user / 'native_shaders' / 'pipelines.bin'
         cache.parent.mkdir()
         cache.write_bytes(b'original')
-        panel.key('Return')
+        return panel, cache
+
+    @patch.object(shader_cache, '_PINNED', False)
+    def test_cache_review_only(self):
+        panel, cache = self.cache_panel()
+        with patch.object(shader_cache, 'clear') as clear:
+            for _ in range(2):
+                panel.key('Return')
+                self.assertFalse(panel.confirming)
+                self.assertIn('Review only', panel.message)
+                self.assertIn('MiB', panel.message)
+            clear.assert_not_called()
+        self.assertTrue(cache.exists())
+
+    def test_focus_loss_cancels_confirmation_and_resets_held_keys(self):
+        panel, cache = self.cache_panel()
+        bindings = {}
+        panel.bind_keyboard(Mock(bind=bindings.__setitem__))
+        press = bindings['<KeyPress>']
+        with patch.object(shader_cache, '_PINNED', True), patch.object(
+                shader_cache, 'inventory', return_value={cache: (8,)}), patch.object(shader_cache, 'clear') as clear:
+            press(Mock(keysym='Return', time=100))
+            self.assertTrue(panel.confirming)
+            bindings['<FocusOut>'](Mock())
+            self.assertFalse(panel.confirming)
+            self.assertIsNone(panel.cache_snapshot)
+            self.assertEqual(panel.message, '')
+            # The release went to another window.
+            press(Mock(keysym='Return', time=500))
+            self.assertTrue(panel.confirming)
+            clear.assert_not_called()
+
+    @unittest.skipUnless(shader_cache._PINNED, 'requires pinned directories')
+    def test_cache_review_cancel_change_and_clear(self):
+        panel, cache = self.cache_panel()
+        window = Mock()
+        bindings = {}
+        window.bind.side_effect = bindings.__setitem__
+        panel.bind_keyboard(window)
+        enter = Mock(keysym='Return', time=100)
+        press, release = bindings['<KeyPress>'], bindings['<KeyRelease>']
+        press(enter)
+        enter.time = 500
+        press(enter)  # Repeated press without a release.
+        self.assertTrue(cache.exists())
+        release(enter)
+        press(enter)  # X11 auto-repeat sends a release/press pair.
+        self.assertTrue(cache.exists())
         self.assertTrue(panel.confirming)
         self.assertIn('MiB', panel.message)
         panel.key('Escape')
@@ -129,8 +177,11 @@ class SaveLibrary(unittest.TestCase):
         panel.key('Return')
         self.assertIn('changed', panel.message)
         self.assertTrue(cache.exists())
-        panel.key('Return')
-        panel.key('Return')
+        space = Mock(keysym='space', time=800)
+        press(space)
+        release(space)
+        space.time += 100
+        press(space)
         self.assertFalse(cache.exists())
         self.assertTrue(self.index.exists())
         panel.key('Return')

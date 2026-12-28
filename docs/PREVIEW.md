@@ -12,7 +12,7 @@ Choose a preset under **Image** and review the individual options before Play. O
 
 If graphics problems start after an update, try **Safe launch** first. It bypasses Vulkan pipeline data and warm-up history for that run. It can still use or regenerate converted shaders.
 
-To rebuild the cache, close any running game and choose **Tools → Shader cache → Review / clear**. Check the file count and size. Press Back to cancel or confirm again to clear. If the files change between checks, review them again. Expect a longer first launch and possible stutter as pipelines rebuild.
+On Windows and other platforms without safe directory-relative deletion, **Tools → Shader cache** reports usage only. On Linux, close any running game and choose **Tools → Shader cache → Review / clear**. Check the file count and size. Press Back to cancel or confirm again to clear. If the files change between checks, review them again. Expect a longer first launch and possible stutter as pipelines rebuild.
 
 The launcher checks generated files in the active user folder’s `native_shaders` directory and completed `out/shaders-*` generations in the data folder. It leaves saves, mods, settings, unrelated files and external shader directories alone. Clearing also removes the old `pipelines.bin` when present.
 

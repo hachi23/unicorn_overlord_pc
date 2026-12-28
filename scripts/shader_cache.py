@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Prepare desktop shaders and manage generated shader and pipeline files."""
 import hashlib
+import os
+from contextlib import ExitStack
 import re
 import shutil
 import stat
@@ -45,42 +47,104 @@ _GENERATED = re.compile(
 )
 
 
-def _entry(path, kind):
+_PINNED = (hasattr(os, 'O_NOFOLLOW') and hasattr(os, 'O_DIRECTORY')
+           and {os.open, os.stat, os.unlink, os.rmdir} <= os.supports_dir_fd
+           and os.listdir in os.supports_fd and os.stat in os.supports_follow_symlinks)
+_CHANGED = 'Cache changed. Close the game and review the cache again.'
+
+
+def _entry(path, kind, parent=None):
     try:
-        info = path.lstat()
+        info = os.stat(path if parent is None else path.name, dir_fd=parent, follow_symlinks=False)
     except FileNotFoundError:
         return None
     if kind(info.st_mode) and not getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         return info
 
 
+def can_clear():
+    return _PINNED
+
+
+def _scan(data, user, stack):
+    files, dirs = {}, {}
+
+    def directory(path):
+        if path in dirs:
+            return True
+        if '..' in path.parts:
+            raise ValueError('Unsafe cache path.')
+        if path.parent != path and not directory(path.parent):
+            return False
+        parent = dirs.get(path.parent)
+        info = _entry(path, stat.S_ISDIR, parent)
+        if not info:
+            return False
+        fd = None
+        if _PINNED:
+            fd = os.open(path if parent is None else path.name,
+                         os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            stack.callback(os.close, fd)
+            if not os.path.samestat(info, os.fstat(fd)):
+                raise ValueError(_CHANGED)
+        dirs[path] = fd
+        return True
+
+    def names(path):
+        return os.listdir(path if dirs[path] is None else dirs[path])
+
+    out = data / 'out'
+    folders = [(user / 'native_shaders', 'stamp')]
+    if directory(out):
+        folders.extend((out / name, 'ready') for name in names(out) if _GENERATION.fullmatch(name))
+    for folder, marker in folders:
+        if not directory(folder):
+            continue
+        fd = dirs[folder]
+        if marker == 'ready' and not _entry(folder / marker, stat.S_ISREG, fd):
+            continue
+        for name in names(folder):
+            if name == marker or _GENERATED.fullmatch(name):
+                path = folder / name
+                info = _entry(path, stat.S_ISREG, fd)
+                if info:
+                    files[path] = _signature(info)
+    return files, dirs
+
+
+def _signature(info):
+    return info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino
+
+
 def inventory(data, user):
     """Snapshot managed files only, without following symlinks or Windows junctions."""
-    files = {}
-    out = data / 'out'
-    folders = [(user / 'native_shaders', 'stamp')] if _entry(user, stat.S_ISDIR) else []
-    if _entry(out, stat.S_ISDIR):
-        folders.extend((p, 'ready') for p in out.iterdir() if _GENERATION.fullmatch(p.name))
-    for folder, marker in folders:
-        if not _entry(folder, stat.S_ISDIR):
-            continue
-        if marker == 'ready' and not _entry(folder / marker, stat.S_ISREG):
-            continue
-        for path in folder.iterdir():
-            if path.name == marker or _GENERATED.fullmatch(path.name):
-                info = _entry(path, stat.S_ISREG)
-                if info:
-                    files[path] = (info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino)
-    return files
+    with ExitStack() as stack:
+        return _scan(data, user, stack)[0]
 
 
 def clear(data, user, snapshot):
-    files = inventory(data, user)
-    if files != snapshot:
-        raise ValueError('Cache changed. Close the game and review the cache again.')
-    # Invalidate the generation before removing shaders, even if interrupted.
-    for path in sorted(files, key=lambda p: p.name not in ('ready', 'stamp')):
-        path.unlink()
-    for folder in {path.parent for path in files}:
-        if folder.parent == data / 'out' and not any(folder.iterdir()):
-            folder.rmdir()
+    if not can_clear():
+        raise ValueError('Review only. Safe cache clearing is unavailable on this system.')
+    with ExitStack() as stack:
+        files, dirs = _scan(data, user, stack)
+        if files != snapshot:
+            raise ValueError(_CHANGED)
+        # Removing a shader breaks complete(). Keep ready for retries until last.
+        def order(path):
+            return (path.name == 'ready', path.name != 'stamp', path.suffix != '.spv')
+
+        for path in sorted(files, key=order):
+            fd = dirs[path.parent]
+            info = _entry(path, stat.S_ISREG, fd)
+            if not info or _signature(info) != files[path]:
+                raise ValueError(_CHANGED)
+            os.unlink(path.name, dir_fd=fd)
+        for folder in (p.parent for p in files if p.name == 'ready'):
+            fd = dirs[folder]
+            parent = dirs[folder.parent]
+            if os.listdir(fd):
+                continue
+            current = _entry(folder, stat.S_ISDIR, parent)
+            if not current or not os.path.samestat(current, os.fstat(fd)):
+                raise ValueError(_CHANGED)
+            os.rmdir(folder.name, dir_fd=parent)

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 from paths import ROOT
 import hashlib
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -65,6 +66,11 @@ class ShaderCacheTest(unittest.TestCase):
                 path.write_bytes(b'keep')
             snapshot = shader_cache.inventory(data, native.parent)
             self.assertEqual(len(snapshot), 7)
+            if not shader_cache._PINNED:
+                with self.assertRaisesRegex(ValueError, 'Review only'):
+                    shader_cache.clear(data, native.parent, snapshot)
+                self.assertEqual(snapshot, shader_cache.inventory(data, native.parent))
+                return
             shader_cache.clear(data, native.parent, snapshot)
             self.assertFalse(ready.exists())
             for path in keep:
@@ -90,3 +96,79 @@ class ShaderCacheTest(unittest.TestCase):
             (data / 'native_shaders' / 'pipelines.bin').symlink_to(target)
             self.assertFalse(shader_cache.inventory(data, data))
             self.assertEqual(target.read_bytes(), b'keep')
+
+    @unittest.skipUnless(shader_cache._PINNED, 'requires directory descriptors')
+    def test_directory_swap_during_clear_cannot_redirect_delete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            native, outside = root / 'native_shaders', root / 'outside'
+            for folder in (native, outside):
+                folder.mkdir()
+                (folder / 'pipelines.bin').touch()
+            snapshot = shader_cache.inventory(root, root)
+            unlink = os.unlink
+
+            def swap(path, **kwargs):
+                native.rename(root / 'moved')
+                native.symlink_to(outside, target_is_directory=True)
+                unlink(path, **kwargs)
+
+            with patch('os.unlink', swap):
+                shader_cache.clear(root, root, snapshot)
+            self.assertTrue((outside / 'pipelines.bin').exists())
+            self.assertFalse((root / 'moved' / 'pipelines.bin').exists())
+
+    @unittest.skipUnless(shader_cache._PINNED, "requires pinned directories")
+    def test_interrupted_generation_can_be_reviewed_and_cleared_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / 'out' / ('shaders-' + 'a' * 16 + '-' + 'b' * 16 + '-ready123')
+            folder.mkdir(parents=True)
+            for name in ('ready', '546af9ea.spv', 'pipelines.bin'):
+                (folder / name).touch()
+            unlink = os.unlink
+
+            def interrupt(path, **kwargs):
+                unlink(path, **kwargs)
+                raise OSError('interrupted')
+
+            with patch('os.unlink', interrupt), self.assertRaisesRegex(OSError, 'interrupted'):
+                shader_cache.clear(root, root, shader_cache.inventory(root, root))
+            remaining = shader_cache.inventory(root, root)
+            self.assertTrue(remaining)
+            shader_cache.clear(root, root, remaining)
+            self.assertFalse(folder.exists())
+
+    @patch.object(shader_cache, '_PINNED', False)
+    def test_fallback_rejects_linked_ancestor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            user = root / 'real' / 'user'
+            cache = user / 'native_shaders' / 'pipelines.bin'
+            cache.parent.mkdir(parents=True)
+            cache.touch()
+            snapshot = shader_cache.inventory(root, user)
+            try:
+                (root / 'linked').symlink_to(user.parent, target_is_directory=True)
+            except OSError:
+                self.skipTest('symlinks unavailable')
+            linked = root / 'linked' / 'user'
+            self.assertFalse(shader_cache.inventory(root, linked))
+            with self.assertRaises(ValueError):
+                shader_cache.clear(root, linked, snapshot)
+            self.assertTrue(cache.exists())
+
+    @patch.object(shader_cache, '_PINNED', False)
+    def test_fallback_is_review_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / 'native_shaders' / 'pipelines.bin'
+            cache.parent.mkdir()
+            cache.touch()
+            snapshot = shader_cache.inventory(root, root)
+            self.assertIn(cache, snapshot)
+            with patch('os.unlink') as unlink, patch('os.rmdir') as rmdir:
+                with self.assertRaisesRegex(ValueError, 'Review only'):
+                    shader_cache.clear(root, root, snapshot)
+                unlink.assert_not_called()
+                rmdir.assert_not_called()
