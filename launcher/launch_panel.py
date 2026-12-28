@@ -44,6 +44,14 @@ DISPLAY = [
     ),
     ('vsync', 'VSync', OFF_ON),
 ]
+PRESETS = {
+    'Quality': ('native', '0', '0', '0', '1'),
+    'Performance': ('720p', '0', '0', '0', '0'),
+    'Balanced 40': ('720p', '40', '0', '0', '0'),
+    'Balanced 45': ('720p', '45', '0', '0', '0'),
+    'Battery': ('0.6', '30', '0', '0', '0'),
+}
+PRESET_KEYS = ('render_resolution', 'fps_limit', 'anime4k', 'fsr1', 'rcas')
 IMAGE = [
     ('anime4k', 'Anime4K', {'0': 'Off', '1': 'Fast', '2': 'Quality'}),
     ('fsr1', 'FSR 1 upscaling', OFF_ON),
@@ -66,6 +74,8 @@ HINT = {
     'fsr1': 'Enlarges a lower resolution image to fit the screen.',
     'show_fps': 'Show performance counters in the game.',
     'renderer': 'Choose which renderer to start.',
+    'preset': 'Apply a quality or power preset. Choose 40 at 120 Hz, 45 at 90 Hz, or Battery at 60 Hz.',
+    'safe': 'Launch once at 720p without mods, external patches or enhancements. Keeps your normal settings.',
 }
 
 
@@ -223,7 +233,11 @@ class Panel:
         self.focus = -1
         self.message = 'Last launch was unconfirmed. Previous settings restored.' if recovered else ''
         self.tabs = ['Display', 'Image']
-        self.pages = [DISPLAY, IMAGE + ([RENDERER] if renderer else [])]
+        self.pages = [DISPLAY, IMAGE + ([RENDERER] if renderer else []) + [
+            ('preset', 'Preset', {name: name for name in ('Custom', *PRESETS)}),
+            ('safe', 'Safe launch', OFF_ON),
+        ]]
+        self.values.update(preset='Custom', safe='0')
         self.accounts = steam_library.accounts() if sys.platform.startswith('linux') else []
         self.custom = self.data / 'artwork'
         if sys.platform.startswith('linux'):
@@ -243,6 +257,9 @@ class Panel:
         self.values.update(account='0', art='default', browse='0', install='0')
         if len(self.accounts) == 1:
             self.pages[2][0][2]['0'] = 'Local account'
+        self.tabs.append('Saves')
+        self.pages.append([])
+        self.refresh_saves()
         self.window = win = tk.Toplevel(root)
         win.title(title + ' — Launch options')
         win.configure(bg='#130f0c')
@@ -291,6 +308,10 @@ class Panel:
         self.window.destroy()
 
     def play(self):
+        if self.values['safe'] == '1':
+            self.result = 'safe'
+            self.window.destroy()
+            return
         try:
             save(self.path, {k: self.values[k] for k in self.original}, self.original, self.renderer)
         except OSError as exc:
@@ -301,6 +322,7 @@ class Panel:
         self.window.destroy()
 
     def switch(self, page):
+        self.confirming = False
         self.page = page % len(self.tabs)
         self.focus = 0
         self.message = ''
@@ -313,7 +335,11 @@ class Panel:
         if k in self.locked:
             self.draw()
             return
-        if k == 'browse':
+        if k != 'execute':
+            self.confirming = False
+        if k == 'execute':
+            self.save_action()
+        elif k == 'browse':
             from tkinter import filedialog
 
             selected = filedialog.askdirectory(parent=self.window, title='Choose Steam artwork folder')
@@ -327,7 +353,111 @@ class Panel:
             keys = list(opts)
             v = self.values
             v[k] = keys[(keys.index(v[k]) + step) % len(keys)]
+            if k == 'preset':
+                if v[k] == 'Custom':
+                    v.update({name: self.original[name] for name in PRESET_KEYS})
+                else:
+                    for name, setting in zip(PRESET_KEYS, PRESETS[v[k]]):
+                        if name not in self.locked:
+                            v[name] = setting
+            elif k in PRESET_KEYS:
+                v['preset'] = 'Custom'
         self.draw()
+
+    def refresh_saves(self):
+        import save_backup
+        import save_library
+        self.user = Path(os.environ.get('VW_USER_DIR', self.data / 'user'))
+        slots = save_library.slots(self.user) or {'-': 'No saves'}
+        backups = {name: name for name in save_backup.list_backups(self.user)} or {'-': 'No backups'}
+        free = {str(n): f'{n:02}' for n in range(1, 100)
+                if not save_library.slot_file(self.user, n).parent.exists()} or {'-': 'Full'}
+        rows = [
+            ('slot', 'Source slot', slots),
+            ('destination', 'Empty destination', free),
+            ('snapshot', 'Backup', backups),
+            ('operation', 'Action', {
+                'backup': 'Back up all', 'restore': 'Restore all', 'copy': 'Duplicate',
+                'export': 'Export slot', 'import': 'Import slot', 'progress': 'Import + progress',
+                'repair': 'Repair import', 'salvage': 'Partial recovery', 'recover': 'Recover battle'}),
+            ('execute', 'Selected action', {'0': 'Run'}),
+        ]
+        self.pages[self.tabs.index('Saves')] = rows
+        for key, _, choices in rows:
+            if self.values.get(key) not in choices:
+                self.values[key] = next(iter(choices))
+        self.confirming = False
+
+    def save_action(self):
+        from tkinter import filedialog
+        import save_backup
+        import save_library as library
+        import switch_save
+        import zipfile
+
+        op = self.values['operation']
+        source, dest = self.values['slot'], self.values['destination']
+        snapshot = self.values['snapshot']
+        if op in ('copy', 'export', 'repair', 'salvage', 'recover') and source == '-':
+            self.message = 'Select an existing save first.'
+            return
+        if op in ('copy', 'import', 'progress', 'recover') and dest == '-':
+            self.message = 'No empty manual slots available.'
+            return
+        if op == 'restore' and snapshot == '-':
+            self.message = 'No backups available.'
+            return
+        prompts = {
+            'restore': f'Replace ALL saves with backup {snapshot}? A safety copy will be kept.',
+            'salvage': f'Discard damaged gathering spots in slot {source}? A backup will be kept.',
+            'repair': f'Repair Switch import {source} in place? A backup will be kept.',
+            'recover': f'Copy {source} to {dest} and restart the battle from the map? The original stays intact.',
+            'copy': f'Duplicate slot {source} into slot {dest}?',
+            'import': f'Import into slot {dest} and keep local progress?',
+            'progress': f'Import into slot {dest} with global progress? Existing progress is protected.',
+        }
+        if op in prompts and not self.confirming:
+            self.confirming = True
+            self.message = prompts[op] + ' Confirm again or press Back.'
+            return
+        self.confirming = False
+        try:
+            if op == 'backup':
+                made = save_backup.backup(self.user)
+                self.message = 'Backup created.' if made else 'No new save changes to back up.'
+            elif op == 'restore':
+                save_backup.restore(self.user, snapshot)
+                self.message = 'Backup restored.'
+            elif op in ('repair', 'salvage'):
+                count = switch_save.repair(self.user, int(source), self.data / 'out/eboot.elf',
+                                           game_dir=self.game, allow_partial=op == 'salvage')
+                self.message = f'Updated {count} records in slot {source}.'
+            elif op == 'recover':
+                switch_save.recover_stage(self.user, int(source), int(dest), self.data / 'out/eboot.elf',
+                                          game_dir=self.game)
+                self.message = f'Load slot {dest} and restart the battle from the map.'
+            elif op == 'export':
+                path = filedialog.asksaveasfilename(parent=self.window, defaultextension='.uosave',
+                                                    initialfile=f'Slot-{source}.uosave')
+                if path:
+                    library.export_slot(self.user, int(source), path)
+                    self.message = 'Save exported.'
+            else:
+                progress = None
+                if op == 'copy':
+                    content = library.slot_file(self.user, int(source)).read_bytes()
+                else:
+                    path = filedialog.askopenfilename(parent=self.window, filetypes=[('Save archive', '*.uosave')])
+                    if not path:
+                        return
+                    content, progress = library.read_archive(path)
+                library.copy_to_empty(self.user, int(dest), content, progress if op == 'progress' else None)
+                self.message = f'Slot {dest} created.'
+            self.refresh_saves()
+        except switch_save.DamagedSpots as exc:
+            self.message = str(exc).split('.')[0] + '. Reimport or choose Partial recovery.'
+        except (OSError, ValueError, zipfile.BadZipFile, RuntimeError) as exc:
+            self.message = str(exc)[:135]
 
     def install(self):
         if not self.accounts:
@@ -350,6 +480,9 @@ class Panel:
     def key(self, key):
         rows = self.pages[self.page]
         i = self.focus
+        if key not in ('Return', 'space') and self.confirming:
+            self.confirming = False
+            self.message = ''
         if key in ('Escape', 'b'):
             if i == -1:
                 return self.cancel()
@@ -369,7 +502,7 @@ class Panel:
                     if key in ('Return', 'space')
                     else self.switch(self.page + (1 if key == 'Right' else -1))
                 )
-            if rows[i][0] in ('browse', 'install') and key in ('Left', 'Right'):
+            if rows[i][0] in ('browse', 'install', 'execute') and key in ('Left', 'Right'):
                 return
             return self.change(i, -1 if key == 'Left' else 1)
         else:
@@ -469,7 +602,7 @@ class Panel:
                 target(695, y - 20, 900, y + 20, lambda i=i: self.change(i, 1))
             else:
                 target(400, y - 20, 900, y + 20, lambda i=i: self.change(i, 1))
-        if self.page == 2:
+        if self.tabs[self.page] == 'Steam':
             text(415, 310, 'Library artwork', 19, bright, family='Noto Serif', weight='bold')
             text(
                 415,
@@ -479,7 +612,10 @@ class Panel:
                 muted,
                 width=460,
             )
-        elif self.page == 1:
+        elif self.tabs[self.page] == 'Saves':
+            text(415, 366, 'Close the game before changing saves. Import, duplicate and recovery use an empty slot.',
+                 15, muted, width=455)
+        elif self.page == 1 and len(rows) < 7:
             text(
                 415, 392, 'FSR 1 applies when the render size is smaller than the window.', 15, muted, width=455
             )
@@ -487,6 +623,8 @@ class Panel:
         if self.focus >= 0:
             key = rows[self.focus][0]
             help_text = HINT.get(key, 'Close Steam before adding a new shortcut.')
+            if self.tabs[self.page] == 'Saves':
+                help_text = 'Choose a slot and action, then select Run. Back cancels a pending confirmation.'
             if key in self.locked:
                 help_text = f'Set by {self.locked[key][0]}. Remove this launch option to change it here.'
         box(403, 412, 897, 413, '#665239')

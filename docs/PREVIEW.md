@@ -1,0 +1,24 @@
+# Desktop development preview
+
+These changes follow v1.9.2. Close the game before editing any saves. Keep a separate copy of the entire user folder when moving between versions.
+
+## Launch recovery and performance
+
+Select **Image → Safe launch** or use `--safe-mode`. The launcher offers this after two unsuccessful exits. It uses a temporary 720p, 30 FPS configuration, bypasses the native pipeline cache and disables mods and external patches. Launch normally to use your existing configuration again. Safe launch still uses your real saves.
+
+Choose a preset under **Image** and review the individual options before Play. On Steam Deck try the 40 FPS preset at 40 or 80 Hz, 45 FPS at 90 Hz, or Battery at 30 FPS. Open the controller overlay with R3 + L2. Hardware and driver overrides may lock individual options.
+
+## Saves
+
+Select a source, an empty destination if needed, and an action. Choose **Run**. Confirm the displayed operation or press Back to cancel.
+
+- **Back up all** snapshots changed saves. The ten most recent snapshots are retained. **Restore all** replaces the full set after copying your current saves.
+- **Duplicate** keeps the original. **Export slot** creates a .uosave archive containing one desktop slot and its shared progress block. Treat it as private. **Import slot** keeps local progress. **Import + progress** refuses to replace different global progress. Start the game once to initialize the destination index. Choose an empty slot from 1 to 99.
+- **Repair import** updates an existing converted Switch save. If gathering spots are damaged, prefer reimporting the original. **Partial recovery** discards damaged spots after confirmation and backs up the old slot.
+- **Recover battle** creates a separate map slot for supported imported battle saves. Load the new slot to restart the battle. The original remains available. Direct mid-battle resume may still fail.
+
+## Mod profiles
+
+Open the Mod Manager with `--mods`. Save a .uomods file to record folder order and enabled states. Profiles contain no mod files. Loading refuses missing folders and disables newly installed mods absent from the profile. **Check conflicts** compares enabled PC paths and matching entries in like-named CPKs. Later mods usually win. Review overlaps before playing. The check cannot predict every interaction between scripts or merged data.
+
+Authors can add optional arrays of folder names to mod.json. For example, `{"requires":["Base"],"conflicts":["Alternative"]}` warns if Base is absent or loads later, or if Alternative is enabled.

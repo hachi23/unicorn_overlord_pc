@@ -5,28 +5,19 @@
 
 A native Linux and Windows port of the PlayStation 4 version of **Unicorn Overlord**.
 
-## ⚠️ Graphics problems? Switch to shadPS4.
+## Platform support
 
-### In the game: Insert (or R3+L2) > Performance > Renderer > shadPS4 > Apply and restart.
+| Platform | Package | Status |
+|---|---|---|
+| Windows x64 | [ZIP](https://github.com/hachi23/unicorn_overlord_pc/releases/latest/download/Unicorn-Overlord-PC-windows.zip) | Native Vulkan |
+| Linux x64 and Steam Deck | [AppImage](https://github.com/hachi23/unicorn_overlord_pc/releases/latest/download/Unicorn-Overlord-x86_64.AppImage) | Controller-friendly launcher and in-game overlay |
+| Android ARM64 | [Experimental pre31 APK](https://github.com/hachi23/unicorn_overlord_pc/releases/download/android-experimental-pre31/UnicornOverlord-Experimental-pre31-arm64-Adreno.apk) | Snapdragon Adreno, Android 12+, Vulkan 1.3. Read the [installation guide](https://github.com/hachi23/unicorn_overlord_pc/releases/download/android-experimental-pre31/ANDROID_EXPERIMENTAL.md) first. |
 
-If an older shadPS4-only installation reports no updates, download the standard desktop
-package from the [latest release](https://github.com/hachi23/unicorn_overlord_pc/releases/latest).
-Back up your `data/` folder before migrating. The v1.8.0 desktop package includes both renderers.
+The current desktop releases support native Vulkan only. [Report graphics problems](https://github.com/hachi23/unicorn_overlord_pc/issues) with a log, driver and reproduction steps. If you need the legacy shadPS4 renderer, back up your data and use [v1.8.0](https://github.com/hachi23/unicorn_overlord_pc/releases/tag/v1.8.0) in a separate folder.
 
-The native renderer (the default since v1.6.0) is faster but experimental. shadPS4 is the
-renderer of v1.5.2 and earlier: slower, but longer tested. Since v1.6.1 the game asks which one
-to use on its first start ([details](#switching-the-renderer)).
+The maintainer observed 60 FPS, 50–60% GPU use and about three hours of battery life on Steam Deck. Results depend on settings and workload. Full campaign coverage is still pending.
 
-> **No longer developed.** Older builds are on the
-> [releases page](https://github.com/hachi23/unicorn_overlord_pc/releases).
-> The source is GPL-2.0-or-later: you are welcome to fork it and change it however you like.
-
-| Dump | State |
-|---|---|
-| CUSA36381 (Asia), app 01.04 (base game with the 1.04 update; Japanese, Chinese or, with the fan English patch, English text), or the Hong Kong 1.05 package | Prologue, chapter 1 and its first battle played; saving and loading work; every system function the game imports is implemented |
-
-> **Not finished.** The game has not been played to the end on the port. It holds 60 FPS on an
-> RX 560X with the native renderer. See [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md).
+[Known issues](docs/KNOWN_ISSUES.md) · [Development preview guide](docs/PREVIEW.md) · [Roadmap](docs/dev/ROADMAP.md)
 
 ### What it is
 
@@ -57,17 +48,6 @@ Only the dump listed above is supported.
 
 Download [the latest release](https://github.com/hachi23/unicorn_overlord_pc/releases/latest):
 `Unicorn-Overlord-x86_64.AppImage` (Linux) or `Unicorn-Overlord-PC-windows.zip` (Windows).
-It has both renderers, and you can [switch between them](#switching-the-renderer) in the game:
-
-| Renderer | What it is |
-|---|---|
-| Native (default) | The port's own renderer ([experimental](#renderer-experimental)), faster |
-| shadPS4 | The emulated PS4 GPU of v1.5.2 and earlier, slower but longer tested |
-
-The shadPS4 renderer is built from the
-[`shadps4-edition`](https://github.com/hachi23/unicorn_overlord_pc/tree/shadps4-edition) branch.
-The [v1.8.0 release](https://github.com/hachi23/unicorn_overlord_pc/releases/tag/v1.8.0)
-omits the separate shadPS4-only binaries that older updaters look for.
 
 - **Linux:** make the `.AppImage` executable (`chmod +x`) and run it. It keeps its `data/`
   folder next to the `.AppImage`.
@@ -85,9 +65,6 @@ The release also has checksums, the source and matching debug symbols. See
     integers, subgroup ballot/vote and push descriptors (AMD, NVIDIA and Intel GPUs of the last
     years with a current driver). If one is missing, the game stops at start and the log names
     it (`Native: <GPU> has no ...`).
-  - **shadPS4 renderer:** it needs sparse buffers (`sparseBinding`, `sparseResidencyBuffer`). AMD
-    and NVIDIA have them. On Linux, Intel integrated graphics older than Gen12 (UHD 620 and
-    similar) lack them.
 - Your own dump of the game with the 1.04 update merged in (or the Hong Kong 1.05 package), as a folder containing `eboot.bin`,
   `sce_module`, `sce_sys` and the `.CPK` files (about 7 GB).
 
@@ -148,8 +125,7 @@ Overworld Menu (with the game's Yes/No question). The menu has five tabs.
   frame, measured on an RX 560X-class GPU at 1080p: Fast 3.3 ms, Quality 7.5 ms (a frame at 60 FPS
   has 16.7 ms), so Quality is meant for a stronger GPU.
 - **Performance:** **FPS limit** (Off, 50, 45, 40 or 30: less GPU work, heat and battery use;
-  the game keeps its normal speed; on a 60 Hz screen 30 is the smoothest), render resolution and,
-  on the shadPS4 renderer, frames queued and shader compilation.
+  the game keeps its normal speed; on a 60 Hz screen 30 is the smoothest), and render resolution.
 - **Extras** includes the performance overlay, language choice, **Unlock True Zenoiran difficulty**
   (offers True Zenoiran at the New Game difficulty prompt after Palevia Harbor without needing a
   cleared save; `unlock_true_zenoiran=1` in `vw.ini` or `VW_UNLOCK_TRUE_ZENOIRAN=1`), and update checks.
@@ -260,27 +236,7 @@ game is shipped with the port. Every display option works with it: render resolu
 ratio, FSR 1, sharpening and Anime4K, and so do the text languages, the English patch, mods and
 patches. The menu shows **Renderer: Native (experimental)** under About.
 
-**It is experimental.** It was compared picture by picture with v1.5.2 through the prologue and
-chapter 1 (story scenes, the battle map, menus, saving and loading, the English patch, French
-from the Switch text, 21:9 and 32:9, the Hong Kong 1.05 package) on AMD GPUs on Linux. Windows,
-NVIDIA and Intel GPUs, the Steam Deck and later chapters have not been checked by the developer.
-The port is no longer developed. If something is missing or looks wrong,
-[switch to the shadPS4 renderer](#switching-the-renderer). For anyone forking the port: the log lines
-that start with `Native:` and [docs/dev/NATIVE_RENDERER.md](docs/dev/NATIVE_RENDERER.md) are the
-place to start.
-
-### Switching the renderer
-
-In the game, press **Insert** (or R3+L2 on a controller), open **Performance**, set
-**Renderer** to **shadPS4** or **Native (experimental)**, and choose **Apply and restart**. The game
-closes and starts again with the other renderer. Progress since your last save is lost. Your
-saves and settings are shared by both renderers.
-
-The first start of v1.6.1 or later (after an update too) asks once which renderer to use.
-
-If the game does not start with the new renderer, the next start goes back to the previous one
-by itself. To choose the renderer before the game starts, set `renderer=shadps4` or
-`renderer=native` in `data/vw.ini`. The log says which one ran (`Renderer: ...`).
+For graphics regressions see [troubleshooting](docs/TROUBLESHOOTING.md) and the [renderer notes](docs/dev/NATIVE_RENDERER.md). Include the `Native:` log lines when reporting an issue.
 
 ### Other languages (experimental)
 
@@ -423,7 +379,7 @@ This port stands on the work of others. In order of descent:
 - **cuesta4**: [shadPS4 fork](https://github.com/cuesta4/shadPS4), for its GNM blend rewrite,
   depth/stencil state and image aliasing fixes.
 - **shadPS4 team**: the [shadPS4](https://github.com/shadps4-emu/shadPS4) video core and shader
-  recompiler, which drew the game up to v1.5.2 and still does in the shadPS4 edition, and its PS4 function names and library layouts,
+  recompiler, which drew the game up to v1.5.2 in the original port, and its PS4 function names and library layouts,
   which the port still follows (see [gpu/VENDOR.txt](gpu/VENDOR.txt)).
 - **yogesh1239**: CI builds for Windows and Linux, run logs, contributing docs and templates.
 - **rufaswan**: [Web2D_Games](https://github.com/rufaswan/Web2D_Games), whose notes on

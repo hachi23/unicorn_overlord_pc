@@ -82,10 +82,7 @@ and driver version with the failed run's diagnostics.
 
 ## Black screen, wrong colours or missing graphics
 
-- The native renderer is experimental. Switch to the shadPS4 renderer: Insert > Performance >
-  Renderer > shadPS4, then Apply and restart (or `renderer=shadps4` in `data/vw.ini`). If you
-  report it, note where it happens and attach a screenshot from each renderer and the log; the
-  `Native:` lines in it are the useful ones.
+- Try the [safe launch option](PREVIEW.md) on development builds. Report the scene, driver, screenshot and the log lines starting with `Native:`. The last desktop release with a shadPS4 option was [v1.8.0](https://github.com/hachi23/unicorn_overlord_pc/releases/tag/v1.8.0). Keep that installation separate and back up saves before testing it.
 - Set the render resolution back to native (1080p).
 - If an option change stops the game from starting, the next start restores the previous
   options by itself.

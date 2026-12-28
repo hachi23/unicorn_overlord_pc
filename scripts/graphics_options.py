@@ -188,3 +188,16 @@ def prepare(config, state_path, restarted=False, *, deck=False):
     _replace(state_path, json.dumps(state, indent=2))
     return options, reverted
 
+
+
+def safe_launch(env, out):
+    """Keep the player's settings and graphics rollback state out of a recovery run."""
+    config = out / 'safe-mode.ini'
+    _replace(config, 'renderer=native\nrender_resolution=720p\naspect_ratio=16:9\n'
+             'display_mode=windowed\nvsync=1\nfps_limit=30\nanime4k=0\nfsr1=0\nrcas=0\n')
+    for key in ('VW_RENDER_SCALE', 'VW_HIGH_REFRESH', 'VW_VBLANK_HZ', 'UO_ECO', 'VW_ASPECT_RATIO',
+                'VW_FPS_LIMIT', 'VW_VSYNC', 'VW_ANIME4K', 'VW_FSR1', 'VW_RCAS', 'VW_FULLSCREEN'):
+        env.pop(key, None)
+    env.update(VW_CONFIG=str(config), VW_RENDERER='native', VW_MODS_ENABLED='0',
+               VW_PATCHES='', VW_PATCHES_ONLY='1', VW_PATCHES_DIR=str(out / 'safe-no-patches'),
+               VW_PATCHES_CONFIG=str(out / 'safe-no-patches.json'))

@@ -9,6 +9,7 @@ import datetime
 import filecmp
 from pathlib import Path
 import shutil
+import tempfile
 
 KEEP = 10
 STAMP = '%Y%m%d-%H%M%S'
@@ -21,7 +22,7 @@ def backups_dir(user_dir):
 def list_backups(user_dir):
     """Backup names, newest first."""
     root = backups_dir(user_dir)
-    return sorted((p.name for p in root.iterdir() if p.is_dir()), reverse=True) if root.is_dir() else []
+    return sorted((p.name for p in root.iterdir() if p.is_dir() and not p.is_symlink()), reverse=True) if root.is_dir() else []
 
 
 def _has_saves(savedata):
@@ -43,7 +44,10 @@ def _copy(user_dir, now):
     target, n = root / base, 2
     while target.exists():
         target, n = root / f'{base}-{n}', n + 1
-    shutil.copytree(savedata, target)
+    with tempfile.TemporaryDirectory(prefix='.backup-', dir=user_dir) as staging:
+        incoming = Path(staging) / 'incoming'
+        shutil.copytree(savedata, incoming)
+        incoming.replace(target)
     return target
 
 
@@ -73,11 +77,25 @@ def restore(user_dir, name, now=None):
     savedata = Path(user_dir) / 'savedata'
     # Pruning waits until the copy is done: the restored backup may be the oldest one.
     safety = _copy(user_dir, now)
-    staging = Path(user_dir) / 'savedata.restoring'
-    shutil.rmtree(staging, ignore_errors=True)
-    shutil.copytree(source, staging)
-    shutil.rmtree(savedata, ignore_errors=True)
-    staging.rename(savedata)
+    if not _has_saves(source):
+        raise ValueError('Empty backup. Current saves have been preserved.')
+    staging = Path(tempfile.mkdtemp(prefix='restore-', dir=user_dir))
+    previous = staging / 'previous'
+    installed = False
+    try:
+        shutil.copytree(source, staging / 'incoming')
+        if savedata.exists():
+            savedata.rename(previous)
+        try:
+            (staging / 'incoming').rename(savedata)
+            installed = True
+        except OSError:
+            if previous.exists():
+                previous.rename(savedata)
+            raise
+    finally:
+        if installed or not previous.exists():
+            shutil.rmtree(staging, ignore_errors=True)
     _prune(user_dir)
     return safety
 

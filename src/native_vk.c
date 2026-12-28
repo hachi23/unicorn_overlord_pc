@@ -205,7 +205,8 @@ static void pipeline_cache_open(void) {
     snprintf(path, sizeof(path), "%s/pipelines.bin", shader_dir);
     void *data = NULL;
     long bytes = 0;
-    FILE *f = fopen(path, "rb");
+    const char *safe = getenv("VW_SAFE_MODE");
+    FILE *f = safe && !strcmp(safe, "1") ? NULL : fopen(path, "rb");
     if (f) {
         fseek(f, 0, SEEK_END);
         bytes = ftell(f);
@@ -226,6 +227,8 @@ static void pipeline_cache_open(void) {
 static void pipeline_cache_save(void) {
     /* Clear dirty before querying so a concurrent warm-up thread finishing mid-save is not lost. */
     __atomic_store_n(&pipeline_cache_dirty, 0, __ATOMIC_RELAXED);
+    const char *safe = getenv("VW_SAFE_MODE");
+    if (safe && !strcmp(safe, "1")) return;
     int saved = 0;
     for (int attempt = 0; attempt < 2 && !saved; ++attempt) {
         size_t bytes = 0;

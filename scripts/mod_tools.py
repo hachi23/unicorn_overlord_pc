@@ -575,13 +575,26 @@ def _load_mods_config(config_path):
     return [], []
 
 
+def write_json(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    staged = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, encoding='utf-8', delete=False) as f:
+            staged = Path(f.name)
+            json.dump(data, f, indent=2)
+            f.write('\n')
+        staged.replace(path)
+    finally:
+        if staged:
+            staged.unlink(missing_ok=True)
+
+
 def _save_mods_config(config_path, order, disabled):
-    config_path = Path(config_path)
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    config_path.write_text(
-        json.dumps({'order': order, 'disabled': disabled}, indent=2) + '\n',
-        encoding='utf-8',
-    )
+    path = Path(config_path)
+    data = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {}
+    data.update(order=order, disabled=disabled)
+    write_json(path, data)
 
 
 def cmd_status(mods_dir, config_path=None, game_dir=None):

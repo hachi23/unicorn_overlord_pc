@@ -8,7 +8,8 @@
 |---|---|---|
 | Linux | Ubuntu 22.04, GCC 14 | `Unicorn-Overlord-x86_64.AppImage` (runs on glibc 2.35 and newer: Ubuntu 22.04+, Debian 12+, SteamOS 3.5+) |
 | Windows | MSYS2 CLANG64 | `Unicorn-Overlord-PC-windows.zip` (the start program, `_internal/`, licenses and help) |
-| Publish | main and `v*` tags | main: replaces the `latest` pre-release, with notes that list the pull requests merged since the last published release; a `vX.Y.Z` tag: publishes that release. Both with `SHA256SUMS` |
+| Regression | Ubuntu | Save and mod regression suites |
+| Prepare draft | Manual version tag dispatch only | Unified draft after the three required jobs succeed |
 
 Every run keeps both files as workflow artifacts (Actions tab → the run → Artifacts), so a pull
 request can be tested before it is merged. Both packages store their version (`git describe`) in
@@ -68,32 +69,7 @@ evidence in CONTRIBUTING.md remain required. Once an independent reviewer is ava
 
 ## Making a release
 
-1. Merge to `main`. The `latest` pre-release updates by itself.
-2. Play the `latest` build: title, new game, the first battle, save and load, on Linux and
-   Windows.
-3. Tag the tested commit with an annotated `vMAJOR.MINOR.PATCH` tag and push it. The tag's
-   message is the release notes (players see its start in the update dialog):
-   ```bash
-   git tag -a v0.1.0 <commit>     # first line: a title; then what changed, for players
-   git push origin v0.1.0
-   ```
-   The Build workflow builds that commit (its version is the tag), then publishes the release
-   with the AppImage, the Windows ZIP, symbols, source and `SHA256SUMS`.
-4. Packaged builds look for releases at start (`scripts/updates.py`, unless `check_updates=0`
-   in `vw.ini` or `VW_UPDATES=0`). A build older than the newest `vX.Y.Z` release offers it:
-   **Update now** downloads it, checks it against `SHA256SUMS` and installs it, keeping
-   `data/` (settings, saves, the installed game); **Skip this version** stops asking until a
-   newer one exists. The rolling `latest` build counts as older than every release.
-   Never delete or move a published tag: players' updaters compare against it.
-5. Add the shadPS4-edition files to the same release. v1.6.0 shipped a separate shadPS4 edition
-   (`Unicorn-Overlord-shadPS4-...`), and its installs update only to files with those names. The
-   main package already contains the shadPS4 renderer, but those players still need their own files.
-   Once the release from step 3 is published, tag the tip of branch `shadps4-edition` with the
-   same version plus `-shadps4` and push that tag:
-   ```bash
-   git tag -a v0.1.0-shadps4 origin/shadps4-edition -m "v0.1.0 (shadPS4 edition)"
-   git push origin v0.1.0-shadps4
-   ```
-   That branch's Build workflow uploads its AppImage, ZIP, symbols and source into release
-   `v0.1.0` and merges its checksums into that release's `SHA256SUMS`. Merge any fix to the
-   game executable shared by both into `shadps4-edition` first, so both packages carry it.
+1. Merge reviewed changes. Check Windows and Linux packages, launcher smoke results, licenses and debug symbols. Both packages must exclude game content.
+2. Choose an annotated version tag on the reviewed commit with release notes. Include the Android source revision, experimental status and upgrade instructions. The current pinned APK comes from [pre31](https://github.com/hachi23/unicorn_overlord_pc/commit/78a1d0773a32c045137babb91e08179416cd8dd2). Change the download tag and the reviewed checksums together only after verifying the replacement APK.
+3. Run `gh workflow run build.yml --ref vX.Y.Z -f draft=true` with the actual version. The workflow rebuilds the tagged source, checks the tag commit, verifies all three Android assets against the pinned hashes and creates a draft with combined checksums. A normal push or PR runs checks only.
+4. Download the draft files, run `sha256sum -c SHA256SUMS`, inspect the notes and test a fresh install and an upgrade. Publish manually after sign-off. Preserve older assets and tags.

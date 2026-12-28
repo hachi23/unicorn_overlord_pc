@@ -34,6 +34,64 @@ class ModManagerModel:
         """Return ordered list of mod row dicts from `mod_tools.cmd_status()`."""
         return mod_tools.cmd_status(self.mods_dir, self.config_path, self.game_dir)
 
+    def save_profile(self, path):
+        if Path(path).suffix.lower() != '.uomods':
+            raise ValueError('Choose a .uomods file.')
+        rows = self.list_mods()
+        mod_tools.write_json(path, dict(format='uomods-1', order=[r['name'] for r in rows],
+                                        disabled=[r['name'] for r in rows if not r['enabled']]))
+
+    def load_profile(self, path):
+        data = json.loads(Path(path).read_text(encoding='utf-8'))
+        if not isinstance(data, dict) or data.get('format') != 'uomods-1':
+            raise ValueError('Unknown profile format.')
+        order, disabled = data.get('order'), data.get('disabled')
+        for items in (order, disabled):
+            if (not isinstance(items, list) or not all(isinstance(n, str) for n in items)
+                    or len(items) != len(set(items))):
+                raise ValueError('Invalid mod list.')
+        if set(disabled) - set(order):
+            raise ValueError('Unknown disabled mod.')
+        installed = [row['name'] for row in self.list_mods()]
+        missing = set(order) - set(installed)
+        if missing:
+            raise ValueError('Install missing mods first: ' + ', '.join(sorted(missing)))
+        extra = [name for name in installed if name not in order]
+        mod_tools._save_mods_config(self.config_path, order + extra, disabled + extra)
+
+    def check_order(self):
+        names = mod_tools._names_for(self.game_dir)
+        targets, warnings = {}, []
+        enabled = [r['name'] for r in self.list_mods() if r['enabled']]
+        for i, name in enumerate(enabled):
+            folder = self.mods_dir / name
+            manifest = folder / 'mod.json'
+            if manifest.is_file():
+                meta = json.loads(manifest.read_text(encoding='utf-8'))
+                for field in ('requires', 'conflicts'):
+                    refs = meta.get(field, [])
+                    if not isinstance(refs, list) or not all(isinstance(r, str) for r in refs):
+                        raise ValueError(f'{name} needs a list of folder names for {field}.')
+                    for ref in refs:
+                        if field == 'requires' and ref not in enabled[:i]:
+                            warnings.append(f'{name} requires {ref} earlier in the load order.')
+                        if field == 'conflicts' and ref in enabled:
+                            warnings.append(f'{name} conflicts with {ref}.')
+            if not mods.content_roots(folder, names):
+                warnings.append(f'{name} has no PC files to compare.')
+                continue
+            for relative, source in mods.mod_files(folder, names):
+                path = relative.as_posix().casefold()
+                keys = (path,)
+                if path.endswith('.cpk'):
+                    keys = (path + '/' + entry.casefold() for entry in mod_tools.cpk.Archive(source).files)
+                for key in keys:
+                    targets.setdefault(key, []).append(name)
+        for key, owners in targets.items():
+            if len(owners) > 1:
+                warnings.append(f"{key} — {' → '.join(owners)}")
+        return warnings
+
     def toggle(self, name):
         """Flip enabled/disabled state for `name`. Returns new enabled bool."""
         rows = self.list_mods()
@@ -328,6 +386,30 @@ def run_gui(mods_dir, config_path, game_dir=None, title='Unicorn Overlord — Mo
     if on_launch is not None:
         ttk.Button(btn_row2, text='Launch Game', command=do_launch).pack(side='right', padx=(6, 0))
     ttk.Button(btn_row2, text='Close', command=root.destroy).pack(side='right')
+
+    def profile(action):
+        try:
+            if action == 'check':
+                warnings = model.check_order()
+                report = '\n'.join(warnings[:18]) or 'No overlapping paths or dependency warnings found.'
+                if len(warnings) > 18:
+                    report += f'\n…and {len(warnings) - 18} more.'
+                messagebox.showinfo('Load order review', report, parent=root)
+                return
+            choose = filedialog.asksaveasfilename if action == 'save' else filedialog.askopenfilename
+            path = choose(parent=root, defaultextension='.uomods', filetypes=[('Mod profile', '*.uomods')])
+            if path and action == 'save':
+                model.save_profile(path)
+            elif path and messagebox.askyesno('Load profile', 'Replace the load order and disable mods absent from this profile?', parent=root):
+                model.load_profile(path)
+                refresh()
+        except (ValueError, OSError, RuntimeError) as exc:
+            messagebox.showerror('Mod profile', str(exc), parent=root)
+
+    profiles = ttk.Frame(main_frame)
+    profiles.pack(fill='x', pady=(6, 0))
+    for action, label in [('save', 'Save profile'), ('load', 'Load profile'), ('check', 'Check conflicts')]:
+        ttk.Button(profiles, text=label, command=lambda a=action: profile(a)).pack(side='left', padx=(0, 6))
 
     tree.bind('<<TreeviewSelect>>', update_details)
     tree.bind('<Double-1>', do_toggle)

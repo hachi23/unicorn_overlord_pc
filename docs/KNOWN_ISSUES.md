@@ -3,24 +3,16 @@
 This is an early, work-in-progress port. What is listed here is known; please don't open a new
 issue for it unless you have new information (a log, a save, a way to reproduce it).
 
-## Test system
+## Verification coverage
 
-All numbers and test results here come from one laptop:
-
-| Part | Model |
-|---|---|
-| CPU | AMD Ryzen 5 2500U (4 cores / 8 threads, 2.0-3.6 GHz) |
-| GPU | AMD Radeon RX 560X (Polaris 11, 4 GB, laptop), on AC power |
-| Integrated GPU | Radeon Vega 8 (not used by the game) |
-
-Results from other hardware are welcome in the issues.
-
-## How far the game has been tested
-
-- Played through the prologue, into chapter 1 and its first real battle (Palevia Town). Saving
-  and loading (Continue on the title screen) work.
-- **Not tested yet:** the end of the first real battle, the world map and anything past
-  chapter 1.
+| Target | Evidence | Outstanding coverage |
+|---|---|---|
+| Linux AMD | Early chapters on RX 560X, Vulkan smoke tests on Polaris | Long sessions, display changes and complete campaign |
+| Steam Deck | Maintainer gameplay test at 60 FPS | Repeatable power and suspend measurements |
+| Windows | Build and packaged launcher checks | Physical GPUs, older Intel CPUs and Steam Input combinations |
+| NVIDIA and Intel GPUs | No broad hardware sign-off | Record driver, resolution and scene for each test |
+| Android | Experimental ARM64 Adreno package | Sustained thermals, low-memory devices and Android 16 startup |
+| Switch saves | Map repair and separate recovery slot for supported battle saves | Direct mid-battle resume remains unreliable |
 
 ## Supported dump only
 
@@ -81,14 +73,7 @@ Measured on the test system above, 1080p, with the renderer of v1.6.0 (`VW_VSYNC
 
 ## Graphics
 
-- **The renderer is experimental** (v1.6.0, see the README's Renderer section). It was checked
-  picture by picture against v1.5.2 through the prologue and chapter 1, on AMD GPUs on Linux.
-  Not checked by the developer: Windows, NVIDIA and Intel GPUs, the Steam Deck, anything past
-  chapter 1. Not implemented yet: depth testing and culling (nothing seen so far uses them),
-  two of the game's three compute shaders, and two shaders the translator cannot find in the
-  executable (`e041714c`, `546af9ea`; the log names a missing shader once). If a scene looks
-  wrong, switch to the shadPS4 renderer: Insert > Performance > Renderer (README, Switching the
-  renderer).
+- **Renderer coverage** is incomplete. Please report missing graphics with the exact scene, driver and logs. Early comparisons used AMD GPUs on Linux. For the current recovery options see [troubleshooting](TROUBLESHOOTING.md).
 - **The final stage ("Unicorn Overlord") hung at its start** in testing with a save imported
   from the Switch, with the native and the shadPS4 renderer alike. Present waits for GPU work
   that never finishes. Everything before it in that save worked. A PS4 save at that stage has

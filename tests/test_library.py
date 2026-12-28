@@ -1,0 +1,123 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+import os
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+
+import paths
+import graphics_options
+import save_backup
+import save_library as lib
+import switch_save as ss
+
+sys.path.insert(0, str(paths.ROOT / 'launcher'))
+import launch_panel
+
+
+class SaveLibrary(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.user = Path(tmp.name) / 'user'
+        self.index = ss.title_dir(self.user) / 'GLOBALDATA' / lib.GLOBAL
+        self.index.parent.mkdir(parents=True)
+        g = bytearray(lib.GLOBAL_SIZE)
+        g[4:8] = b'UCSG'
+        g[0x3c] = 1
+        self.index.write_bytes(g)
+        self.save = bytearray(ss.PS4_SIZE)
+        struct.pack_into('<4sII', self.save, 4, ss.MAGIC, ss.VERSION, ss.PS4_SIZE)
+        self.save[16] = 7
+        self.save[44] = 1
+        self.source = ss.import_save(self.user, 7, self.save)
+        self.path = self.user / 'save.uosave'
+
+    def test_archive_round_trip(self):
+        self.assertEqual(lib.slots(self.user), {'7': '07  Map'})
+        lib.export_slot(self.user, 7, self.path)
+        data, progress = lib.read_archive(self.path)
+        self.assertEqual(progress[0x3c-16], 1)
+        dest = lib.copy_to_empty(self.user, 9, data, progress)
+        self.assertEqual(dest.read_bytes()[16], 9)
+        self.assertEqual(self.source.read_bytes(), self.save)
+        self.assertEqual(len(save_backup.list_backups(self.user)), 1)
+        for i in (0, 7, 9, 100):
+            with self.assertRaises(ValueError):
+                lib.copy_to_empty(self.user, i, data)
+        with self.assertRaises(ValueError):
+            lib.copy_to_empty(self.user, 1, data, bytes(4096))
+
+    def test_corrupt_transfer(self):
+        lib.export_slot(self.user, 7, self.path)
+        with zipfile.ZipFile(self.path) as z:
+            manifest = z.read('manifest.json')
+        with zipfile.ZipFile(self.path, 'w') as z:
+            z.writestr('manifest.json', manifest)
+            z.writestr(lib.SAVE, self.save)
+            z.writestr('progress.bin', bytes(4096))
+        with self.assertRaisesRegex(ValueError, 'checksum'):
+            lib.read_archive(self.path)
+        with zipfile.ZipFile(self.path, 'a') as z:
+            z.writestr('../extra', b'')
+        with self.assertRaisesRegex(ValueError, 'contents'):
+            lib.read_archive(self.path)
+
+    def test_copy_rollback(self):
+        before = self.index.read_bytes()
+        with patch.object(Path, 'replace', side_effect=OSError('full')):
+            with self.assertRaises(OSError):
+                lib.copy_to_empty(self.user, 8, self.save)
+        self.assertEqual(self.index.read_bytes(), before)
+        self.assertFalse(lib.slot_file(self.user, 8).parent.exists())
+
+    def test_restore_rolls_back(self):
+        backup = save_backup.backup(self.user)
+        self.source.write_bytes(b'changed')
+        rename = Path.rename
+        def fail(src, dst):
+            if src.name == 'incoming':
+                raise OSError('busy')
+            return rename(src, dst)
+        with patch.object(Path, 'rename', fail), self.assertRaises(OSError):
+            save_backup.restore(self.user, backup.name)
+        self.assertEqual(self.source.read_bytes(), b'changed')
+
+    def test_controller_confirmation(self):
+        panel = launch_panel.Panel.__new__(launch_panel.Panel)
+        panel.data = self.user.parent
+        panel.tabs, panel.pages, panel.values = ['Saves'], [[]], {}
+        panel.page, panel.focus = 0, 4
+        panel.draw = lambda: None
+        panel.locked = {}
+        with patch.dict(os.environ, VW_USER_DIR=str(self.user)):
+            panel.refresh_saves()
+            panel.values.update(operation='copy', destination='9')
+            panel.key('Return')
+            self.assertTrue(panel.confirming)
+            panel.key('Escape')
+            self.assertFalse(panel.confirming)
+            self.assertFalse(lib.slot_file(self.user, 9).exists())
+            panel.focus = 4
+            panel.key('Return')
+            panel.key('Return')
+            self.assertTrue(lib.slot_file(self.user, 9).is_file())
+
+    def test_safe_launch_keeps_preferences(self):
+        path = self.user / 'vw.ini'
+        path.write_text('render_resolution=4K')
+        env = dict(VW_RENDER_SCALE='2', VW_CONFIG=str(path), VW_MODS_ENABLED='1')
+        graphics_options.safe_launch(env, self.user)
+        self.assertEqual(path.read_text(), 'render_resolution=4K')
+        self.assertEqual(env['VW_MODS_ENABLED'], '0')
+        self.assertNotIn('VW_RENDER_SCALE', env)
+        self.assertEqual(graphics_options.read_ini(env['VW_CONFIG'])['render_resolution'], '720p')
+
+    def test_backup_failure_never_publishes_partial_snapshot(self):
+        with patch('save_backup.shutil.copytree', side_effect=OSError('disk full')), self.assertRaises(OSError):
+            save_backup.backup(self.user)
+        self.assertEqual(save_backup.list_backups(self.user), [])
+        self.assertEqual(self.source.read_bytes(), self.save)

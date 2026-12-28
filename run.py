@@ -247,9 +247,13 @@ def main():
     derived = []
     import graphics_options
     import diagnostics
+    safe = env.get('VW_SAFE_MODE') == '1'
+    if safe:
+        graphics_options.safe_launch(env, out)
+        LOG.write('Safe launch: temporary graphics settings, mods and external patches disabled')
     graphics_options.apply_launch_defaults(env)
     graphics, reverted = graphics_options.prepare(
-        env['VW_CONFIG'], out / 'graphics_state.json', restarted, deck=env.get('VW_DECK') == '1')
+        env['VW_CONFIG'], out / ('safe-state.json' if safe else 'graphics_state.json'), restarted, deck=env.get('VW_DECK') == '1')
     # Legacy shortcut override. An explicit VW_RENDER_SCALE takes priority over UO_ECO.
     if env.get('UO_ECO') == '1' and not env.get('VW_RENDER_SCALE'):
         env['VW_RENDER_SCALE'] = '0.6'
@@ -311,7 +315,7 @@ def main():
         env['VW_TEXT_LANGUAGE'] = language  # Game Default with the English patch (mods.py)
         derived.append('VW_TEXT_LANGUAGE')
     mod_env_path = out / 'mod_env.json'
-    if mod_env_path.is_file():
+    if not safe and mod_env_path.is_file():
         import json as _json
         try:
             for key, value in _json.loads(mod_env_path.read_text(encoding='utf-8')).items():

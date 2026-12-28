@@ -14,6 +14,32 @@ import mods
 
 
 class ModManagerModelTests(unittest.TestCase):
+    def test_profile_and_conflicts(self):
+        self._add_dummy_mod('Alpha')
+        self._add_dummy_mod('Beta')
+        self.config.write_text('{"custom": true}')
+        meta = self.mods_dir / 'Alpha' / 'mod.json'
+        meta.write_text('{"requires":["Beta"],"conflicts":["Beta"]}')
+        report = self.model.check_order()
+        self.assertEqual(len(report), 3)
+        self.assertIn('Alpha → Beta', report[-1])
+        self.model.move('Beta', -1)
+        self.model.toggle('Alpha')
+        path = self.root / 'one.uomods'
+        self.model.save_profile(path)
+        self.model.toggle('Alpha')
+        self._add_dummy_mod('Gamma')
+        self.model.load_profile(path)
+        self.assertEqual([(r['name'], r['enabled']) for r in self.model.list_mods()],
+                         [('Beta', True), ('Alpha', False), ('Gamma', False)])
+        previous = self.config.read_bytes()
+        self.assertTrue(json.loads(previous)['custom'])
+        for order in (['missing'], ['Alpha', 'Alpha'], None):
+            path.write_text(json.dumps(dict(format='uomods-1', order=order, disabled=[])))
+            with self.assertRaises(ValueError):
+                self.model.load_profile(path)
+            self.assertEqual(self.config.read_bytes(), previous)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

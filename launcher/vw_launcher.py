@@ -1165,19 +1165,38 @@ def main(key):
         save_settings(data, settings)
     check_for_update(game_info, data, settings)
     # The panel writes the same settings that run.py reads before starting the game.
-    if '--play' not in args and '--after' not in args:
+    safe = '--safe-mode' in args
+    failure_count = data / 'out' / 'failed-launches'
+    try:
+        failures = int(failure_count.read_text())
+    except (ValueError, OSError):
+        failures = 0
+    if failures >= 2 and not safe and '--after' not in args:
+        from tkinter import messagebox
+        root = tk_root()
+        try:
+            safe = messagebox.askyesno('Launch recovery', 'Two launches failed. Try safe mode once? '
+                                        'This uses 720p without mods or external patches and keeps your settings.',
+                                        parent=root)
+        finally:
+            root.destroy()
+    if not safe and '--play' not in args and '--after' not in args:
         import launch_panel
         import graphics_options
         root = tk_root()
         try:
             command = [os.environ['APPIMAGE']] if FROZEN and os.environ.get('APPIMAGE') else start_command()
-            if not launch_panel.show(root, game_info['name'], folder, data, command,
+            choice = launch_panel.show(root, game_info['name'], folder, data, command,
                                      renderer=has_shadps4() and not os.environ.get('VW_RENDERER'),
-                                     deck=graphics_options.is_deck(os.environ)):
+                                     deck=graphics_options.is_deck(os.environ))
+            safe = choice == 'safe'
+            if not choice:
                 sys.exit(0)
         finally:
             root.destroy()
     os.environ.update(VW_GAME_DIR=folder, VW_DATA_DIR=str(data), VW_CONFIG=str(data / 'vw.ini'))
+    if safe:
+        os.environ['VW_SAFE_MODE'] = '1'
     if FROZEN:
         # run.py uses the vwport of this bundle (bin/); one placed beside the program replaces it
         # (testing a build).
@@ -1192,6 +1211,14 @@ def main(key):
         code = run_role(['--run'])
     except SystemExit as stop:
         code = stop.code
+    try:
+        if code in (0, None):
+            failure_count.unlink(missing_ok=True)
+        elif code != 130:
+            failure_count.parent.mkdir(parents=True, exist_ok=True)
+            failure_count.write_text(str(failures + 1))
+    except OSError:
+        pass
     if code not in (0, None):
         report_failure(game_info, data, code, folder)
     sys.exit(code)
