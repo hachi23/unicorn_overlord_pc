@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -32,6 +33,46 @@ std::map<std::string, std::string> texts; // key_map, pad_map, button_icons
 std::map<std::string, std::string> extras;
 constexpr const char* TextKeys[] = {"key_map", "pad_map", "button_icons"};
 
+struct PadEntry {
+    bool enabled;
+    VwPadTuning tuning;
+};
+std::map<std::string, PadEntry> pad_profiles;
+std::string pad_guid, pad_name;
+
+bool ValidGuid(std::string_view id) {
+    return id.size() == 32 && id.find_first_not_of("0123456789abcdef") == id.npos &&
+           id.find_first_not_of('0') != id.npos;
+}
+
+VwPadTuning SharedPad() {
+    const auto& v = Get();
+    return {v.stick_dead_zone.load(), v.right_stick_dead_zone.load(), v.left_stick_curve.load(),
+            v.right_stick_curve.load(), v.trigger_threshold.load()};
+}
+
+// Only called under text_mutex. A controller without a profile needs no entry.
+PadEntry* ActivePad() {
+    const auto it = pad_profiles.find(pad_guid);
+    return it != pad_profiles.end() && it->second.enabled ? &it->second : nullptr;
+}
+
+bool ParsePad(std::string_view input, PadEntry& entry) {
+    int fields[6];
+    for (int i = 0; i < 6; ++i) {
+        const auto end = input.data() + input.size();
+        const auto [next, error] = std::from_chars(input.data(), end, fields[i]);
+        if (error != std::errc{} || (i == 5 ? next != end : next == end || *next != ',')) return false;
+        if (i < 5) input.remove_prefix(next - input.data() + 1);
+    }
+    const auto [enabled, left, right, x, y, threshold] = fields;
+    if ((enabled != 0 && enabled != 1) || left < 0 || left > StickDeadZoneMax ||
+        right < -1 || right > StickDeadZoneMax || x < -100 || x > 100 || y < -100 || y > 100 ||
+        threshold < 1 || threshold > 100) return false;
+    entry = {enabled == 1, {left, right, x, y, threshold}};
+    return true;
+}
+
 void Set(Values& v, const std::string& key, const std::string& value) {
     for (const char* text_key : TextKeys) {
         if (key == text_key) {
@@ -39,6 +80,16 @@ void Set(Values& v, const std::string& key, const std::string& value) {
             texts[key] = value;
             return;
         }
+    }
+    constexpr std::string_view prefix = "pad_profile_";
+    if (key.starts_with(prefix)) {
+        const auto guid = key.substr(prefix.size());
+        PadEntry entry{};
+        if (ValidGuid(guid) && ParsePad(value, entry)) {
+            std::scoped_lock lock{text_mutex};
+            pad_profiles[guid] = entry;
+        }
+        return;
     }
     const int i = std::atoi(value.c_str());
     static const char* const overlay_keys[] = {"overlay_fps", "overlay_frametime", "overlay_resolution",
@@ -144,11 +195,53 @@ Values& Get() {
     return values;
 }
 
+void SelectPad(const char* guid, const char* name) {
+    std::scoped_lock lock{text_mutex};
+    pad_guid = guid && ValidGuid(guid) ? guid : "";
+    pad_name = name ? name : "Controller";
+    if (!pad_guid.empty())
+        std::printf("Settings: %s stick and trigger settings selected\n", ActivePad() ? "controller-specific" : "shared");
+}
+
+PadProfile CurrentPad() {
+    std::scoped_lock lock{text_mutex};
+    const auto* active = ActivePad();
+    return {pad_guid, pad_name, active != nullptr, active ? active->tuning : SharedPad()};
+}
+
+bool UseCustomPad(const std::string& guid, bool enabled) {
+    std::scoped_lock lock{text_mutex};
+    if (guid.empty() || guid != pad_guid) return false;
+    auto& profile = pad_profiles.try_emplace(guid, PadEntry{enabled, SharedPad()}).first->second;
+    profile.enabled = enabled;
+    return true;
+}
+
+bool EditPad(const PadProfile& profile) {
+    std::scoped_lock lock{text_mutex};
+    auto* active = ActivePad();
+    // Do not apply edits from an overlay drawn before a hot swap.
+    if (profile.guid != pad_guid || profile.custom != (active != nullptr)) return false;
+    const auto& t = profile.tuning;
+    if (active) {
+        active->tuning = t;
+    } else {
+        auto& v = Get();
+        v.stick_dead_zone = t.left_zone;
+        v.right_stick_dead_zone = t.right_zone;
+        v.left_stick_curve = t.left_curve;
+        v.right_stick_curve = t.right_curve;
+        v.trigger_threshold = t.trigger_threshold;
+    }
+    return true;
+}
+
 void Load() {
     auto& v = Get();
     {
         std::scoped_lock lock{text_mutex};
         extras.clear();
+        pad_profiles.clear();
     }
     const auto enabled = [](const char* key) {
         const char* value = std::getenv(key);
@@ -279,6 +372,11 @@ void Save() {
                 std::fprintf(file, "%s=%s\n", key, it->second.c_str());
             }
         }
+        for (const auto& [guid, profile] : pad_profiles) {
+            const auto& t = profile.tuning;
+            std::fprintf(file, "pad_profile_%s=%d,%d,%d,%d,%d,%d\n", guid.c_str(), int(profile.enabled),
+                         t.left_zone, t.right_zone, t.left_curve, t.right_curve, t.trigger_threshold);
+        }
         for (const auto& [key, value] : extras) {
             std::fprintf(file, "%s=%s\n", key.c_str(), value.c_str());
         }
@@ -398,11 +496,16 @@ extern "C" int vwgpu_map_mouse_speed(void) {
     return VwSettings::Get().map_mouse_speed.load();
 }
 
+extern "C" void vwgpu_select_pad(const char* guid, const char* name) {
+    VwSettings::SelectPad(guid, name);
+}
+
 extern "C" VwPadTuning vwgpu_pad_tuning(void) {
-    const auto& s = VwSettings::Get();
-    const int left = s.stick_dead_zone.load(), right = s.right_stick_dead_zone.load();
-    return {left, right < 0 ? left : right, s.left_stick_curve.load(), s.right_stick_curve.load(),
-            s.trigger_threshold.load()};
+    std::scoped_lock lock{VwSettings::text_mutex};
+    const auto* active = VwSettings::ActivePad();
+    auto t = active ? active->tuning : VwSettings::SharedPad();
+    if (t.right_zone < 0) t.right_zone = t.left_zone;
+    return t;
 }
 
 extern "C" int vwgpu_unlock_true_zenoiran(void) {
@@ -448,7 +551,7 @@ extern "C" float vwgpu_setting_value(int row) {
     case Sharpening: return v.rcas ? 1.0f : 0.0f;
     case SharpeningStrength: return float(v.rcas_strength.load());
     case ButtonIcons: return float(IconIndex());
-    case StickDeadZone: return float(v.stick_dead_zone.load());
+    case StickDeadZone: return float(vwgpu_pad_tuning().left_zone);
     case Overlay: return v.show_fps ? 1.0f : 0.0f;
     default: return 0.0f;
     }
@@ -470,7 +573,12 @@ extern "C" void vwgpu_setting_set(int row, float value) {
     case Sharpening: v.rcas = i != 0; break;
     case SharpeningStrength: v.rcas_strength = std::clamp(i, int(r.min), int(r.max)); break;
     case ButtonIcons: VwSettings::SetText("button_icons", choice ? IconKeys[choice] : ""); break;
-    case StickDeadZone: v.stick_dead_zone = std::clamp(i, int(r.min), int(r.max)); break;
+    case StickDeadZone: {
+        auto profile = VwSettings::CurrentPad();
+        profile.tuning.left_zone = std::clamp(i, int(r.min), int(r.max));
+        VwSettings::EditPad(profile);
+        break;
+    }
     case Overlay: v.show_fps = i != 0; break;
     }
     VwSettings::Save();

@@ -505,22 +505,28 @@ void ControlsTab() {
             dirty = true;
         }
     }
+    auto profile = VwSettings::CurrentPad();
+    if (!profile.guid.empty()) {
+        ImGui::TextWrapped("Controller: %s", profile.name.c_str());
+        bool custom = profile.custom;
+        if (ImGui::Checkbox("Remember stick and trigger settings for this model", &custom)) {
+            if (VwSettings::UseCustomPad(profile.guid, custom)) dirty = true;
+            profile = VwSettings::CurrentPad();
+        }
+    }
+    auto& tuning = profile.tuning;
+    bool edited = false;
+    ImGui::PushID(profile.guid.c_str());
+    ImGui::PushID(int(profile.custom));
     {
-        // stick_dead_zone= (src/runtime_pad.c): sticks that rest off centre drift without it.
-        auto& s = VwSettings::Get();
-        int zone = s.stick_dead_zone;
         ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted(s.right_stick_dead_zone < 0 ? "Stick dead zone" : "Left stick dead zone");
+        ImGui::TextUnformatted(tuning.right_zone < 0 ? "Stick dead zone" : "Left stick dead zone");
         ImGui::SameLine();
         ImGui::SetNextItemWidth(ImGui::GetFontSize() * 16.0f);
-        if (ImGui::SliderInt("##stick_dead_zone", &zone, 0, VwSettings::StickDeadZoneMax, "%d%%",
-                             ImGuiSliderFlags_AlwaysClamp)) {
-            Store(s.stick_dead_zone, zone, true);
-        }
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("How far a stick moves before the game sees it. Raise it if the cursor or "
-                              "camera drifts by itself.");
-        }
+        edited = ImGui::SliderInt("##stick_dead_zone", &tuning.left_zone, 0, VwSettings::StickDeadZoneMax,
+                                  "%d%%", ImGuiSliderFlags_AlwaysClamp);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Raise the dead zone if the cursor or camera drifts by itself.");
     }
     if (ImGui::CollapsingHeader("Battle map mouse")) {
         auto& speed = VwSettings::Get().map_mouse_speed;
@@ -531,29 +537,29 @@ void ControlsTab() {
         ImGui::TextWrapped("100%% is normal. Set to zero to ignore mouse movement from Steam Input while keeping clicks.");
     }
     if (ImGui::CollapsingHeader("Stick response and triggers")) {
-        auto& s = VwSettings::Get();
-        bool linked = s.right_stick_dead_zone < 0;
-        if (ImGui::Checkbox("Use the same dead zone for both sticks", &linked))
-            Store(s.right_stick_dead_zone, linked ? -1 : s.stick_dead_zone.load(), true);
-        const auto slider = [](const char* label, std::atomic<int>& setting, int minimum, int maximum) {
-            int value = setting.load();
+        bool linked = tuning.right_zone < 0;
+        if (ImGui::Checkbox("Use the same dead zone for both sticks", &linked)) {
+            tuning.right_zone = linked ? -1 : tuning.left_zone;
+            edited = true;
+        }
+        const auto slider = [&](const char* label, int& value, int minimum, int maximum) {
             ImGui::SetNextItemWidth(ImGui::GetFontSize() * 13.0f);
             if (ImGui::SliderInt(label, &value, minimum, maximum, "%d%%", ImGuiSliderFlags_AlwaysClamp))
-                Store(setting, value, true);
+                edited = true;
         };
-        if (!linked) slider("Right stick dead zone", s.right_stick_dead_zone, 0, VwSettings::StickDeadZoneMax);
-        slider("Left response", s.left_stick_curve, -100, 100);
-        slider("Right response", s.right_stick_curve, -100, 100);
+        if (!linked) slider("Right stick dead zone", tuning.right_zone, 0, VwSettings::StickDeadZoneMax);
+        slider("Left response", tuning.left_curve, -100, 100);
+        slider("Right response", tuning.right_curve, -100, 100);
         ImGui::TextWrapped("Negative values give finer control near center. Positive values respond faster. Zero is linear.");
-        slider("L2 / R2 activation", s.trigger_threshold, 1, 100);
+        slider("L2 / R2 activation", tuning.trigger_threshold, 1, 100);
         if (ImGui::Button("Reset stick and trigger settings")) {
-            s.stick_dead_zone = 15;
-            s.right_stick_dead_zone = -1;
-            s.left_stick_curve = s.right_stick_curve = 0;
-            s.trigger_threshold = 12;
-            dirty = true;
+            tuning = {15, -1, 0, 0, 12};
+            edited = true;
         }
     }
+    ImGui::PopID();
+    ImGui::PopID();
+    if (edited && VwSettings::EditPad(profile)) dirty = true;
     ImGui::TextWrapped("%s", pad_navigation ? "A   Remap      X   Clear      View   Cancel binding      B   Back"
         : "Select a binding, then press its new input. Esc cancels. WASD and arrows also move the sticks.");
     const bool pad_only = pad_navigation;

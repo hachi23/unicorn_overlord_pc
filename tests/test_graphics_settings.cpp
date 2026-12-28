@@ -256,6 +256,47 @@ int main() {
     const auto limits = vwgpu_pad_tuning();
     assert(limits.right_zone == VwSettings::StickDeadZoneMax && limits.left_curve == -100);
     assert(limits.right_curve == 100 && limits.trigger_threshold == 1);
+    const char* first = "030000005e0400008e02000014010000";
+    const char* second = "030000004c050000c405000000010000";
+    vwgpu_select_pad(first, "One");
+    assert(!VwSettings::CurrentPad().custom);
+    assert(VwSettings::UseCustomPad(first, true));
+    auto profile = VwSettings::CurrentPad();
+    assert(profile.custom && profile.tuning.right_zone == limits.right_zone);
+    profile.tuning = {12, -1, -30, 60, 22};
+    assert(VwSettings::EditPad(profile));
+    assert(vwgpu_pad_tuning().right_zone == 12);
+    vwgpu_select_pad(second, "Two");
+    assert(!VwSettings::EditPad(profile) && !VwSettings::UseCustomPad(first, false));
+    assert(vwgpu_pad_tuning().right_zone == limits.right_zone);
+    assert(VwSettings::UseCustomPad(second, true));
+    auto other = VwSettings::CurrentPad();
+    other.tuning = {20, 10, 15, 30, 50};
+    assert(VwSettings::EditPad(other));
+    VwSettings::Save();
+    assert(Read(path).find("pad_profile_") != std::string::npos);
+    vwgpu_select_pad(nullptr, nullptr);
+    assert(vwgpu_pad_tuning().left_zone == limits.left_zone);
+    VwSettings::Load();
+    vwgpu_select_pad(first, "One");
+    assert(vwgpu_pad_tuning().left_curve == -30 && vwgpu_pad_tuning().trigger_threshold == 22);
+    assert(VwSettings::UseCustomPad(first, false));
+    VwSettings::Save();
+    VwSettings::Load();
+    assert(!VwSettings::CurrentPad().custom && vwgpu_pad_tuning().left_zone == limits.left_zone);
+    assert(VwSettings::UseCustomPad(first, true) && vwgpu_pad_tuning().left_zone == 12);
+    vwgpu_select_pad(second, "Two");
+    assert(vwgpu_pad_tuning().left_zone == 20 && vwgpu_pad_tuning().right_zone == 10);
+    {
+        std::ofstream out(path);
+        out << "pad_profile_" << second << "=1,90,0,0,0,10\n"
+            << "pad_profile_" << first << "=1,10,0,0,0,10junk\n";
+    }
+    VwSettings::Load();
+    assert(!VwSettings::CurrentPad().custom);
+    vwgpu_select_pad(first, "One");
+    assert(!VwSettings::CurrentPad().custom);
+    vwgpu_select_pad(nullptr, nullptr);
     std::remove(path);
     std::puts("PASS: graphics settings");
 }

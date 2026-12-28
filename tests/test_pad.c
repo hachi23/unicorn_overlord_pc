@@ -4,6 +4,11 @@
 #include "../src/runtime_pad.c"
 
 static int capture, mouse_speed=100;
+static char selected_guid[33];
+void vwgpu_select_pad(const char *guid, const char *name) {
+    if (guid) assert(strlen(guid)==32 && name && !strcmp(name,"vw test controller"));
+    snprintf(selected_guid,sizeof(selected_guid),"%s",guid ? guid : "");
+}
 int vwgpu_map_mouse_speed(void) { return mouse_speed; }
 static VwPadTuning tuning={15,15,0,0,12};
 VwPadTuning vwgpu_pad_tuning(void) { return tuning; }
@@ -71,6 +76,7 @@ int main(void) {
     SDL_UpdateJoysticks();
     SDL_UpdateGamepads();
     assert(pad_read_state(1,&data)==0);
+    assert(selected_guid[0]);
     assert(gamepad && data.touch_count==2 && (data.buttons & BTN_TOUCHPAD));
     assert(data.touches[0].x==1439 && data.touches[0].y==471 && data.touches[0].id==0);
     assert(data.touches[1].x==480 && data.touches[1].y==942 && data.touches[1].id==1);
@@ -132,9 +138,14 @@ int main(void) {
     stick(16384,0,0,100,&x,&y);
     assert(x==223);
     SDL_CloseJoystick(joystick);
-    if (gamepad) SDL_CloseGamepad(gamepad);
-    gamepad=NULL;
+    char original_guid[33];
+    memcpy(original_guid,selected_guid,sizeof(original_guid));
     assert(SDL_DetachVirtualJoystick(id));
+    assert(!current_gamepad() && !selected_guid[0]);
+    id=SDL_AttachVirtualJoystick(&desc);
+    assert(id!=0 && current_gamepad() && !strcmp(original_guid,selected_guid));
+    assert(SDL_DetachVirtualJoystick(id));
+    assert(!current_gamepad() && !selected_guid[0]);
     /* Scripted mouse motion arrives once, in window points, with the scripted window's size; a
      * nudge tilts the left stick toward the motion for two reads, then lets go. */
     float dx, dy;

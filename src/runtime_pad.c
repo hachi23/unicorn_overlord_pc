@@ -91,13 +91,24 @@ static void touch_click(PadData *d, int right) {
 static SDL_Gamepad *current_gamepad(void) {
     if (!sdl_ready) sdl_ready = SDL_WasInit(SDL_INIT_GAMEPAD) ? 1 : SDL_InitSubSystem(SDL_INIT_GAMEPAD) ? 1 : -1;
     if (sdl_ready<0) return NULL;
-    if (gamepad && !SDL_GamepadConnected(gamepad)) { SDL_CloseGamepad(gamepad); gamepad=NULL; }
+    if (gamepad && !SDL_GamepadConnected(gamepad)) {
+        SDL_CloseGamepad(gamepad);
+        gamepad=NULL;
+        vwgpu_select_pad(NULL,NULL);
+    }
     if (!gamepad) {
         int count=0;
         SDL_JoystickID *ids=SDL_GetGamepads(&count);
         if (ids && count>0) {
             gamepad=SDL_OpenGamepad(ids[0]);
-            if (gamepad) { ++connected_count; printf("Runtime: gamepad connected: %s\n",SDL_GetGamepadName(gamepad)); }
+            if (gamepad) {
+                char guid[33];
+                SDL_GUIDToString(SDL_GetGamepadGUIDForID(ids[0]),guid,sizeof(guid));
+                const char *name=SDL_GetGamepadName(gamepad);
+                vwgpu_select_pad(guid,name);
+                ++connected_count;
+                printf("Runtime: gamepad connected: %s\n",name ? name : "unknown");
+            }
         }
         SDL_free(ids);
     }

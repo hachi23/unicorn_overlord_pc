@@ -29,8 +29,16 @@ Use **Tools** to open Mod Manager, import a Switch save folder, review diagnosti
 
 The Saves tab shows the recorded date and format when available. **Delete manual** requires confirmation, snapshots the save set and refuses autosaves or an inconsistent index. It needs an existing empty record as a template. Restore the snapshot to undo deletion. Restoring replaces the entire save set.
 
+## Automatic controller profiles
+
+Connect a controller and open **Controls** in the in-game overlay. Check **Remember stick and trigger settings for this model** before tuning the sticks. The first profile copies the current shared settings. Close the overlay to save your changes.
+
+The runtime recalls both dead zones, their linked state, both response curves and the trigger threshold when that model reconnects. Uncheck the option to return to shared settings. Checking it again recalls the saved profile. Reset affects only the currently selected settings.
+
+Profiles use the SDL controller identifier. Identical models can share a profile. USB, Bluetooth and Steam Input can present different identifiers for the same device. If the checkbox is absent, the runtime is using shared settings.
+
 ## In-game controller tuning
 
 Open the overlay with Insert or R3 + L2, then open **Controls → Stick response and triggers**. The original 15% dead zone applies to both sticks until you unlink them. Raise the affected stick’s dead zone just enough to stop unwanted movement. Negative response values slow fine movements near the center, while positive values speed them up. Full travel is preserved. Use **Reset stick and trigger settings** to restore linked dead zones, linear response and 12% trigger activation.
 
-If Steam Input produces unwanted mouse movement, try **Controls → Battle map mouse → Cursor speed** at zero. This keeps mouse clicks active. The normal value is 100%. These settings apply across controllers.
+If Steam Input produces unwanted mouse movement, try **Controls → Battle map mouse → Cursor speed** at zero. This keeps mouse clicks active. The normal value is 100%. Mouse speed and button mappings remain shared.

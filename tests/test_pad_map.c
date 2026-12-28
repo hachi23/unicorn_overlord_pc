@@ -5,6 +5,7 @@
 
 int vwgpu_map_mouse_speed(void) { return 100; }
 int vwgpu_overlay_captures_input(void) { return 0; }
+void vwgpu_select_pad(const char *guid, const char *name) { (void)guid; (void)name; }
 VwPadTuning vwgpu_pad_tuning(void) { return (VwPadTuning){15,15,0,0,12}; }
 int vwgpu_setting_text(const char *key, char *out, uint64_t size) { (void)key; (void)out; (void)size; return 0; }
 uintptr_t runtime_lookup(const RuntimeExport *table, size_t count, const char *name) {

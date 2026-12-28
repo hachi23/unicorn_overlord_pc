@@ -5,10 +5,21 @@
 
 #pragma once
 
+#include "../vwgpu.h"
 #include <atomic>
 #include <string>
 
 namespace VwSettings {
+
+struct PadProfile {
+    std::string guid, name;
+    bool custom;
+    VwPadTuning tuning; // right_zone = -1 keeps the two dead zones linked
+};
+
+PadProfile CurrentPad();
+bool EditPad(const PadProfile& profile);
+bool UseCustomPad(const std::string& guid, bool enabled);
 
 struct Values {
     std::atomic<bool> show_fps{false};
