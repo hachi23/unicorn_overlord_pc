@@ -8,9 +8,9 @@ Desktop development starts from v1.9.2. Android pre32 builds on experimental pre
 | 1. Reliability | Two-failure recovery prompt, isolated graphics settings and cache bypass | Reproduce hardware issues, soak tests, device loss and crash diagnostics |
 | 2. Saves | Slot archives, backups, duplication, repair and map recovery | Direct battle resume, cross-device validation and broader name coverage |
 | 3. Android | Opt-in thermal pacing in the separate pre32 branch | Device measurements, Android 16 startup, memory pressure and signing migration |
-| 4. Steam Deck | Controller-operated Saves tab and performance presets | Suspend, battery comparisons, rumble and controller profiles |
+| 4. Steam Deck | Controller-operated saves, presets, launcher feedback, separate dead zones, response curves and trigger threshold | Suspend, battery comparisons, combat rumble and automatic controller profiles |
 | 5. Rendering | Existing Vulkan, FSR, Anime4K and high refresh options | 1440p and aspect comparisons, frame pacing and texture residency |
-| 6. Audio and accessibility | Existing remapping, language and gameplay options | Fast-forward mixing, keyboard and mouse coverage, accessibility and localization |
+| 6. Audio and accessibility | Battle-map mouse sensitivity, remapping, language and gameplay options | Fast-forward mixing, keyboard and mouse coverage, accessibility and localization |
 | 7. Modding | Profiles, dependency warnings and path conflict review | Version constraints, deeper merge analysis, tooling and Android parity |
 | 8. Launcher | Recovery, saves and graphics in the launch panel | Integrate standalone utilities, diagnostics and update rollback |
 | 9. Full-game verification | Build and regression checks | Complete campaign, DLC, endgame, clean upgrades and real hardware sign-off before v2.0 |

@@ -48,6 +48,10 @@ struct Values {
     /// Controls: the sticks' dead zone in percent of their travel (src/runtime_pad.c). Worn or
     /// non-PlayStation sticks rest off centre, and the game reads that as a held direction.
     std::atomic<int> stick_dead_zone{15};
+    std::atomic<int> right_stick_dead_zone{-1}; // -1 follows the existing shared setting
+    std::atomic<int> left_stick_curve{0}, right_stick_curve{0};
+    std::atomic<int> trigger_threshold{12};
+    std::atomic<int> map_mouse_speed{100};
     /// Offer True Zenoiran difficulty at the New Game prompt without a cleared save (#110).
     std::atomic<bool> unlock_true_zenoiran{false};
     /// Battle Preview mode: 0 = Exact, 1 = Imperfect (5-run avg), 2 = Hidden (melisand.re, #128).

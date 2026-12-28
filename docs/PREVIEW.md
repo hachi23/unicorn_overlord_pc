@@ -28,3 +28,9 @@ Authors can add optional arrays of folder names to mod.json. For example, `{"req
 Use **Tools** to open Mod Manager, import a Switch save folder, review diagnostics before export or open your save directory. Launcher vibration is optional. Choose a strength to feel a short pulse while navigating with a controller. **Vibrate** sends a test pulse even if navigation feedback is off. This setting applies only to the launcher.
 
 The Saves tab shows the recorded date and format when available. **Delete manual** requires confirmation, snapshots the save set and refuses autosaves or an inconsistent index. It needs an existing empty record as a template. Restore the snapshot to undo deletion. Restoring replaces the entire save set.
+
+## In-game controller tuning
+
+Open the overlay with Insert or R3 + L2, then open **Controls → Stick response and triggers**. The original 15% dead zone applies to both sticks until you unlink them. Raise the affected stick’s dead zone just enough to stop unwanted movement. Negative response values slow fine movements near the center, while positive values speed them up. Full travel is preserved. Use **Reset stick and trigger settings** to restore linked dead zones, linear response and 12% trigger activation.
+
+If Steam Input produces unwanted mouse movement, try **Controls → Battle map mouse → Cursor speed** at zero. This keeps mouse clicks active. The normal value is 100%. These settings apply across controllers.

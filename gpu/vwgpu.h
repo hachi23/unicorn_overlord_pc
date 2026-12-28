@@ -42,8 +42,12 @@ void vwgpu_mouse_map_active(void);
 int vwgpu_image_stretched(void);
 /* A text setting of vw.ini ("key_map", "pad_map"): 1 and the value in out when it is set. */
 int vwgpu_setting_text(const char *key, char *out, uint64_t size);
-/* The sticks' dead zone in percent of their travel (vw.ini stick_dead_zone). */
-int vwgpu_stick_dead_zone(void);
+/* Controller tuning in percent. Curves range from -100 (fine) to 100 (fast). */
+typedef struct {
+    int left_zone, right_zone, left_curve, right_curve, trigger_threshold;
+} VwPadTuning;
+VwPadTuning vwgpu_pad_tuning(void);
+int vwgpu_map_mouse_speed(void);
 /* Unlock True Zenoiran difficulty at the New Game prompt without a cleared save (#110). */
 int vwgpu_unlock_true_zenoiran(void);
 void vwgpu_register_true_zenoiran_slot(uint32_t *slot);

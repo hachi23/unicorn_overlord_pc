@@ -80,6 +80,7 @@ int main() {
     _putenv_s("VW_VSYNC", "");
     _putenv_s("VW_UNLOCK_TRUE_ZENOIRAN", "");
     _putenv_s("VW_SCREEN_FIT", "");
+    _putenv_s("VW_STICK_DEAD_ZONE", "");
     auto& v = VwSettings::Get();
     VwSettings::Load();
     assert(!v.unlock_true_zenoiran && vwgpu_unlock_true_zenoiran() == 0);
@@ -227,6 +228,34 @@ int main() {
     v.restart_unconfirmed = true;
     VwSettings::NotePresentedFrame();
     assert(v.restart_unconfirmed);
+    const auto defaults = vwgpu_pad_tuning();
+    assert(defaults.left_zone == 15 && defaults.right_zone == 15 && defaults.trigger_threshold == 12);
+    v.stick_dead_zone = 19;
+    assert(vwgpu_pad_tuning().right_zone == 19);
+    v.right_stick_dead_zone = 7;
+    v.left_stick_curve = -45;
+    v.right_stick_curve = 80;
+    v.map_mouse_speed = 175;
+    v.trigger_threshold = 60;
+    VwSettings::Save();
+    v.right_stick_dead_zone = -1;
+    v.left_stick_curve = 0;
+    v.right_stick_curve = 0;
+    v.map_mouse_speed = 100;
+    v.trigger_threshold = 12;
+    VwSettings::Load();
+    assert(vwgpu_map_mouse_speed() == 175);
+    const auto saved_pad = vwgpu_pad_tuning();
+    assert(saved_pad.left_zone == 19 && saved_pad.right_zone == 7);
+    assert(saved_pad.left_curve == -45 && saved_pad.right_curve == 80 && saved_pad.trigger_threshold == 60);
+    {
+        std::ofstream out(path);
+        out << "right_stick_dead_zone=105\nleft_stick_curve=-200\nright_stick_curve=250\ntrigger_threshold=0\n";
+    }
+    VwSettings::Load();
+    const auto limits = vwgpu_pad_tuning();
+    assert(limits.right_zone == VwSettings::StickDeadZoneMax && limits.left_curve == -100);
+    assert(limits.right_curve == 100 && limits.trigger_threshold == 1);
     std::remove(path);
     std::puts("PASS: graphics settings");
 }

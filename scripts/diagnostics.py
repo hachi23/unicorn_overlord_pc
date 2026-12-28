@@ -12,7 +12,8 @@ LAUNCH_KEYS = ('VW_PATCHES', 'VW_PATCHES_ONLY', 'VW_RENDER_SCALE', 'VW_ASPECT_RA
                'VW_VBLANK_HZ', 'VW_HIGH_REFRESH', 'VW_VARIABLE_FPS', 'VW_DMEM_MB', 'VW_HANG_DUMP', 'VW_MODS_ENABLED',
                'VW_FSR1', 'VW_ANIME4K', 'VW_RCAS', 'VW_VSYNC', 'VW_FPS_LIMIT', 'VW_TEXT_LANGUAGE')
 SETTING_KEYS = ('render_resolution', 'aspect_ratio', 'display_mode', 'vsync', 'fsr1', 'anime4k', 'rcas', 'rcas_strength',
-                'stick_dead_zone', 'show_fps', 'overlay_fps', 'overlay_frametime', 'overlay_scale',
+                'stick_dead_zone', 'right_stick_dead_zone', 'left_stick_curve', 'right_stick_curve',
+                'trigger_threshold', 'map_mouse_speed', 'show_fps', 'overlay_fps', 'overlay_frametime', 'overlay_scale',
                 'text_language', 'button_icons', 'renderer')
 
 

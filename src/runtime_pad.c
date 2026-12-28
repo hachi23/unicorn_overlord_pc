@@ -65,11 +65,13 @@ static uint64_t now_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,
 /* A stick through a round dead zone of zone percent (vw.ini stick_dead_zone): many sticks rest
  * off centre (issue #28), and the game took that for a held direction. Past the zone the travel
  * is rescaled, so the stick still moves smoothly from the centre to the edge. */
-static void stick(int16_t raw_x, int16_t raw_y, int zone, uint8_t *out_x, uint8_t *out_y) {
+static void stick(int16_t raw_x, int16_t raw_y, int zone, int curve, uint8_t *out_x, uint8_t *out_y) {
     float x=raw_x<-32767 ? -1.0f : raw_x/32767.0f, y=raw_y<-32767 ? -1.0f : raw_y/32767.0f;
     const float length=SDL_sqrtf(x*x+y*y), dead=(zone<0 ? 0 : zone>90 ? 90 : zone)/100.0f;
     if (length<=dead) { *out_x=*out_y=128; return; }
-    const float scale=((length>1.0f ? 1.0f : length)-dead)/(1.0f-dead)/length;
+    const float travel=((length>1.0f ? 1.0f : length)-dead)/(1.0f-dead);
+    /* Shape radial travel after the dead zone, preserving direction and both endpoints. */
+    const float scale=travel*(1.0f+curve*0.01f*(1.0f-travel))/length;
     x*=scale; y*=scale;
     const int ix=(int)SDL_floorf(128.0f+x*127.5f), iy=(int)SDL_floorf(128.0f+y*127.5f);
     *out_x=(uint8_t)(ix<0 ? 0 : ix>255 ? 255 : ix);
@@ -370,14 +372,17 @@ static void sample_host(PadData *d) {
         for (size_t i=0;i<pad_map.count;++i)
             if (SDL_GetGamepadButton(g,(SDL_GamepadButton)pad_map.entries[i].source)) d->buttons|=pad_map.entries[i].ps;
         const uint32_t mapped=d->buttons;
-        const int zone=vwgpu_stick_dead_zone();
-        stick(SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_LEFTX),SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_LEFTY),zone,&d->left_x,&d->left_y);
-        stick(SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_RIGHTX),SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_RIGHTY),zone,&d->right_x,&d->right_y);
+        const VwPadTuning tuning=vwgpu_pad_tuning();
+        stick(SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_LEFTX),SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_LEFTY),
+              tuning.left_zone,tuning.left_curve,&d->left_x,&d->left_y);
+        stick(SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_RIGHTX),SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_RIGHTY),
+              tuning.right_zone,tuning.right_curve,&d->right_x,&d->right_y);
         if (d->left_x!=128 || d->left_y!=128 || d->right_x!=128 || d->right_y!=128)
             __atomic_store_n(&last_stick_input_us,now_us(),__ATOMIC_RELAXED);
         d->l2=trigger(SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_LEFT_TRIGGER)); d->r2=trigger(SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_RIGHT_TRIGGER));
-        if (d->l2>30) d->buttons|=BTN_L2;
-        if (d->r2>30) d->buttons|=BTN_R2;
+        /* The default 12% still activates at 31/255. Digital presses still saturate in the combined mapping below. */
+        if (100*d->l2>=255*tuning.trigger_threshold) d->buttons|=BTN_L2;
+        if (100*d->r2>=255*tuning.trigger_threshold) d->buttons|=BTN_R2;
         if (mapped & BTN_L2) d->l2=255;
         if (mapped & BTN_R2) d->r2=255;
         if (SDL_GetNumGamepadTouchpads(g)>0) {
@@ -700,7 +705,9 @@ void runtime_mouse_take(float *dx, float *dy, int *window_w, int *window_h) {
     injected_mouse[0]=injected_mouse[1]=0;
     pthread_mutex_unlock(&lock);
     if (w_px<=0 || h<=0) w_px=1381, h=776;   /* the window of scripted runs */
-    *dx=x; *dy=y; *window_w=w_px; *window_h=h;
+    /* Drain relative motion even when disabled so re-enabling cannot cause a jump. */
+    const float speed=vwgpu_map_mouse_speed()/100.0f;
+    *dx=x*speed; *dy=y*speed; *window_w=w_px; *window_h=h;
 }
 
 /* Tilts the left stick toward (dx, dy) for two pad reads: after a facility menu the game keeps

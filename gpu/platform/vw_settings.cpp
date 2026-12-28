@@ -100,6 +100,16 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.restart_unconfirmed = i != 0;
     } else if (key == "stick_dead_zone") {
         v.stick_dead_zone = std::clamp(i, 0, StickDeadZoneMax);
+    } else if (key == "right_stick_dead_zone") {
+        v.right_stick_dead_zone = std::clamp(i, -1, StickDeadZoneMax);
+    } else if (key == "left_stick_curve") {
+        v.left_stick_curve = std::clamp(i, -100, 100);
+    } else if (key == "right_stick_curve") {
+        v.right_stick_curve = std::clamp(i, -100, 100);
+    } else if (key == "map_mouse_speed") {
+        v.map_mouse_speed = std::clamp(i, 0, 300);
+    } else if (key == "trigger_threshold") {
+        v.trigger_threshold = std::clamp(i, 1, 100);
     } else if (key == "renderer") {
         v.renderer = value == "shadps4" ? 1 : 0;
     } else if (key == "fps_limit") {
@@ -250,6 +260,10 @@ void Save() {
                                                         int(VwGraphics::TextLanguages.size()) - 1)]
                      .data(),
                  int(v.restart_unconfirmed.load()), v.stick_dead_zone.load());
+    std::fprintf(file, "map_mouse_speed=%d\n", v.map_mouse_speed.load());
+    std::fprintf(file, "right_stick_dead_zone=%d\nleft_stick_curve=%d\nright_stick_curve=%d\ntrigger_threshold=%d\n",
+                 v.right_stick_dead_zone.load(), v.left_stick_curve.load(), v.right_stick_curve.load(),
+                 v.trigger_threshold.load());
     std::fprintf(file, "renderer=%s\nunlock_true_zenoiran=%d\nbattle_preview=%d\nbattle_timer_freeze=%d\n",
                  v.renderer.load() == 1 ? "shadps4" : "native",
                  int(v.unlock_true_zenoiran.load()),
@@ -380,8 +394,15 @@ void SyncBattleTimer() {
 }
 } // namespace VwSettings
 
-extern "C" int vwgpu_stick_dead_zone(void) {
-    return VwSettings::Get().stick_dead_zone.load();
+extern "C" int vwgpu_map_mouse_speed(void) {
+    return VwSettings::Get().map_mouse_speed.load();
+}
+
+extern "C" VwPadTuning vwgpu_pad_tuning(void) {
+    const auto& s = VwSettings::Get();
+    const int left = s.stick_dead_zone.load(), right = s.right_stick_dead_zone.load();
+    return {left, right < 0 ? left : right, s.left_stick_curve.load(), s.right_stick_curve.load(),
+            s.trigger_threshold.load()};
 }
 
 extern "C" int vwgpu_unlock_true_zenoiran(void) {

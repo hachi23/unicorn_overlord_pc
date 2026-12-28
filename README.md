@@ -284,7 +284,13 @@ in the port's menu (Insert) > Controls. The defaults:
 | Insert | the port's menu |
 | F1 | the key list |
 
+### Controller tuning in development builds
+
+Open **Controls** in the in-game overlay. Under **Stick response and triggers**, unlink the dead zones to correct drift on one stick. A negative response gives finer movement near the center. A positive response reaches higher speeds with less travel. Zero keeps the original linear response. The L2/R2 slider adjusts when an analog trigger counts as a button press. The default is 12%.
+
 ### Mouse
+
+In development builds, **Controls → Battle map mouse** adjusts cursor speed from 0 to 300%. Try 0% if Steam Input sends unwanted mouse movement during controller play. Clicks still work. Return to 100% for the original movement speed.
 
 On the battle map the mouse moves the game's cursor (the glove); the system pointer is hidden
 over the window there. Left click is Cross and right click is Circle, everywhere. Menus are
