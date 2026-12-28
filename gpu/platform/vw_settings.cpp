@@ -42,6 +42,7 @@ std::string pad_guid, pad_name;
 std::atomic<uint64_t> pad_revision{0};
 // Empty overrides explicitly restore the factory layout, even with a custom shared layout.
 std::map<std::string, std::string> pad_bindings;
+std::map<std::string, int> pad_feedback;
 
 bool ValidGuid(std::string_view id) {
     return id.size() == 32 && id.find_first_not_of("0123456789abcdef") == id.npos &&
@@ -83,6 +84,20 @@ void Set(Values& v, const std::string& key, const std::string& value) {
             texts[key] = value;
             return;
         }
+    }
+    constexpr std::string_view feedback = "pad_feedback_";
+    if (key.starts_with(feedback) || key == "menu_feedback") {
+        int strength = 0;
+        const auto end = value.data() + value.size();
+        const auto [next, error] = std::from_chars(value.data(), end, strength);
+        if (error != std::errc{} || next != end || strength < 0 || strength > 100) return;
+        if (key == "menu_feedback") {
+            v.menu_feedback = strength;
+        } else if (const auto guid = key.substr(feedback.size()); ValidGuid(guid)) {
+            std::scoped_lock lock{text_mutex};
+            pad_feedback[guid] = strength;
+        }
+        return;
     }
     constexpr std::string_view bindings = "pad_bindings_";
     if (key.starts_with(bindings)) {
@@ -169,6 +184,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.left_stick_curve = std::clamp(i, -100, 100);
     } else if (key == "right_stick_curve") {
         v.right_stick_curve = std::clamp(i, -100, 100);
+    } else if (key == "vibration_enabled") {
+        v.vibration_enabled = i != 0;
     } else if (key == "map_mouse_speed") {
         v.map_mouse_speed = std::clamp(i, 0, 300);
     } else if (key == "trigger_threshold") {
@@ -235,14 +252,19 @@ void SelectPad(const char* guid, const char* name) {
 PadProfile CurrentPad() {
     std::scoped_lock lock{text_mutex};
     const auto* active = ActivePad();
-    return {pad_guid, pad_name, active != nullptr, active ? active->tuning : SharedPad()};
+    const auto it = pad_feedback.find(pad_guid);
+    const int feedback = active && it != pad_feedback.end() ? it->second : Get().menu_feedback.load();
+    return {pad_guid, pad_name, active != nullptr, feedback, active ? active->tuning : SharedPad()};
 }
 
 bool UseCustomPad(const std::string& guid, bool enabled) {
     std::scoped_lock lock{text_mutex};
     if (guid.empty() || guid != pad_guid) return false;
     auto& profile = pad_profiles.try_emplace(guid, PadEntry{enabled, SharedPad()}).first->second;
-    if (enabled) pad_bindings.try_emplace(guid, texts["pad_map"]);
+    if (enabled) {
+        pad_bindings.try_emplace(guid, texts["pad_map"]);
+        pad_feedback.try_emplace(guid, Get().menu_feedback.load());
+    }
     profile.enabled = enabled;
     ++pad_revision;
     return true;
@@ -256,8 +278,10 @@ bool EditPad(const PadProfile& profile) {
     const auto& t = profile.tuning;
     if (active) {
         active->tuning = t;
+        pad_feedback[pad_guid] = profile.menu_feedback;
     } else {
         auto& v = Get();
+        v.menu_feedback = profile.menu_feedback;
         v.stick_dead_zone = t.left_zone;
         v.right_stick_dead_zone = t.right_zone;
         v.left_stick_curve = t.left_curve;
@@ -274,6 +298,7 @@ void Load() {
         extras.clear();
         pad_profiles.clear();
         pad_bindings.clear();
+        pad_feedback.clear();
         texts.erase("pad_map");
         ++pad_revision;
     }
@@ -387,6 +412,7 @@ void Save() {
                                                         int(VwGraphics::TextLanguages.size()) - 1)]
                      .data(),
                  int(v.restart_unconfirmed.load()), v.stick_dead_zone.load());
+    std::fprintf(file, "vibration_enabled=%d\nmenu_feedback=%d\n", int(v.vibration_enabled.load()), v.menu_feedback.load());
     std::fprintf(file, "map_mouse_speed=%d\n", v.map_mouse_speed.load());
     std::fprintf(file, "right_stick_dead_zone=%d\nleft_stick_curve=%d\nright_stick_curve=%d\ntrigger_threshold=%d\n",
                  v.right_stick_dead_zone.load(), v.left_stick_curve.load(), v.right_stick_curve.load(),
@@ -411,6 +437,8 @@ void Save() {
             std::fprintf(file, "pad_profile_%s=%d,%d,%d,%d,%d,%d\n", guid.c_str(), int(profile.enabled),
                          t.left_zone, t.right_zone, t.left_curve, t.right_curve, t.trigger_threshold);
         }
+        for (const auto& [guid, strength] : pad_feedback)
+            std::fprintf(file, "pad_feedback_%s=%d\n", guid.c_str(), strength);
         for (const auto& [guid, spec] : pad_bindings) {
             std::fprintf(file, "pad_bindings_%s=%s\n", guid.c_str(), spec.c_str());
         }
@@ -531,6 +559,10 @@ void SyncBattleTimer() {
 
 extern "C" int vwgpu_map_mouse_speed(void) {
     return VwSettings::Get().map_mouse_speed.load();
+}
+
+extern "C" int vwgpu_vibration_enabled(void) {
+    return VwSettings::Get().vibration_enabled.load();
 }
 
 extern "C" uint64_t vwgpu_pad_revision(void) {

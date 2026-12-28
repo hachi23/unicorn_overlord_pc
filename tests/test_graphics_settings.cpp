@@ -267,6 +267,8 @@ int main() {
     assert(VwSettings::SetPadMap(first_revision, "cross=b"));
     auto profile = VwSettings::CurrentPad();
     assert(profile.custom && profile.tuning.right_zone == limits.right_zone);
+    assert(profile.menu_feedback == 0 && vwgpu_vibration_enabled());
+    profile.menu_feedback = 35;
     profile.tuning = {12, -1, -30, 60, 22};
     assert(VwSettings::EditPad(profile));
     assert(vwgpu_pad_tuning().right_zone == 12);
@@ -278,6 +280,8 @@ int main() {
     assert(VwSettings::UseCustomPad(second, true));
     assert(VwSettings::SetPadMap(vwgpu_pad_revision(), ""));
     auto other = VwSettings::CurrentPad();
+    assert(other.menu_feedback == 0);
+    v.vibration_enabled = false;
     other.tuning = {20, 10, 15, 30, 50};
     assert(VwSettings::EditPad(other));
     VwSettings::Save();
@@ -287,6 +291,7 @@ int main() {
     VwSettings::Load();
     vwgpu_select_pad(first, "One");
     assert(VwSettings::Text("pad_map") == "cross=b");
+    assert(VwSettings::CurrentPad().menu_feedback == 35 && !vwgpu_vibration_enabled());
     assert(vwgpu_pad_tuning().left_curve == -30 && vwgpu_pad_tuning().trigger_threshold == 22);
     assert(VwSettings::UseCustomPad(first, false));
     VwSettings::Save();

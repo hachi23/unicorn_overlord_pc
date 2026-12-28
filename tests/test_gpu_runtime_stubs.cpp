@@ -19,6 +19,7 @@ void runtime_thread_attach_host(const char*) {}
 void runtime_memory_gpu_protect(uintptr_t, uint64_t, int, int) { std::abort(); }
 void runtime_restart() { std::abort(); }
 void runtime_restart_with(const char*) { std::abort(); }
+int runtime_pad_pulse(uint32_t, int, int) { return 0; }
 int runtime_pad_button_count() { return 0; }
 const char* runtime_pad_button_name(int) { return ""; }
 void runtime_pad_describe(int, int, char* out, size_t size) { if (size) out[0] = 0; }

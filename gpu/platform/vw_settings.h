@@ -14,6 +14,7 @@ namespace VwSettings {
 struct PadProfile {
     std::string guid, name;
     bool custom;
+    int menu_feedback;
     VwPadTuning tuning; // right_zone = -1 keeps the two dead zones linked
 };
 
@@ -64,6 +65,8 @@ struct Values {
     std::atomic<int> left_stick_curve{0}, right_stick_curve{0};
     std::atomic<int> trigger_threshold{12};
     std::atomic<int> map_mouse_speed{100};
+    std::atomic<bool> vibration_enabled{true};
+    std::atomic<int> menu_feedback{0};
     /// Offer True Zenoiran difficulty at the New Game prompt without a cleared save (#110).
     std::atomic<bool> unlock_true_zenoiran{false};
     /// Battle Preview mode: 0 = Exact, 1 = Imperfect (5-run avg), 2 = Hidden (melisand.re, #128).

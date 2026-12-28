@@ -4,6 +4,7 @@
 #include "../src/runtime_pad.c"
 
 int vwgpu_map_mouse_speed(void) { return 100; }
+int vwgpu_vibration_enabled(void) { return 1; }
 int vwgpu_overlay_captures_input(void) { return 0; }
 void vwgpu_select_pad(const char *guid, const char *name) { (void)guid; (void)name; }
 VwPadTuning vwgpu_pad_tuning(void) { return (VwPadTuning){15,15,0,0,12}; }

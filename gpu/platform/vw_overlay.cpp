@@ -22,6 +22,7 @@ extern "C" {
 void runtime_restart(void); // src/probe.c: starts run.py again, ends this process
 void runtime_restart_with(const char* name); // the same with another command (VW_CHOOSE_GAME_COMMAND)
 // src/runtime_pad.c: button remapping (Controls tab).
+int runtime_pad_pulse(uint32_t id, int percent, int duration_ms);
 int runtime_pad_button_count(void);
 const char* runtime_pad_button_name(int i);
 void runtime_pad_describe(int keyboard, int i, char* out, size_t size);
@@ -108,8 +109,20 @@ bool clear_binding = false;
 // ImGui scrolls the viewport for analog stick events. Use the same focus
 // movement as the D-pad, keeping both input sources independent on release.
 unsigned directions[4]{};
-void Direction(ImGuiKey key, unsigned source, bool down) {
+void MenuPulse(SDL_JoystickID id) {
+    static Uint64 last = 0;
+    const Uint64 now = SDL_GetTicks();
+    if ((last && now - last < 65) || !VwSettings::Get().vibration_enabled) return;
+    const int strength = VwSettings::CurrentPad().menu_feedback;
+    if (strength) {
+        last = now;
+        runtime_pad_pulse(id, strength, 32);
+    }
+}
+
+void Direction(ImGuiKey key, unsigned source, bool down, SDL_JoystickID id) {
     auto& held = directions[key - ImGuiKey_GamepadDpadLeft];
+    if (down && !held) MenuPulse(id);
     held = down ? held | source : held & ~source;
     ImGui::GetIO().AddKeyEvent(key, held != 0);
 }
@@ -529,6 +542,32 @@ void ControlsTab() {
                                   "%d%%", ImGuiSliderFlags_AlwaysClamp);
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Raise the dead zone if the cursor or camera drifts by itself.");
+    }
+    if (ImGui::CollapsingHeader("Controller vibration")) {
+        auto& enabled = VwSettings::Get().vibration_enabled;
+        static uint64_t tested = 0;
+        static int result = 0;
+        const bool before = enabled.load();
+        Checkbox("Allow vibration in game", enabled);
+        if (before && !enabled) {
+            runtime_pad_pulse(0, 0, 0);
+            result = 0;
+        }
+        ImGui::BeginDisabled(!enabled);
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 13.0f);
+        if (ImGui::SliderInt("Overlay feedback", &profile.menu_feedback, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) {
+            edited = true;
+            result = 0;
+        }
+        if (ImGui::Button("Test vibration")) {
+            tested = revision;
+            result = runtime_pad_pulse(0, profile.menu_feedback ? profile.menu_feedback : 25, 180) ? 1 : -1;
+        }
+        ImGui::EndDisabled();
+        if (result && tested == revision)
+            ImGui::TextWrapped("%s", result > 0 ? "Test pulse sent." : "No active controller accepted vibration.");
+        else
+            ImGui::TextWrapped("Zero disables navigation pulses. The test uses 25%% strength when the slider is at zero.");
     }
     if (ImGui::CollapsingHeader("Battle map mouse")) {
         auto& speed = VwSettings::Get().map_mouse_speed;
@@ -1319,9 +1358,11 @@ bool HandleEvent(const SDL_Event& event) {
         }
         if (const ImGuiKey key = KeyFromGamepad(button); key != ImGuiKey_None) {
             if (key >= ImGuiKey_GamepadDpadLeft && key <= ImGuiKey_GamepadDpadDown)
-                Direction(key, 1, down);
-            else
+                Direction(key, 1, down, event.gbutton.which);
+            else {
+                if (down) MenuPulse(event.gbutton.which);
                 io.AddKeyEvent(key, down);
+            }
         }
         return true;
     }
@@ -1333,8 +1374,8 @@ bool HandleEvent(const SDL_Event& event) {
                 pad_navigation = true;
                 io.MouseDrawCursor = false;
             }
-            Direction(horizontal ? ImGuiKey_GamepadDpadLeft : ImGuiKey_GamepadDpadUp, 2, axis < -.45f);
-            Direction(horizontal ? ImGuiKey_GamepadDpadRight : ImGuiKey_GamepadDpadDown, 2, axis > .45f);
+            Direction(horizontal ? ImGuiKey_GamepadDpadLeft : ImGuiKey_GamepadDpadUp, 2, axis < -.45f, event.gaxis.which);
+            Direction(horizontal ? ImGuiKey_GamepadDpadRight : ImGuiKey_GamepadDpadDown, 2, axis > .45f, event.gaxis.which);
             return true;
         }
         if (event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER) {

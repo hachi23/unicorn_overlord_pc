@@ -39,6 +39,14 @@ The runtime recalls controller button mappings, both dead zones, their linked st
 
 Profiles use the SDL controller identifier. Identical models can share a profile. USB, Bluetooth and Steam Input can present different identifiers for the same device. If the checkbox is absent, the runtime is using shared settings.
 
+## In-game overlay feedback
+
+Under **Controls → Controller vibration**, raise **Overlay feedback** above zero for a short pulse on directional input and button navigation in the settings overlay. Feedback is off by default. Enable **Remember controls for this model** first to save a separate intensity for the current controller.
+
+**Test vibration** sends a short pulse at the chosen strength, or 25% when navigation pulses are off. A successful test means SDL accepted the request. Some controllers and wireless receivers lack motor support. Uncheck **Allow vibration in game** to stop active vibration and mute all runtime requests across controllers, including the test. The launcher's navigation setting is independent.
+
+This preview does not generate combat impacts or vibrate in the game's own menus.
+
 ## In-game controller tuning
 
 Open the overlay with Insert or R3 + L2, then open **Controls → Stick response and triggers**. The original 15% dead zone applies to both sticks until you unlink them. Raise the affected stick’s dead zone just enough to stop unwanted movement. Negative response values slow fine movements near the center, while positive values speed them up. Full travel is preserved. Use **Reset stick and trigger settings** to restore linked dead zones, linear response and 12% trigger activation.

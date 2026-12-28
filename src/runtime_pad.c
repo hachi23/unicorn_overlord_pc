@@ -677,12 +677,27 @@ static ABI int32_t pad_info(int32_t handle, ControllerInfo *info) {
     pthread_mutex_unlock(&lock);
     return 0;
 }
+/* Overlay feedback targets the active controller only. Zero intensity cancels a pulse. */
+int runtime_pad_pulse(uint32_t id, int percent, int duration_ms) {
+    if (percent<0 || percent>100 || duration_ms<0 || duration_ms>250) return 0;
+    pthread_mutex_lock(&lock);
+    SDL_Gamepad *g=gamepad;
+    int sent=0;
+    if (g && SDL_GamepadConnected(g) && (!id || SDL_GetGamepadID(g)==id) &&
+        (!percent || vwgpu_vibration_enabled())) {
+        const uint16_t power=(uint16_t)(percent*65535/100);
+        sent=SDL_RumbleGamepad(g,power,power,(uint32_t)duration_ms);
+    }
+    pthread_mutex_unlock(&lock);
+    return sent;
+}
+
 static ABI int32_t pad_vibration(int32_t handle, const uint8_t *param) {
     if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
     if (!param) return ERR_INVALID_ARG;
     pthread_mutex_lock(&lock);
     SDL_Gamepad *g=current_gamepad();
-    if (g) SDL_RumbleGamepad(g,(uint16_t)(param[0]*257),(uint16_t)(param[1]*257),1000);
+    if (g && vwgpu_vibration_enabled()) SDL_RumbleGamepad(g,(uint16_t)(param[0]*257),(uint16_t)(param[1]*257),1000);
     pthread_mutex_unlock(&lock);
     return 0;
 }

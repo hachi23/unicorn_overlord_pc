@@ -3,6 +3,16 @@
 #include <unistd.h>
 #include "../src/runtime_pad.c"
 
+static int vibration=1, pulses;
+static Uint16 motor_low, motor_high;
+int vwgpu_vibration_enabled(void) { return vibration; }
+static bool SDLCALL receive_pulse(void *user, Uint16 low, Uint16 high) {
+    (void)user;
+    ++pulses;
+    motor_low=low;
+    motor_high=high;
+    return true;
+}
 static int capture, mouse_speed=100;
 static char selected_guid[33];
 static uint64_t revision;
@@ -65,6 +75,7 @@ int main(void) {
     desc.button_mask=(1u<<SDL_GAMEPAD_BUTTON_COUNT)-1;
     desc.axis_mask=(1u<<SDL_GAMEPAD_AXIS_COUNT)-1;
     desc.name="vw test controller";
+    desc.Rumble=receive_pulse;
     desc.vendor_id=0x1d50;
     desc.product_id=0x6189;
     desc.ntouchpads=1;
@@ -80,6 +91,19 @@ int main(void) {
     SDL_UpdateGamepads();
     assert(pad_read_state(1,&data)==0);
     assert(selected_guid[0]);
+    assert(runtime_pad_pulse(id,25,32));
+    assert(pulses && motor_low==16383 && motor_high==16383);
+    assert(!runtime_pad_pulse(id+1,100,32));
+    assert(!runtime_pad_pulse(id,101,32) && !runtime_pad_pulse(id,20,251));
+    assert(motor_low==16383);
+    vibration=0;
+    assert(runtime_pad_pulse(0,0,0) && !motor_low && !motor_high);
+    assert(!runtime_pad_pulse(id,50,32));
+    const uint8_t motors[]={128,255};
+    assert(pad_vibration(1,motors)==0 && !motor_low && !motor_high);
+    vibration=1;
+    assert(pad_vibration(1,motors)==0 && motor_low==32896 && motor_high==65535);
+    assert(runtime_pad_pulse(0,0,0));
     assert(gamepad && data.touch_count==2 && (data.buttons & BTN_TOUCHPAD));
     assert(data.touches[0].x==1439 && data.touches[0].y==471 && data.touches[0].id==0);
     assert(data.touches[1].x==480 && data.touches[1].y==942 && data.touches[1].id==1);
@@ -145,6 +169,7 @@ int main(void) {
     memcpy(original_guid,selected_guid,sizeof(original_guid));
     assert(SDL_DetachVirtualJoystick(id));
     assert(!current_gamepad() && !selected_guid[0]);
+    assert(!runtime_pad_pulse(id,25,32));
     id=SDL_AttachVirtualJoystick(&desc);
     assert(id!=0 && current_gamepad() && !strcmp(original_guid,selected_guid));
     assert(SDL_DetachVirtualJoystick(id));
