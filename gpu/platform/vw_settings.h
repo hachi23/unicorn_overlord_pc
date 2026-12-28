@@ -64,6 +64,7 @@ struct Values {
     std::atomic<bool> touch_controls{true};
     std::atomic<int> touch_opacity{75};
     std::atomic<int> touch_scale{100};
+    std::atomic<bool> adaptive_thermal{false};
     std::atomic<bool> reduced_effects{true};
     bool startup_reduced_effects = true;
 #endif

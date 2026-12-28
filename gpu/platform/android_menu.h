@@ -522,6 +522,9 @@ void AndroidPerformanceTab(float u) {
     TouchSegmentRow("FPS limit", "Lower cap reduces heat and battery drain while keeping full speed",
                     s.fps_limit, fps_short, fps_vals, 4, u, env_locked);
 
+    TouchToggleAtomic("Adaptive thermal limit",
+                      "Cap at 40 or 30 FPS when hot. Recover after a minute of cooling.",
+                      s.adaptive_thermal, u, env_locked);
     TouchSection("Quality (Applied on Restart)", u);
     TouchToggleAtomic("Lower resolution effects",
                       "Render 720p lighting/mask layers at 640x360 (recommended for 60 FPS)",

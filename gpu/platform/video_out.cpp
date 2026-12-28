@@ -23,6 +23,10 @@
 #include "platform.h"
 #include "vw_overlay.h"
 #include "vw_settings.h"
+#ifdef __ANDROID__
+#include <android/thermal.h>
+#include "thermal_limit.h"
+#endif
 
 namespace Platform::VideoOut {
 namespace {
@@ -174,10 +178,41 @@ void FlipThread() {
     const u32 preset_limit = limit_fixed               ? Number("VW_FPS_LIMIT", 0)
                              : Number("VW_VBLANK_HZ", 60) ? 0u
                                                           : std::min<u32>(DisplayHz(), 120);
+#ifdef __ANDROID__
+    struct ThermalMonitor {
+        AThermalManager* manager = nullptr;
+        VwThermal::Limiter limiter;
+        int64_t next = 0;
+        ~ThermalMonitor() { if (manager) AThermal_releaseManager(manager); }
+        u32 adjust(u32 fps) {
+            if (!VwSettings::Get().adaptive_thermal.load(std::memory_order_relaxed)) {
+                limiter = {};
+                next = 0;
+                return fps;
+            }
+            const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            if (now >= next) {
+                next = now + 5;
+                if (!manager) manager = AThermal_acquireManager();
+                const int status = manager ? AThermal_getCurrentThermalStatus(manager) : -1;
+                limiter.sample(status, now);
+                std::printf("Thermal: status %d, adaptive cap %u, effective limit %u\n",
+                            status, limiter.cap, limiter.apply(fps));
+            }
+            return limiter.apply(fps);
+        }
+    } thermal;
+#endif
     const auto current_limit = [&] {
         if (limit_fixed) return preset_limit;
         const u32 menu = u32(std::max(VwSettings::Get().fps_limit.load(std::memory_order_relaxed), 0));
-        return menu && (!preset_limit || menu < preset_limit) ? menu : preset_limit;
+        const u32 selected = menu && (!preset_limit || menu < preset_limit) ? menu : preset_limit;
+#ifdef __ANDROID__
+        return thermal.adjust(selected);
+#else
+        return selected;
+#endif
     };
     const auto period = std::chrono::nanoseconds(1000000000 / vblank_hz);
     u32 frame_limit = current_limit();

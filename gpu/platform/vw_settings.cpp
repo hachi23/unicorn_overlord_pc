@@ -98,6 +98,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.touch_opacity = std::clamp(i, 20, 100);
     } else if (key == "touch_scale") {
         v.touch_scale = std::clamp(i, 70, 130);
+    } else if (key == "adaptive_thermal") {
+        v.adaptive_thermal = i != 0;
     } else if (key == "reduced_effects") {
         v.reduced_effects = i != 0;
 #endif
@@ -226,6 +228,7 @@ void Save() {
 #ifdef __ANDROID__
     std::fprintf(file, "touch_controls=%d\ntouch_opacity=%d\ntouch_scale=%d\n",
                  int(v.touch_controls.load()), v.touch_opacity.load(), v.touch_scale.load());
+    std::fprintf(file, "adaptive_thermal=%d\n", int(v.adaptive_thermal.load()));
     std::fprintf(file, "reduced_effects=%d\n", int(v.reduced_effects.load()));
 #endif
     std::fprintf(file,
