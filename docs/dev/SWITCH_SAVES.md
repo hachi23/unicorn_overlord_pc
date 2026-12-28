@@ -9,8 +9,7 @@ renown, world map, towns and stationed guards.
 Limits:
 
 - A save made during a battle (the autosave usually is) shows "Load failed because the game
-  version has changed. Restarting stage." The battle snapshot is not converted. The game then
-  starts that stage again from its beginning.
+  version has changed. Restarting stage." The battle snapshot is not converted. The game attempts to restart the stage. The battle save in #143 can remain on a black screen after this prompt.
 - The test save's final stage ("Unicorn Overlord") hangs when it starts, on the native renderer
   and on the v1.5.x shadPS4 build alike. Present waits for GPU work that never finishes. It looks
   like a port problem on that stage, not the conversion: everything else in the same save works.
@@ -61,7 +60,7 @@ sub-inits line up block by block. The Switch build is AArch64 and pads some fiel
 | 0x0 | 0x0 | 0x20AEA1 | Header, money, items, characters, units, bonds... the same |
 | 0x20AEA4 | 0x20AEA8 | 350 x 0xD8 | Town records: 0xF0 each on the Switch |
 | 0x21D5F4 | 0x21F6C8 | 0x419 | The same |
-| 0x21DA10 | 0x21FAF0 | 0xCFE00 | The same (shift 0x20E0) |
+| 0x21DA10 | 0x21FAF0 | 0xCFE00 | Overworld data, including the gathering spots described below (shift 0x20E0) |
 | 0x2ED810 | 0x2EF8F0 | 0x1280 | Zero in every save seen; not copied (a 0x10 shift inside is not located) |
 | 0x2EEA90 | 0x2F0B80 | to 0x4D35F8 | The same (shift 0x20F0), including block B (0x425DA0, 0xAD858 bytes) |
 | 0x4D35F8 | 0x4D56E8 | 0x40 | Flags of a 512-entry table |
@@ -110,3 +109,33 @@ before replacing a changed slot, preserves later progress and prints a count.
 Zero changes means no known matches. It does not guarantee full conversion.
 Test in game by loading a previously affected stage and checking the prompt,
 then saving and reloading. The regression tests use synthetic files.
+
+## Gathering spots and old imports (#143)
+
+An older import can crash when leaving the overworld, even when reloading the
+same slot. The gathering spot table in the overworld data has a different
+layout on Switch. The symbol counts start at desktop offset 0x21DA10.
+Type 22 is the last populated group in the affected saves. Its first record
+moves with the earlier variable-length groups.
+
+Each Switch record takes 0x90 bytes. Copy the first 12 bytes, the four bytes
+at +0x10, and the common 0x70-byte symbol at +0x20. This produces a 0x80-byte
+desktop record. Without the conversion, map teardown can use an item ID as
+the type index when removing a symbol.
+
+Close the game and keep a separate copy of your saves. Prefer importing the
+original Switch files again if you have no newer progress. To repair an older
+import in place, launch with `--repair-switch-save 7` for slot 7. The source
+command above also repairs intact arrays.
+
+Saving again after a bad import can overwrite gathering spots. If the known
+damage pattern is present, the launcher offers a separate recovery choice.
+Declining leaves the file untouched. Accepting omits damaged spots, which can
+leave resources missing from the map. From source, use
+`python3 scripts/switch_save.py --salvage data/user 7` only if you accept this loss.
+The original is backed up before replacement. The game rotates backups, so
+keep your separate copy.
+
+In the reported test pair, slot 7 retained 417 of 535 spots through recovery.
+Slot 8 converted all 535. Loading slot 7 twice returned to the overworld.
+Loading slot 8 after slot 7 reached the separate battle version warning.

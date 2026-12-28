@@ -607,8 +607,8 @@ def failure_hint(log_text):
     """An explanation for a failure the log shows, or ''."""
     if re.search(r"save data 'SAVEDATA\d+' mounted [^\n]*read-only", log_text) and re.search(
             r'guest offset 0x(?:4435d0|4436eb|444200)\b', log_text, re.IGNORECASE):
-        return ('A save failed to load. If you imported a Switch battle save, try an overworld '
-                'save instead. Keep the original files. You can recover earlier slots from '
+        return ('An older Switch import may have misaligned map records. Reimport the original '
+                'Switch files or run --repair-switch-save SLOT. You can restore backups from '
                 'data/user/savedata_backups. See issue #143.\n\n')
     if 'Display connection lost (X11)' in log_text:
         return 'The game lost its connection to the display server. Restart the game once the display is available.\n\n'
@@ -1044,6 +1044,36 @@ def main(key):
         root = tk_root()
         try:
             export_diagnostics(root, data, load_settings(data, game_info).get('game_dir', ''))
+        finally:
+            root.destroy()
+        sys.exit(0)
+    if '--repair-switch-save' in args:
+        from tkinter import messagebox
+        import switch_save
+        root = tk_root()
+        title = 'Repair a Switch import'
+        user = Path(os.environ.get('VW_USER_DIR', data / 'user'))
+        try:
+            after = args[args.index('--repair-switch-save') + 1:]
+            if not after or not after[0].isdecimal():
+                raise ValueError('Specify the slot number after --repair-switch-save.')
+            slot = int(after[0])
+            if not messagebox.askyesno(title, f'Close the game first. Back up saves and repair '
+                                       f'previously imported Switch slot {slot}?', parent=root):
+                sys.exit(0)
+            try:
+                changed = switch_save.repair(user, slot, data / 'out' / 'eboot.elf')
+            except switch_save.DamagedSpots as error:
+                if not messagebox.askyesno(title, f'{error}\n\nOmit those gathering spots? '
+                                           'They may disappear from the map. Choose No to leave '
+                                           'the slot untouched.', default=messagebox.NO, parent=root):
+                    sys.exit(0)
+                changed = switch_save.repair(user, slot, data / 'out' / 'eboot.elf', allow_partial=True)
+            messagebox.showinfo(title, f'Updated {changed} records in slot {slot}.' if changed
+                                else 'No repairable records found.', parent=root)
+        except (ValueError, OSError) as error:
+            messagebox.showerror(title, str(error), parent=root)
+            sys.exit(1)
         finally:
             root.destroy()
         sys.exit(0)

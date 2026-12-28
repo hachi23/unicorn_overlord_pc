@@ -15,7 +15,10 @@ is the same bytes, moved. Found by comparing the two builds' save init code (PS4
   (only the low 20 and 8 bits are used).
 - The Switch pads its arrays more: the rest of the file is 0x20E0-0x2CF0 bytes later there.
 
+- Gathering spots have a 0x20-byte prefix on Switch and 0x10 bytes on desktop.
+
 usage: switch_save.py --repair <user folder> <slot>
+       switch_save.py --salvage <user folder> <slot>  (omit damaged gathering spots)
        switch_save.py <Switch save folder or file> <user folder (data/user)> [slot]
 A folder imports UCSAVEFILE00_AUTOSAVE.DAT to slot 0 (Auto) and UCSAVEFILE0n.DAT to slot n;
 a single file goes to the slot given. A UCGLOBALDATA.DAT next to the saves brings the clear
@@ -54,6 +57,68 @@ def is_switch_save(data):
     return len(data) == SWITCH_SIZE and data[4:8] == MAGIC and struct.unpack_from('<I', data, 8)[0] == VERSION
 
 
+# The overworld symbol stream follows 24 counts and occupies a fixed 512 KiB.
+# Gathering spots (type 22) have a 0x70-byte common symbol after their item,
+# quantity, timer and state. Switch aligns the state and symbol to 16 bytes.
+SYMBOL_COUNTS = 0x21DA10
+SYMBOL_START = SYMBOL_COUNTS + 0x60
+SYMBOL_END = SYMBOL_START + 0x80000
+SPOT_COUNT = SYMBOL_COUNTS + 22 * 4
+
+
+class DamagedSpots(ValueError):
+    """A previous save has overwritten part of the original Switch array."""
+
+
+def convert_spots(data, *, repair=False, allow_partial=False):
+    """Repack Switch gathering spots in a desktop-sized buffer (#143)."""
+    def word(pos):
+        return struct.unpack_from('<I', data, pos)[0]
+
+    count = word(SPOT_COUNT)
+    if not count:
+        return 0
+    if count > (SYMBOL_END - SYMBOL_START) // 0x90 or word(SPOT_COUNT + 4):
+        raise ValueError('Unexpected overworld symbol counts')
+
+    def spot(pos):
+        return word(pos) == 22 and word(pos - 16) in (4, 12)
+
+    # Earlier groups vary in size. Identify the run by its repeated type and
+    # flags, then verify the entire run before modifying any bytes.
+    previous = next((t for t in range(21, -1, -1) if word(SYMBOL_COUNTS + 4*t)), None)
+    candidates = [p for p in range(SYMBOL_START + 0x30, SYMBOL_END - count * 0x90 + 0x31, 16)
+                  if spot(p) and (count == 1 or spot(p + 0x90))
+                  and (p == SYMBOL_START + 0x30 if previous is None else
+                       p >= SYMBOL_START + 0x90 and word(p - 0x90) == previous)]
+    if not candidates and repair:
+        return 0
+    if len(candidates) != 1:
+        raise ValueError('Cannot uniquely locate Switch gathering spots')
+    start = candidates[0] - 0x30
+    end = start + count * 0x90
+    rows = [i for i in range(start, end, 0x90) if spot(i + 0x30)]
+    lost = count - len(rows)
+    if lost:
+        # Older imports saved again by the game can have a truncated tail.
+        # Never discard records on import or during ordinary repair.
+        # A desktop re-save writes only count * 0x80 bytes. Every eighth
+        # Switch row overlaps the desktop field that rewrites type 22 to 20.
+        used = (count * 0x80 + 0x8f) // 0x90
+        if (not repair or count < 9 or any(data[start + count * 0x80:SYMBOL_END])
+                or any(word(start + i * 0x90 + 0x30) != (20 if i % 8 == 4 else 22)
+                       for i in range(used))
+                or len(rows) != used - (used + 3) // 8):
+            raise ValueError('Unexpected Switch gathering spot layout')
+        if not allow_partial:
+            raise DamagedSpots(f'{lost} of {count} gathering spots are damaged. Reimport the original '
+                             'Switch save or use --salvage to omit damaged spots.')
+    packed = b''.join(data[i:i+12] + data[i+16:i+20] + data[i+32:i+144] for i in rows)
+    data[start:end] = packed.ljust(end - start, b'\0')
+    struct.pack_into('<I', data, SPOT_COUNT, len(rows))
+    return len(rows)
+
+
 def convert(switch, keys=None):
     """The PS4 save for a Switch save (bytes)."""
     if not is_switch_save(switch):
@@ -75,6 +140,7 @@ def convert(switch, keys=None):
         if any(v & ~mask for v in values):
             raise ValueError('table at 0x%X has values the PS4 save cannot hold' % s)
         struct.pack_into('<%dI' % count, ps4, p, *values)
+    convert_spots(ps4)
     switch_names.translate(ps4, switch_names.dictionary() if keys is None else keys, switch)
     return bytes(ps4)
 
@@ -200,7 +266,7 @@ def import_all(source, user_dir, slot=None, eboot=None, *, selected=None):
     return [(s, path) for s, path, _ in converted]
 
 
-def repair(user_dir, slot, eboot=None):
+def repair(user_dir, slot, eboot=None, *, allow_partial=False):
     """Repair a previously imported slot without resetting subsequent progress."""
     from save_backup import backup
     if not 0 <= slot < SLOTS:
@@ -213,7 +279,8 @@ def repair(user_dir, slot, eboot=None):
     if not eboot_path.is_file():
         print(f'Warning: {eboot_path} not found; using reduced built-in name dictionary', file=sys.stderr)
     keys = switch_names.dictionary(eboot_path)
-    count = switch_names.translate(data, keys)
+    count = convert_spots(data, repair=True, allow_partial=allow_partial)
+    count += switch_names.translate(data, keys)
     if count:
         backup(user_dir)
         f = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
@@ -231,10 +298,10 @@ def main(argv):
     if len(argv) not in (3, 4):
         raise SystemExit(__doc__)
     try:
-        if argv[1] == '--repair':
+        if argv[1] in ('--repair', '--salvage'):
             if len(argv) != 4:
                 raise SystemExit(__doc__)
-            print('Name keys updated:', repair(argv[2], int(argv[3])))
+            print('Records updated:', repair(argv[2], int(argv[3]), allow_partial=argv[1] == '--salvage'))
             return
         done = import_all(argv[1], argv[2], int(argv[3]) if len(argv) == 4 else None)
     except (ValueError, OSError) as error:
