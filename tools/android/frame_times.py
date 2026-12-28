@@ -2,7 +2,9 @@
 """Report recent presented frame intervals for the running Android game via adb."""
 import argparse
 import bisect
+import json
 import math
+from pathlib import Path
 import statistics
 import subprocess
 import time
@@ -53,7 +55,10 @@ def device_stats():
             echo cpu ${p##*/} "$cap" "$max"
         done
         read -r busy total 2>/dev/null < /sys/class/kgsl/kgsl-3d0/gpubusy && echo gpu "$busy" "$total"
-        dumpsys battery | grep 'temperature:'
+        dumpsys battery | grep -E 'temperature:|level:|powered:'
+        for pid in $(pidof com.vwport.unicornoverlord); do
+            awk '/^VmRSS:/ {print "rss_kib", $2}' /proc/$pid/status 2>/dev/null
+        done
         dumpsys thermalservice | grep 'Thermal Status'
         focus=$(dumpsys window displays | grep mCurrentFocus)
         if [ -z "$focus" ]; then focus=$(dumpsys window | grep mCurrentFocus); fi
@@ -90,19 +95,73 @@ def summarize_stats(samples):
         yield f"Maximum thermal status {max(thermal)}"
 
 
+def performance(times):
+    ordered = sorted(times)
+    if not ordered or ordered[0] <= 0:
+        raise ValueError("Expected positive presentation intervals")
+    count = len(ordered)
+    slow = ordered[-math.ceil(count / 100):]
+    return dict(intervals=count, seconds=sum(times) / 1000, fps=1000 / statistics.mean(times),
+                low_1pct_fps=1000 / statistics.mean(slow), median_ms=statistics.median(times),
+                p95_ms=ordered[math.ceil(0.95 * count) - 1],
+                p99_ms=ordered[math.ceil(0.99 * count) - 1], worst_ms=ordered[-1])
+
+
+def report(times, samples):
+    result = performance(times)
+    minutes = []
+    elapsed = 0
+    start = 0
+    boundary = 60000
+    for end, interval in enumerate(times, 1):
+        elapsed += interval
+        if elapsed >= boundary or end == len(times):
+            minutes.append(performance(times[start:end]))
+            start = end
+            boundary = (elapsed // 60000 + 1) * 60000
+    result['windows'] = minutes
+    if samples:
+        result['device_summary'] = list(summarize_stats(samples))
+        levels, rss = [], []
+        powered = False
+        for sample in samples:
+            for line in sample.splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[1].isdigit():
+                    if parts[0] == 'level:':
+                        levels.append(int(parts[1]))
+                    elif parts[0] == 'rss_kib':
+                        rss.append(int(parts[1]))
+                if parts[-2:] == ['powered:', 'true']:
+                    powered = True
+        if len(levels) >= 2 and not powered and all('powered: false' in s for s in samples):
+            result['battery_drop_points'] = levels[0] - levels[-1]
+        if rss:
+            result.update(peak_rss_kib=max(rss), median_rss_kib=statistics.median(rss))
+    return result
+
+
 def capture(seconds, samples=None):
     if samples is not None:
-        samples.append(device_stats())
+        first = device_stats()
+        if 'unfocused' in first:
+            raise SystemExit("Game lost focus or focus unavailable during capture")
+        samples.append(first)
     previous = presentation_times(history())
     if not previous:
         raise SystemExit("No initial frame for UnicornActivity")
     last = previous[-1]
     times = []
     deadline = time.monotonic() + seconds
+    next_sample = deadline - seconds + 5
     while (remaining := deadline - time.monotonic()) > 0:
         time.sleep(min(0.5, remaining))
-        if samples is not None:
-            samples.append(device_stats())
+        if samples is not None and (deadline - remaining >= next_sample or remaining <= 0.5):
+            sample = device_stats()
+            if 'unfocused' in sample:
+                raise SystemExit("Game lost focus or focus unavailable during capture")
+            samples.append(sample)
+            next_sample += 5
         current = presentation_times(history())
         if last not in current:
             raise SystemExit("Lost presentation history during capture")
@@ -118,6 +177,7 @@ if __name__ == "__main__":
                         help="Capture consecutive frames for this duration instead of reading recent history")
     parser.add_argument("--device-stats", action="store_true",
                         help="Sample CPU limits, GPU load, battery and focus alongside a timed capture")
+    parser.add_argument("--report", type=Path, help="Write a new JSON report with per-minute frame statistics")
     parser.add_argument("--histogram", action="store_true",
                         help="Count presentation intervals in 60 Hz timing buckets")
     args = parser.parse_args()
@@ -132,10 +192,16 @@ if __name__ == "__main__":
         print(*list(summarize_stats(samples)), sep="\n")
     if not times:
         raise SystemExit("No presentation history available for UnicornActivity")
-    p95 = sorted(times)[math.ceil(0.95 * len(times)) - 1]
+    metrics = report(times, samples)
+    if args.report:
+        with args.report.open("x", encoding="utf-8") as out:
+            json.dump(metrics, out, indent=2)
+            out.write("\n")
+    p95 = metrics['p95_ms']
     print(f"{len(times)} intervals over {sum(times)/1000:.2f} s, "
           f"{1000/statistics.mean(times):.1f} FPS, "
-          f"median {statistics.median(times):.2f} ms, p95 {p95:.2f} ms")
+          f"median {statistics.median(times):.2f} ms, p95 {p95:.2f} ms, "
+          f"p99 {metrics['p99_ms']:.2f} ms, 1% low {metrics['low_1pct_fps']:.1f} FPS")
     if args.histogram:
         a, b, c, d = frame_histogram(times)
         print(f"Intervals in ms  <=16.8 {a}  (16.8,33.4] {b}  (33.4,50.1] {c}  >50.1 {d}")

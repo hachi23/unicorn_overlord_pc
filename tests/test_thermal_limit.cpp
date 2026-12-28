@@ -2,6 +2,15 @@
 #include "../gpu/platform/thermal_limit.h"
 #include <cassert>
 int main() {
+    VwThermal::Limiter lcd, oled;
+    lcd.sample(2, 0, 60);
+    oled.sample(2, 0, 90);
+    assert(lcd.apply(60) == 30 && oled.apply(60) == 45);
+    oled.sample(3, 5, 90);
+    for (int sec = 10; sec <= 70; sec += 5) oled.sample(0, sec, 90);
+    assert(oled.apply(60) == 45);
+    for (int sec = 75; sec <= 130; sec += 5) oled.sample(0, sec, 90);
+    assert(oled.apply(60) == 60);
     VwThermal::Limiter t;
     assert(t.apply(0) == 0);
     t.sample(2, 0);

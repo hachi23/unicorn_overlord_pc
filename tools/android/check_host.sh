@@ -11,3 +11,4 @@ javac -d "$tmp" "$src"/{BuildStore,DataMod,InstallStore,MissionMod}.java tests/a
 for suite in DataMod InstallStore MissionMod; do
     java -ea -cp "$tmp" "com.vwport.unicornoverlord.${suite}Test"
 done
+python3 -m unittest discover -s tests -p test_android_frame_times.py

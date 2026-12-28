@@ -196,7 +196,7 @@ void FlipThread() {
                 next = now + 5;
                 if (!manager) manager = AThermal_acquireManager();
                 const int status = manager ? AThermal_getCurrentThermalStatus(manager) : -1;
-                limiter.sample(status, now);
+                limiter.sample(status, now, DisplayHz());
                 std::printf("Thermal: status %d, adaptive cap %u, effective limit %u\n",
                             status, limiter.cap, limiter.apply(fps));
             }

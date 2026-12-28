@@ -46,3 +46,20 @@ class FrameTimesTest(unittest.TestCase):
     def test_missing_history(self, read, sleep):
         with self.assertRaisesRegex(SystemExit, "Lost presentation history"):
             frame_times.capture(1)
+
+    def test_per_minute_report(self):
+        samples = ["USB powered: false\nlevel: 90\nrss_kib 200", "USB powered: false\nlevel: 89\nrss_kib 400"]
+        result = frame_times.report([20] * 3000 + [40] * 1500, samples)
+        self.assertEqual([w["fps"] for w in result["windows"]], [50, 25])
+        self.assertEqual(result["low_1pct_fps"], 25)
+        self.assertEqual(result["p99_ms"], 40)
+        self.assertEqual(result["peak_rss_kib"], 400)
+        self.assertEqual(result["battery_drop_points"], 1)
+        samples.append("USB powered: true\nlevel: 91")
+        self.assertNotIn("battery_drop_points", frame_times.report([20], samples))
+
+    def test_worst_one_percent(self):
+        result = frame_times.performance([10] * 198 + [30, 50])
+        self.assertEqual(result["low_1pct_fps"], 25)
+        self.assertEqual(result["p99_ms"], 10)
+        self.assertEqual(result["worst_ms"], 50)

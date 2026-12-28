@@ -523,7 +523,7 @@ void AndroidPerformanceTab(float u) {
                     s.fps_limit, fps_short, fps_vals, 4, u, env_locked);
 
     TouchToggleAtomic("Adaptive thermal limit",
-                      "Cap at 40 or 30 FPS when hot. Recover after a minute of cooling.",
+                      "Limit to 30–45 FPS when hot. Recover in one-minute steps.",
                       s.adaptive_thermal, u, env_locked);
     TouchSection("Quality (Applied on Restart)", u);
     TouchToggleAtomic("Lower resolution effects",

@@ -11,19 +11,27 @@ struct Limiter {
     int64_t since = 0;
     int64_t last = -1;
 
-    void sample(int status, int64_t seconds) {
+    void sample(int status, int64_t seconds, unsigned hz = 120) {
         if (status < 0) {
             last = -1;
             return;
         }
-        const unsigned requested = status >= 3 ? 30 : status == 2 ? 40 : 0;
+        const unsigned balanced = hz && hz % 40 == 0 ? 40 : hz && hz % 45 == 0 ? 45 : 30;
+        const unsigned requested = status >= 3 ? 30 : status == 2 ? balanced : 0;
         if (last < 0 || seconds - last > 10 || requested != pending) {
             pending = requested;
             since = seconds;
         }
         last = seconds;
         if (!cap || (requested && requested <= cap) || seconds - since >= 60)
-            cap = requested;
+        {
+            if (!requested && cap == 30 && balanced > 30) {
+                cap = balanced;
+                since = seconds;
+            } else {
+                cap = requested;
+            }
+        }
     }
 
     unsigned apply(unsigned user) const {
