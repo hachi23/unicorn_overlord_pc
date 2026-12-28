@@ -140,3 +140,16 @@ keep your separate copy.
 In the reported test pair, slot 7 retained 417 of 535 spots through recovery.
 Slot 8 converted all 535. Loading slot 7 twice returned to the overworld.
 Loading slot 8 after slot 7 reached the separate battle version warning.
+
+### Restart a battle from a separate overworld copy
+
+If a previously imported manual battle save stalls at the version warning,
+close the game and launch with `--recover-switch-stage 8 9`. Replace 8 with
+the imported slot and 9 with an empty manual slot. The launcher checks for an
+overworld stage script and map records, repairs the copy and updates the load
+list. It refuses occupied slots. The source stays unchanged.
+
+Load the new slot and enter the stage from the map. This restarts the battle
+and loses the current turn in the copy. The original battle snapshot remains
+in the source slot. Tested on the auxiliary battle in issue 143. Other stages,
+including scripted story battles and autosaves, may not support recovery.

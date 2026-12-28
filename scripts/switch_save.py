@@ -294,6 +294,56 @@ def repair(user_dir, slot, eboot=None, *, game_dir=None, allow_partial=False):
     return count
 
 
+def recover_stage(user_dir, slot, destination, eboot=None, *, game_dir=None):
+    """Create a separate overworld slot for a Switch battle that cannot resume."""
+    from save_backup import backup
+    if not 0 <= slot < SLOTS or not 1 <= destination < SLOTS or slot == destination:
+        raise ValueError('Choose a different empty manual slot from 1 to 99.')
+    title = title_dir(user_dir)
+    source = title / f'SAVEDATA{slot}' / 'UCSAVEFILE.DATA'
+    data = bytearray(source.read_bytes())
+    if (len(data) != PS4_SIZE or struct.unpack_from('<4sII', data, 4) != (MAGIC, VERSION, PS4_SIZE)
+            or struct.unpack_from('<II', data, 0x2c) != (3, 1)
+            or not data.startswith(b'Script/ST_OW_', 0x2eea90)
+            or not struct.unpack_from('<I', data, SPOT_COUNT)[0]):
+        raise ValueError('This slot is not a supported overworld battle save.')
+    index = title / 'GLOBALDATA' / 'UCGLOBALDATA.DAT'
+    original = index.read_bytes()
+    offset = TABLE + destination * RECORD
+    record = original[offset:offset + RECORD]
+    if (original[4:8] != b'UCSG' or len(record) != RECORD
+            or (any(record) and record[4:8] != b'FNSD')):
+        raise ValueError('The destination is occupied or the save index is invalid.')
+    folder = title / f'SAVEDATA{destination}'
+    if folder.exists():
+        raise ValueError('The destination already has save files.')
+    convert_spots(data, repair=True)
+    keys = switch_names.dictionary(eboot or Path(user_dir).resolve().parent / 'out' / 'eboot.elf', game_dir)
+    switch_names.translate(data, keys)
+    data[0x10] = destination
+    struct.pack_into('<II', data, 0x2c, 1, 0)
+    backup(user_dir)
+    folder.mkdir()
+    target = folder / 'UCSAVEFILE.DATA'
+    staged = None
+    try:
+        target.write_bytes(data)
+        with tempfile.NamedTemporaryFile(dir=index.parent, delete=False) as temp:
+            staged = Path(temp.name)
+            temp.write(original[:offset] + data[:RECORD] + original[offset + RECORD:])
+        if index.read_bytes() != original:
+            raise ValueError('The save list changed. Close the game and try again.')
+        staged.replace(index)
+    except Exception:
+        target.unlink(missing_ok=True)
+        folder.rmdir()
+        raise
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
+    return target
+
+
 def main(argv):
     if len(argv) not in (3, 4):
         raise SystemExit(__doc__)

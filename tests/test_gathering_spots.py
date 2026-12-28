@@ -80,3 +80,41 @@ class GatheringSpots(unittest.TestCase):
             cpk.write(root / 'UnicornPatch.CPK', {script: (archive, script)})
             keys = switch_names.dictionary(game_dir=root)
             self.assertEqual(keys[switch_names.switch_key(name)], switch_names.ps4_key(name))
+
+    def test_stage_recovery_creates_separate_overworld_slot(self):
+        from test_switch_save import global_data
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            user = Path(tmp)
+            title = ss.title_dir(user)
+            index = title / 'GLOBALDATA' / 'UCGLOBALDATA.DAT'
+            index.parent.mkdir(parents=True)
+            global_bytes = global_data()
+            dest = ss.TABLE + 9 * ss.RECORD
+            global_bytes[dest+4:dest+8] = b'FNSD'
+            index.write_bytes(global_bytes)
+            data = self.sample()
+            data[16] = 8
+            data[44] = 3
+            data[48] = 1
+            data[0x2eea90:0x2eea9d] = b'Script/ST_OW_'
+            original = ss.import_save(user, 8, data)
+            before = index.read_bytes()
+            for slot in (0, 8, 100):
+                with self.assertRaises(ValueError):
+                    ss.recover_stage(user, 8, slot)
+            with patch.object(Path, 'replace', side_effect=OSError('write failed')):
+                with self.assertRaises(OSError):
+                    ss.recover_stage(user, 8, 9)
+            self.assertEqual(index.read_bytes(), before)
+            self.assertFalse((title / 'SAVEDATA9').exists())
+            target = ss.recover_stage(user, 8, 9)
+            after = target.read_bytes()
+            self.assertEqual(original.read_bytes(), data)
+            self.assertEqual(after[16], 9)
+            self.assertEqual(struct.unpack_from('<II', after, 44), (1, 0))
+            self.assertEqual(index.read_bytes(), before[:dest] + after[:72] + before[dest+72:])
+            with self.assertRaises(ValueError):
+                ss.recover_stage(user, 8, 9)
+            with self.assertRaises(ValueError):
+                ss.recover_stage(user, 9, 10)

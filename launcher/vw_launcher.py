@@ -1048,6 +1048,30 @@ def main(key):
         finally:
             root.destroy()
         sys.exit(0)
+    if '--recover-switch-stage' in args:
+        from tkinter import messagebox
+        import switch_save
+        root = tk_root()
+        title = 'Recover a Switch battle save'
+        try:
+            after = args[args.index('--recover-switch-stage') + 1:]
+            if len(after) != 2 or not all(n.isdecimal() for n in after):
+                raise ValueError('Give the source and empty destination slots, e.g. --recover-switch-stage 8 9')
+            slot, destination = map(int, after)
+            if messagebox.askyesno(title, f'Close the game first. Make an overworld copy of slot '
+                                    f'{slot} in empty slot {destination}? The original stays intact. '
+                                    'You will need to restart the battle from the map.',
+                                    default=messagebox.NO, parent=root):
+                user = Path(os.environ.get('VW_USER_DIR', data / 'user'))
+                switch_save.recover_stage(user, slot, destination, data / 'out' / 'eboot.elf',
+                                          game_dir=load_settings(data).get('game_dir'))
+                messagebox.showinfo(title, f'Load slot {destination} and enter the stage from the map.', parent=root)
+        except (ValueError, OSError) as error:
+            messagebox.showerror(title, str(error), parent=root)
+            sys.exit(1)
+        finally:
+            root.destroy()
+        sys.exit(0)
     if '--repair-switch-save' in args:
         from tkinter import messagebox
         import switch_save
