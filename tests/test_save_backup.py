@@ -87,6 +87,16 @@ class SaveBackupTest(unittest.TestCase):
         self.assertEqual(self.save.read_text(), 'oldest')
         self.assertEqual(len(save_backup.list_backups(self.user)), save_backup.KEEP)
 
+    def test_same_second_pruning_preserves_latest_and_unrelated_directories(self):
+        note = save_backup.backups_dir(self.user) / 'manual' / 'keep'
+        write(note, 'independent data')
+        for i in range(14):
+            write(self.save, str(i))
+            newest = save_backup.backup(self.user, now=self.clock)
+            self.assertEqual(save_backup.list_backups(self.user)[0], newest.name)
+        self.assertEqual(note.read_text(), 'independent data')
+        self.assertEqual(len(save_backup.list_backups(self.user)), save_backup.KEEP)
+
     def test_restore_rejects_unknown_or_unsafe_names(self):
         write(self.save, 'v')
         for name in ('missing', '..', '../savedata', ''):

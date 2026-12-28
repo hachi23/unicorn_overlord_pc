@@ -8,6 +8,7 @@ first backs up the current saves, so it can always be undone.
 import datetime
 import filecmp
 from pathlib import Path
+import re
 import shutil
 import tempfile
 
@@ -22,7 +23,14 @@ def backups_dir(user_dir):
 def list_backups(user_dir):
     """Backup names, newest first."""
     root = backups_dir(user_dir)
-    return sorted((p.name for p in root.iterdir() if p.is_dir() and not p.is_symlink()), reverse=True) if root.is_dir() else []
+    if not root.is_dir():
+        return []
+    snapshots = []
+    for path in root.iterdir():
+        match = re.fullmatch(r'([0-9]{8}-[0-9]{6})(?:-([0-9]+))?', path.name)
+        if match and not path.is_symlink() and path.is_dir():
+            snapshots.append((match[1], int(match[2] or 1), path.name))
+    return [name for _, _, name in sorted(snapshots, reverse=True)]
 
 
 def _has_saves(savedata):
@@ -42,7 +50,12 @@ def _copy(user_dir, now):
     root.mkdir(parents=True, exist_ok=True)
     base = (now or datetime.datetime.now()).strftime(STAMP)
     target, n = root / base, 2
-    while target.exists():
+    for name in list_backups(user_dir):
+        if name == base or name.startswith(base + '-'):
+            suffix = int(name[len(base) + 1:] or 1) + 1
+            target = root / f'{base}-{suffix}'
+            break
+    while target.exists() or target.is_symlink():
         target, n = root / f'{base}-{n}', n + 1
     with tempfile.TemporaryDirectory(prefix='.backup-', dir=user_dir) as staging:
         incoming = Path(staging) / 'incoming'

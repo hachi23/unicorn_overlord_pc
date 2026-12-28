@@ -4,7 +4,7 @@ These changes follow v1.9.2. Close the game before editing any saves. Keep a sep
 
 ## Launch recovery and performance
 
-Select **Image → Safe launch** or use `--safe-mode`. The launcher offers this after two unsuccessful exits. It uses a temporary 720p, 30 FPS configuration, bypasses the native pipeline cache and disables mods and external patches. Launch normally to use your existing configuration again. Safe launch still uses your real saves.
+Select **Image → Safe launch** or use `--safe-mode`. The launcher offers this after two unsuccessful exits. It uses a temporary 720p, 30 FPS configuration with VSync off, bypasses the native pipeline cache and disables mods and external patches. Launch normally to use your existing configuration again. Safe launch still uses your real saves.
 
 Choose a preset under **Image** and review the individual options before Play. On Steam Deck try the 40 FPS preset at 40 or 80 Hz, 45 FPS at 90 Hz, or Battery at 30 FPS. Open the controller overlay with R3 + L2. Hardware and driver overrides may lock individual options.
 

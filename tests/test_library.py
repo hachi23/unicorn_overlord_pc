@@ -115,6 +115,7 @@ class SaveLibrary(unittest.TestCase):
         self.assertEqual(env['VW_MODS_ENABLED'], '0')
         self.assertNotIn('VW_RENDER_SCALE', env)
         self.assertEqual(graphics_options.read_ini(env['VW_CONFIG'])['render_resolution'], '720p')
+        self.assertEqual(graphics_options.read_ini(env['VW_CONFIG'])['vsync'], '0')
 
     def test_backup_failure_never_publishes_partial_snapshot(self):
         with patch('save_backup.shutil.copytree', side_effect=OSError('disk full')), self.assertRaises(OSError):
