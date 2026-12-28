@@ -48,6 +48,7 @@ typedef struct {
 } VwPadTuning;
 /* The runtime selects its active SDL controller on connection and clears it on removal. */
 void vwgpu_select_pad(const char *guid, const char *name);
+uint64_t vwgpu_pad_revision(void);
 VwPadTuning vwgpu_pad_tuning(void);
 int vwgpu_map_mouse_speed(void);
 /* Unlock True Zenoiran difficulty at the New Game prompt without a cleared save (#110). */

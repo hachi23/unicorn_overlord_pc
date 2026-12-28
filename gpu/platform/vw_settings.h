@@ -19,6 +19,7 @@ struct PadProfile {
 
 PadProfile CurrentPad();
 bool EditPad(const PadProfile& profile);
+bool SetPadMap(uint64_t revision, const std::string& spec);
 bool UseCustomPad(const std::string& guid, bool enabled);
 
 struct Values {

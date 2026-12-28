@@ -209,19 +209,28 @@ static ButtonMap pad_defaults, key_defaults;
 
 /* Order: the defaults, then the in-game Controls tab (vw.ini pad_map/key_map), then the
  * environment. */
+static uint32_t pending_buttons, previous_buttons;
 static void load_button_maps(void) {
     static bool loaded;
-    if (loaded) return;
-    loaded=true;
-    pad_defaults=pad_map;
-    key_defaults=key_map;
+    static uint64_t revision;
+    const uint64_t selected=vwgpu_pad_revision();
+    if (loaded && revision==selected) return;
     char saved[1024];
-    int pad=0, keys=0;
-    if (vwgpu_setting_text("pad_map",saved,sizeof(saved))) pad+=apply_button_map(&pad_map,saved,false);
-    if (vwgpu_setting_text("key_map",saved,sizeof(saved))) keys+=apply_button_map(&key_map,saved,true);
-    pad+=apply_button_map(&pad_map,getenv("VW_PAD_MAP"),false);
-    keys+=apply_button_map(&key_map,getenv("VW_KEY_MAP"),true);
-    if (pad || keys) printf("Runtime: pad map: %d gamepad and %d keyboard buttons remapped\n",pad,keys);
+    if (!loaded) {
+        loaded=true;
+        pad_defaults=pad_map;
+        key_defaults=key_map;
+        if (vwgpu_setting_text("key_map",saved,sizeof(saved))) apply_button_map(&key_map,saved,true);
+        apply_button_map(&key_map,getenv("VW_KEY_MAP"),true);
+    } else {
+        pending_buttons=previous_buttons=0;
+    }
+    revision=selected;
+    pad_map=pad_defaults;
+    int count=0;
+    if (vwgpu_setting_text("pad_map",saved,sizeof(saved))) count+=apply_button_map(&pad_map,saved,false);
+    count+=apply_button_map(&pad_map,getenv("VW_PAD_MAP"),false);
+    if (count) printf("Runtime: pad map: %d gamepad buttons remapped\n",count);
 }
 
 /* The in-game Controls tab (gpu/shim/vw_overlay.cpp): PS4 button i of ps_names, its host
@@ -581,7 +590,6 @@ static void update_button_icons(void) {
 static int hold_after_capture;
 /* Keep short digital presses between gameplay updates. Extra reads must
  * not consume replay samples, stick nudges, or advance guest repeat timers. */
-static uint32_t pending_buttons, previous_buttons;
 void runtime_pad_between_updates(void) {
     pthread_mutex_lock(&lock);
     if (opened && !hold_after_capture && !vwgpu_overlay_captures_input()) {

@@ -39,6 +39,9 @@ struct PadEntry {
 };
 std::map<std::string, PadEntry> pad_profiles;
 std::string pad_guid, pad_name;
+std::atomic<uint64_t> pad_revision{0};
+// Empty overrides explicitly restore the factory layout, even with a custom shared layout.
+std::map<std::string, std::string> pad_bindings;
 
 bool ValidGuid(std::string_view id) {
     return id.size() == 32 && id.find_first_not_of("0123456789abcdef") == id.npos &&
@@ -80,6 +83,15 @@ void Set(Values& v, const std::string& key, const std::string& value) {
             texts[key] = value;
             return;
         }
+    }
+    constexpr std::string_view bindings = "pad_bindings_";
+    if (key.starts_with(bindings)) {
+        const auto guid = key.substr(bindings.size());
+        if (ValidGuid(guid) && value.size() < 1024) {
+            std::scoped_lock lock{text_mutex};
+            pad_bindings[guid] = value;
+        }
+        return;
     }
     constexpr std::string_view prefix = "pad_profile_";
     if (key.starts_with(prefix)) {
@@ -181,6 +193,10 @@ void Set(Values& v, const std::string& key, const std::string& value) {
 
 std::string Text(const std::string& key) {
     std::scoped_lock lock{text_mutex};
+    if (key == "pad_map" && ActivePad()) {
+        const auto it = pad_bindings.find(pad_guid);
+        if (it != pad_bindings.end()) return it->second;
+    }
     const auto it = texts.find(key);
     return it == texts.end() ? std::string{} : it->second;
 }
@@ -188,6 +204,18 @@ std::string Text(const std::string& key) {
 void SetText(const std::string& key, const std::string& value) {
     std::scoped_lock lock{text_mutex};
     texts[key] = value;
+}
+
+bool SetPadMap(uint64_t revision, const std::string& spec) {
+    std::scoped_lock lock{text_mutex};
+    if (revision != pad_revision.load()) {
+        // Discard a remap interrupted by a device change and refresh the live binding table.
+        ++pad_revision;
+        return false;
+    }
+    if (ActivePad()) pad_bindings[pad_guid] = spec;
+    else texts["pad_map"] = spec;
+    return true;
 }
 
 Values& Get() {
@@ -199,6 +227,7 @@ void SelectPad(const char* guid, const char* name) {
     std::scoped_lock lock{text_mutex};
     pad_guid = guid && ValidGuid(guid) ? guid : "";
     pad_name = name ? name : "Controller";
+    ++pad_revision;
     if (!pad_guid.empty())
         std::printf("Settings: %s stick and trigger settings selected\n", ActivePad() ? "controller-specific" : "shared");
 }
@@ -213,7 +242,9 @@ bool UseCustomPad(const std::string& guid, bool enabled) {
     std::scoped_lock lock{text_mutex};
     if (guid.empty() || guid != pad_guid) return false;
     auto& profile = pad_profiles.try_emplace(guid, PadEntry{enabled, SharedPad()}).first->second;
+    if (enabled) pad_bindings.try_emplace(guid, texts["pad_map"]);
     profile.enabled = enabled;
+    ++pad_revision;
     return true;
 }
 
@@ -242,6 +273,9 @@ void Load() {
         std::scoped_lock lock{text_mutex};
         extras.clear();
         pad_profiles.clear();
+        pad_bindings.clear();
+        texts.erase("pad_map");
+        ++pad_revision;
     }
     const auto enabled = [](const char* key) {
         const char* value = std::getenv(key);
@@ -377,6 +411,9 @@ void Save() {
             std::fprintf(file, "pad_profile_%s=%d,%d,%d,%d,%d,%d\n", guid.c_str(), int(profile.enabled),
                          t.left_zone, t.right_zone, t.left_curve, t.right_curve, t.trigger_threshold);
         }
+        for (const auto& [guid, spec] : pad_bindings) {
+            std::fprintf(file, "pad_bindings_%s=%s\n", guid.c_str(), spec.c_str());
+        }
         for (const auto& [key, value] : extras) {
             std::fprintf(file, "%s=%s\n", key.c_str(), value.c_str());
         }
@@ -494,6 +531,10 @@ void SyncBattleTimer() {
 
 extern "C" int vwgpu_map_mouse_speed(void) {
     return VwSettings::Get().map_mouse_speed.load();
+}
+
+extern "C" uint64_t vwgpu_pad_revision(void) {
+    return VwSettings::pad_revision.load();
 }
 
 extern "C" void vwgpu_select_pad(const char* guid, const char* name) {

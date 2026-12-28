@@ -5,7 +5,10 @@
 
 static int capture, mouse_speed=100;
 static char selected_guid[33];
+static uint64_t revision;
+uint64_t vwgpu_pad_revision(void) { return revision; }
 void vwgpu_select_pad(const char *guid, const char *name) {
+    ++revision;
     if (guid) assert(strlen(guid)==32 && name && !strcmp(name,"vw test controller"));
     snprintf(selected_guid,sizeof(selected_guid),"%s",guid ? guid : "");
 }

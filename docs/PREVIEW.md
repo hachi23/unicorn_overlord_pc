@@ -31,9 +31,11 @@ The Saves tab shows the recorded date and format when available. **Delete manual
 
 ## Automatic controller profiles
 
-Connect a controller and open **Controls** in the in-game overlay. Check **Remember stick and trigger settings for this model** before tuning the sticks. The first profile copies the current shared settings. Close the overlay to save your changes.
+Connect a controller and open **Controls** in the in-game overlay. Check **Remember controls for this model** before changing bindings or tuning the sticks. The first profile copies the current shared settings. Close the overlay to save your changes.
 
-The runtime recalls both dead zones, their linked state, both response curves and the trigger threshold when that model reconnects. Uncheck the option to return to shared settings. Checking it again recalls the saved profile. Reset affects only the currently selected settings.
+The runtime recalls controller button mappings, both dead zones, their linked state, both response curves and the trigger threshold when that model reconnects. Uncheck the option to return to shared settings. Checking it again recalls the saved profile. Reset affects only the currently selected settings.
+
+**Reset controller** returns the current button layout to factory defaults. With a model profile enabled, this leaves the shared layout intact. **Reset keyboard** always applies globally. If you disconnect the controller during a remap, start that remap again after reconnecting.
 
 Profiles use the SDL controller identifier. Identical models can share a profile. USB, Bluetooth and Steam Input can present different identifiers for the same device. If the checkbox is absent, the runtime is using shared settings.
 
@@ -41,4 +43,4 @@ Profiles use the SDL controller identifier. Identical models can share a profile
 
 Open the overlay with Insert or R3 + L2, then open **Controls → Stick response and triggers**. The original 15% dead zone applies to both sticks until you unlink them. Raise the affected stick’s dead zone just enough to stop unwanted movement. Negative response values slow fine movements near the center, while positive values speed them up. Full travel is preserved. Use **Reset stick and trigger settings** to restore linked dead zones, linear response and 12% trigger activation.
 
-If Steam Input produces unwanted mouse movement, try **Controls → Battle map mouse → Cursor speed** at zero. This keeps mouse clicks active. The normal value is 100%. Mouse speed and button mappings remain shared.
+If Steam Input produces unwanted mouse movement, try **Controls → Battle map mouse → Cursor speed** at zero. This keeps mouse clicks active. The normal value is 100%. Mouse speed and keyboard mappings remain shared.

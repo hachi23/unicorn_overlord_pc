@@ -7,7 +7,14 @@ int vwgpu_map_mouse_speed(void) { return 100; }
 int vwgpu_overlay_captures_input(void) { return 0; }
 void vwgpu_select_pad(const char *guid, const char *name) { (void)guid; (void)name; }
 VwPadTuning vwgpu_pad_tuning(void) { return (VwPadTuning){15,15,0,0,12}; }
-int vwgpu_setting_text(const char *key, char *out, uint64_t size) { (void)key; (void)out; (void)size; return 0; }
+static uint64_t revision;
+static const char *layout;
+uint64_t vwgpu_pad_revision(void) { return revision; }
+int vwgpu_setting_text(const char *key, char *out, uint64_t size) {
+    if (!layout || strcmp(key,"pad_map")) return 0;
+    snprintf(out,size,"%s",layout);
+    return 1;
+}
 uintptr_t runtime_lookup(const RuntimeExport *table, size_t count, const char *name) {
     (void)table; (void)count; (void)name;
     return 0;
@@ -75,6 +82,17 @@ int main(void) {
     runtime_pad_reset(1);
     runtime_pad_spec(1,text,sizeof(text));
     assert(!text[0]);
+    runtime_pad_describe(0,0,text,sizeof(text));
+    assert(!strcmp(text,"A / Cross"));
+    runtime_pad_bind(1,0,SDL_SCANCODE_X);
+    layout="cross=b,circle=a";
+    ++revision;
+    runtime_pad_describe(0,0,text,sizeof(text));
+    assert(!strcmp(text,"B / Circle"));
+    runtime_pad_describe(1,0,text,sizeof(text));
+    assert(!strcmp(text,"X"));
+    layout=NULL;
+    ++revision;
     runtime_pad_describe(0,0,text,sizeof(text));
     assert(!strcmp(text,"A / Cross"));
     puts("PASS: pad and key maps");

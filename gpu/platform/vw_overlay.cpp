@@ -80,6 +80,7 @@ bool key_hint_shown = false;
 // Controls tab: the PS4 button waiting for a new key (keyboard) or pad button, -1 none.
 int binding_button = -1;
 bool binding_keyboard = false;
+uint64_t binding_revision = 0;
 // The game's text dialog (SetTextEntry), guarded by imgui_mutex.
 std::atomic<bool> text_entry_active{false};
 std::string text_entry_prompt, text_entry_text;
@@ -437,20 +438,20 @@ void PerformanceTab() {
 }
 
 // The remapping as vw.ini keeps it (key_map, pad_map); saved when the menu closes.
-void StoreButtonMaps() {
+void StoreButtonMap(bool keyboard, uint64_t revision) {
     char spec[1024];
-    runtime_pad_spec(1, spec, sizeof(spec));
-    VwSettings::SetText("key_map", spec);
-    runtime_pad_spec(0, spec, sizeof(spec));
-    VwSettings::SetText("pad_map", spec);
+    runtime_pad_spec(keyboard, spec, sizeof(spec));
+    if (keyboard) VwSettings::SetText("key_map", spec);
+    else if (!VwSettings::SetPadMap(revision, spec)) return;
     dirty = true;
 }
 
 void ProposeBinding(int source) {
+    if (!binding_keyboard && binding_revision != vwgpu_pad_revision()) return;
     conflict = runtime_pad_conflict(binding_keyboard, binding_button, source);
     if (conflict == -1) {
         runtime_pad_bind(binding_keyboard, binding_button, source);
-        StoreButtonMaps();
+        StoreButtonMap(binding_keyboard, binding_revision);
     } else {
         pending_target = binding_button;
         pending_source = source;
@@ -509,11 +510,12 @@ void ControlsTab() {
     if (!profile.guid.empty()) {
         ImGui::TextWrapped("Controller: %s", profile.name.c_str());
         bool custom = profile.custom;
-        if (ImGui::Checkbox("Remember stick and trigger settings for this model", &custom)) {
+        if (ImGui::Checkbox("Remember controls for this model", &custom)) {
             if (VwSettings::UseCustomPad(profile.guid, custom)) dirty = true;
             profile = VwSettings::CurrentPad();
         }
     }
+    const auto revision = vwgpu_pad_revision();
     auto& tuning = profile.tuning;
     bool edited = false;
     ImGui::PushID(profile.guid.c_str());
@@ -590,11 +592,12 @@ void ControlsTab() {
                 if (ImGui::Button(text, ImVec2(-FLT_MIN, 0))) {
                     binding_button = i;
                     binding_keyboard = keyboard;
+                    binding_revision = revision;
                 }
                 if ((ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) ||
                     (ImGui::IsItemFocused() && clear_binding)) {
                     runtime_pad_bind(keyboard, i, -1); // right click: clear
-                    StoreButtonMaps();
+                    StoreButtonMap(keyboard, revision);
                 }
                 ImGui::PopID();
             }
@@ -603,6 +606,12 @@ void ControlsTab() {
     }
     if (pending_target >= 0 && !ImGui::IsPopupOpen("Binding conflict")) ImGui::OpenPopup("Binding conflict");
     if (pending_target >= 0 && ImGui::BeginPopupModal("Binding conflict", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (!pending_keyboard && binding_revision != revision) {
+            pending_target = -1;
+            ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+            return;
+        }
         if (conflict == -2) ImGui::TextUnformatted("This key also controls a stick or the touchpad.");
         else ImGui::Text("This input already controls %s.", labels[conflict]);
         ImGui::Text("Also bind it to %s?", labels[pending_target]);
@@ -614,7 +623,7 @@ void ControlsTab() {
         ImGui::SameLine();
         if (ImGui::Button("Bind both") && pending_target >= 0) {
             runtime_pad_bind(pending_keyboard, pending_target, pending_source);
-            StoreButtonMaps();
+            StoreButtonMap(pending_keyboard, binding_revision);
             pending_target = -1;
             ImGui::CloseCurrentPopup();
         }
@@ -624,13 +633,13 @@ void ControlsTab() {
     if (!pad_only) {
         if (ImGui::Button("Reset keyboard")) {
             runtime_pad_reset(1);
-            StoreButtonMaps();
+            StoreButtonMap(true, revision);
         }
         ImGui::SameLine();
     }
     if (ImGui::Button("Reset controller")) {
         runtime_pad_reset(0);
-        StoreButtonMaps();
+        StoreButtonMap(false, revision);
     }
 }
 

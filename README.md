@@ -286,7 +286,7 @@ in the port's menu (Insert) > Controls. The defaults:
 
 ### Controller tuning in development builds
 
-Open **Controls** in the in-game overlay. Enable **Remember stick and trigger settings for this model** to [recall tuning automatically](docs/PREVIEW.md#automatic-controller-profiles) on reconnect. Under **Stick response and triggers**, unlink the dead zones to correct drift on one stick. A negative response gives finer movement near the center. A positive response reaches higher speeds with less travel. Zero keeps the original linear response. The L2/R2 slider adjusts when an analog trigger counts as a button press. The default is 12%.
+Open **Controls** in the in-game overlay. Enable **Remember controls for this model** to [recall button mappings and tuning automatically](docs/PREVIEW.md#automatic-controller-profiles) on reconnect. Under **Stick response and triggers**, unlink the dead zones to correct drift on one stick. A negative response gives finer movement near the center. A positive response reaches higher speeds with less travel. Zero keeps the original linear response. The L2/R2 slider adjusts when an analog trigger counts as a button press. The default is 12%.
 
 ### Mouse
 
