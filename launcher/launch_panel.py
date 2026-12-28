@@ -61,6 +61,11 @@ IMAGE = [
 ]
 RENDERER = ('renderer', 'Renderer', {'native': 'Native', 'shadps4': 'shadPS4'})
 HINT = {
+    'mods': 'Manage installed mods and profiles.',
+    'switch': 'Choose the original Switch save folder to start an import.',
+    'diagnostics': 'Review the latest log before exporting a diagnostics archive.',
+    'folder': 'Open the active desktop save folder.',
+    'cache': 'Review generated shaders and Vulkan pipelines. Clearing them forces a rebuild.',
     'render_resolution': 'Higher settings sharpen edges and use more GPU power.',
     'aspect_ratio': '16:10 shows more above and below on the Deck.',
     'display_mode': 'Borderless fills the desktop. Windowed allows resizing.',
@@ -273,6 +278,7 @@ class Panel:
             ('diagnostics', 'Diagnostics', {'0': 'Review log'}),
             ('folder', 'Save location', {'0': 'Open folder'}),
             ('feedback', 'Launcher vibration', {'0': 'Off', '10': 'Light', '25': 'Medium', '50': 'Strong'}),
+            ('cache', 'Shader cache', {'0': 'Review / clear'}),
             ('test_pad', 'Controller test', {'0': 'Vibrate'}),
         ]
         self.pages.append(tools)
@@ -358,7 +364,7 @@ class Panel:
         if k in self.locked:
             self.draw()
             return
-        if k != 'execute':
+        if k not in ('execute', 'cache'):
             self.confirming = False
         if self.tabs[self.page] == 'Tools' and k != 'feedback':
             self.tool_action(k)
@@ -396,7 +402,23 @@ class Panel:
 
     def tool_action(self, key):
         try:
-            if key == 'test_pad':
+            if key == 'cache':
+                import shader_cache
+                if self.confirming:
+                    self.confirming = False
+                    shader_cache.clear(self.data, self.user, self.cache_snapshot)
+                    self.cache_snapshot = None
+                    self.message = 'Shader cache cleared. The next launch may take longer.'
+                else:
+                    self.cache_snapshot = shader_cache.inventory(self.data, self.user)
+                    if self.cache_snapshot:
+                        size = sum(item[0] for item in self.cache_snapshot.values()) / (1024 * 1024)
+                        self.confirming = True
+                        self.message = (f'Clear {len(self.cache_snapshot)} files ({size:.2f} MiB)? '
+                                        'Close the game first. Confirm again to clear or Back to cancel.')
+                    else:
+                        self.message = 'No managed shader cache files found.'
+            elif key == 'test_pad':
                 if self.pad and self.pad.rumble(int(self.values['feedback']) or 25, 180):
                     self.message = 'Vibration sent.'
                 else:
@@ -704,7 +726,7 @@ class Panel:
         if self.focus >= 0:
             key = rows[self.focus][0]
             help_text = HINT.get(key, 'Close Steam before adding a new shortcut.')
-            if self.tabs[self.page] == 'Tools':
+            if key in ('feedback', 'test_pad'):
                 help_text = 'Vibration applies to launcher navigation only. Test sends a short pulse even when off.'
             if key in ('preset', 'safe'):
                 help_text = 'Safe launch uses temporary 720p settings at 30 FPS without mods or external patches.'

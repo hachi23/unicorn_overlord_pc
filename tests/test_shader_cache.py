@@ -42,3 +42,51 @@ class ShaderCacheTest(unittest.TestCase):
                 helper.write_bytes(b'v6')
                 with self.assertRaises(OSError):
                     shader_cache.prepare(helper, root, root, lambda args: 1)
+
+    def test_cleanup_preserves_unmanaged_files_and_unfinished_generations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            native = data / 'custom-user' / 'native_shaders'
+            native.mkdir(parents=True)
+            prefix = 'shaders-' + 'a' * 16 + '-' + 'b' * 16 + '-'
+            ready, busy, other = [data / 'out' / (prefix + suffix)
+                                  for suffix in ('ready123', 'busy1234', 'notes')]
+            for folder in (ready, busy, other):
+                folder.mkdir(parents=True)
+                (folder / '546af9ea.spv').touch()
+            for folder in (ready, other):
+                (folder / 'ready').touch()
+            pipeline = 'pipelines-v1-00001002-000067ef-06802005-' + 'a' * 32 + '-c6-b0.bin'
+            for name in ('stamp', 'pipelines.bin', 'pipelines.txt', pipeline, 'aa00ff12.spv'):
+                (native / name).touch()
+            keep = [native / 'notes.spv', native / (pipeline + '.12.tmp'), native / 'pipelines-v1-user.bin',
+                    native.parent / 'save.dat']
+            for path in keep:
+                path.write_bytes(b'keep')
+            snapshot = shader_cache.inventory(data, native.parent)
+            self.assertEqual(len(snapshot), 7)
+            shader_cache.clear(data, native.parent, snapshot)
+            self.assertFalse(ready.exists())
+            for path in keep:
+                self.assertEqual(path.read_bytes(), b'keep')
+            for folder in (busy, other):
+                self.assertTrue((folder / '546af9ea.spv').exists())
+            self.assertFalse(shader_cache.inventory(data, native.parent))
+
+    def test_cleanup_ignores_links(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            outside = data / 'other'
+            outside.mkdir()
+            target = outside / 'pipelines.bin'
+            target.write_bytes(b'keep')
+            try:
+                (data / 'native_shaders').symlink_to(outside, target_is_directory=True)
+            except OSError:
+                self.skipTest('symlinks unavailable')
+            self.assertFalse(shader_cache.inventory(data, data))
+            (data / 'native_shaders').unlink()
+            (data / 'native_shaders').mkdir()
+            (data / 'native_shaders' / 'pipelines.bin').symlink_to(target)
+            self.assertFalse(shader_cache.inventory(data, data))
+            self.assertEqual(target.read_bytes(), b'keep')

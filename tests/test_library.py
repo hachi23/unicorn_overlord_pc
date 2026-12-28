@@ -106,6 +106,36 @@ class SaveLibrary(unittest.TestCase):
             panel.key('Return')
             self.assertTrue(lib.slot_file(self.user, 9).is_file())
 
+    def test_cache_review_cancel_change_and_clear(self):
+        panel = launch_panel.Panel.__new__(launch_panel.Panel)
+        panel.data, panel.user = self.user.parent, self.user
+        panel.tabs, panel.pages = ['Tools'], [[('cache', 'Shader cache', {'0': 'Review / clear'})]]
+        panel.page = panel.focus = 0
+        panel.confirming = False
+        panel.draw = lambda: None
+        panel.locked = {}
+        cache = self.user / 'native_shaders' / 'pipelines.bin'
+        cache.parent.mkdir()
+        cache.write_bytes(b'original')
+        panel.key('Return')
+        self.assertTrue(panel.confirming)
+        self.assertIn('MiB', panel.message)
+        panel.key('Escape')
+        self.assertFalse(panel.confirming)
+        self.assertEqual(cache.read_bytes(), b'original')
+        panel.focus = 0
+        panel.key('Return')
+        cache.write_bytes(b'new')
+        panel.key('Return')
+        self.assertIn('changed', panel.message)
+        self.assertTrue(cache.exists())
+        panel.key('Return')
+        panel.key('Return')
+        self.assertFalse(cache.exists())
+        self.assertTrue(self.index.exists())
+        panel.key('Return')
+        self.assertIn('No managed', panel.message)
+
     def test_safe_launch_keeps_preferences(self):
         path = self.user / 'vw.ini'
         path.write_text('render_resolution=4K')

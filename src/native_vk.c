@@ -15,6 +15,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 #include <inttypes.h>
 #include <stdint.h>
@@ -196,29 +198,67 @@ static VkPhysicalDeviceMemoryProperties memory_properties;
  * Constants are read through GPU addresses into the frame's ring (push constants). */
 static VkDescriptorSetLayout bindless_layout;
 static VkPipelineLayout pipeline_layout;
-/* The driver's compiled pipelines, kept in <shader dir>/pipelines.bin: a shader's first use then
- * stutters only once per machine, not once per start. Saved every few seconds after new ones. */
+/* Vulkan cache data is local to a device/driver. The v1 file is a driver blob
+ * followed by a checksum for detecting interrupted or damaged writes. */
 static VkPipelineCache pipeline_cache;
-static int pipeline_cache_dirty;
-static void pipeline_cache_open(void) {
-    char path[1100];
-    snprintf(path, sizeof(path), "%s/pipelines.bin", shader_dir);
-    void *data = NULL;
-    long bytes = 0;
-    const char *safe = getenv("VW_SAFE_MODE");
-    FILE *f = safe && !strcmp(safe, "1") ? NULL : fopen(path, "rb");
-    if (f) {
-        fseek(f, 0, SEEK_END);
-        bytes = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        data = bytes > 0 ? malloc((size_t)bytes) : NULL;
-        if (!data || fread(data, 1, (size_t)bytes, f) != (size_t)bytes) bytes = 0;
-        fclose(f);
+static int pipeline_cache_dirty, pipeline_safe_mode;
+static char pipeline_path[1200];
+static uint64_t memory_hash(const uint8_t *p, size_t n);
+enum { MAX_CACHE_BYTES = 256 * 1024 * 1024 };
+
+static void pipeline_cache_path(const VkPhysicalDeviceProperties *gpu, int blur) {
+    char uuid[2*VK_UUID_SIZE + 1];
+    for (unsigned i = 0; i < VK_UUID_SIZE; ++i)
+        snprintf(uuid + 2*i, 3, "%02x", (unsigned)gpu->pipelineCacheUUID[i]);
+    snprintf(pipeline_path, sizeof(pipeline_path), "%s/pipelines-v1-%08x-%08x-%08x-%s-c%d-b%d.bin",
+             shader_dir, gpu->vendorID, gpu->deviceID, gpu->driverVersion, uuid, CONVERTER_VERSION, !!blur);
+}
+
+static int cache_matches(const void *data, size_t bytes, const VkPhysicalDeviceProperties *gpu) {
+    VkPipelineCacheHeaderVersionOne header;
+    if (bytes < sizeof(header) || bytes > MAX_CACHE_BYTES) return 0;
+    memcpy(&header, data, sizeof(header));
+    return header.headerSize == sizeof(header) && header.headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+           header.vendorID == gpu->vendorID && header.deviceID == gpu->deviceID &&
+           !memcmp(header.pipelineCacheUUID, gpu->pipelineCacheUUID, VK_UUID_SIZE);
+}
+
+static void *pipeline_cache_read(FILE *f, const VkPhysicalDeviceProperties *gpu, size_t *bytes) {
+    *bytes = 0;
+    if (fseek(f, 0, SEEK_END)) return NULL;
+    const long length = ftell(f);
+    if (length < (long)(sizeof(VkPipelineCacheHeaderVersionOne) + sizeof(uint64_t)) ||
+        length > (long)(MAX_CACHE_BYTES + sizeof(uint64_t)) || fseek(f, 0, SEEK_SET)) return NULL;
+    const size_t size = (size_t)length - sizeof(uint64_t);
+    uint64_t checksum;
+    void *data = malloc(size);
+    if (!data || fread(data, 1, size, f) != size || fread(&checksum, sizeof(checksum), 1, f) != 1 ||
+        !cache_matches(data, size, gpu) || memory_hash(data, size) != checksum) {
+        free(data);
+        return NULL;
     }
-    /* Data from another driver or GPU is ignored by the driver (its header says whose it is). */
+    *bytes = size;
+    return data;
+}
+
+static void pipeline_cache_open(const VkPhysicalDeviceProperties *gpu, int blur) {
+    pipeline_cache_path(gpu, blur);
+    const char *safe = getenv("VW_SAFE_MODE");
+    pipeline_safe_mode = safe && !strcmp(safe, "1");
+    void *data = NULL;
+    size_t bytes = 0;
+    FILE *f = pipeline_safe_mode ? NULL : fopen(pipeline_path, "rb");
+    if (f) {
+        data = pipeline_cache_read(f, gpu, &bytes);
+        fclose(f);
+        if (!data) printf("Native: invalid pipeline cache ignored, rebuilding\n");
+    }
+    printf("Native: pipeline cache %s (%zu bytes)\n", pipeline_safe_mode ? "bypassed" :
+           data ? "loaded" : "cold", bytes);
     const VkPipelineCacheCreateInfo info = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
         .initialDataSize = (size_t)bytes, .pInitialData = bytes ? data : NULL};
     if (vkCreatePipelineCache(device, &info, NULL, &pipeline_cache) != VK_SUCCESS) {
+        printf("Native: pipeline cache rejected by driver, retrying empty\n");
         const VkPipelineCacheCreateInfo empty = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
         CHECK(vkCreatePipelineCache(device, &empty, NULL, &pipeline_cache));
     }
@@ -227,29 +267,34 @@ static void pipeline_cache_open(void) {
 static void pipeline_cache_save(void) {
     /* Clear dirty before querying so a concurrent warm-up thread finishing mid-save is not lost. */
     __atomic_store_n(&pipeline_cache_dirty, 0, __ATOMIC_RELAXED);
-    const char *safe = getenv("VW_SAFE_MODE");
-    if (safe && !strcmp(safe, "1")) return;
+    if (pipeline_safe_mode) return;
     int saved = 0;
     for (int attempt = 0; attempt < 2 && !saved; ++attempt) {
         size_t bytes = 0;
-        if (vkGetPipelineCacheData(device, pipeline_cache, &bytes, NULL) != VK_SUCCESS || !bytes) break;
+        if (vkGetPipelineCacheData(device, pipeline_cache, &bytes, NULL) != VK_SUCCESS || !bytes || bytes > MAX_CACHE_BYTES) break;
         void *data = malloc(bytes);
         if (!data) break;
         const VkResult r = vkGetPipelineCacheData(device, pipeline_cache, &bytes, data);
         if (r == VK_SUCCESS) {
-            char path[1100], temp[1110];
-            snprintf(path, sizeof(path), "%s/pipelines.bin", shader_dir);
-            snprintf(temp, sizeof(temp), "%s.tmp", path);
+            char temp[1240];
+#ifdef _WIN32
+            const unsigned long pid = GetCurrentProcessId();
+#else
+            const unsigned long pid = (unsigned long)getpid();
+#endif
+            snprintf(temp, sizeof(temp), "%s.%lu.tmp", pipeline_path, pid);
             FILE *f = fopen(temp, "wb");
             if (f) {
-                const int ok = fwrite(data, 1, bytes, f) == bytes;
+                const uint64_t checksum = memory_hash(data, bytes);
+                const int ok = fwrite(data, 1, bytes, f) == bytes && fwrite(&checksum, sizeof(checksum), 1, f) == 1;
                 if (fclose(f) == 0 && ok) {
 #ifdef _WIN32
-                    if (MoveFileExA(temp, path, MOVEFILE_REPLACE_EXISTING)) saved = 1;
+                    saved = MoveFileExA(temp, pipeline_path, MOVEFILE_REPLACE_EXISTING) != 0;
 #else
-                    if (rename(temp, path) == 0) saved = 1;
+                    saved = rename(temp, pipeline_path) == 0;
 #endif
                 }
+                if (!saved) remove(temp);
             }
             free(data);
             break;
@@ -1592,7 +1637,7 @@ static int pipeline_key_add(PipelineKey k) {
     return 1;
 }
 static void pipeline_key_seen(PipelineKey k) {
-    if (!pipeline_key_add(k)) return;
+    if (pipeline_safe_mode || !pipeline_key_add(k)) return;
     char path[1100];
     snprintf(path, sizeof(path), "%s/pipelines.txt", shader_dir);
     FILE *f = fopen(path, "a");
@@ -2470,8 +2515,8 @@ static int render_init(uint32_t family) {
     const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     vkCmdClearColorImage(once_cmd, dummy_texture.image, VK_IMAGE_LAYOUT_GENERAL, &white, 1, &range);
     once_end();
-    pipeline_cache_open();
-    pipeline_warm_start();
+    pipeline_cache_open(&properties, fast_blur);
+    if (!pipeline_safe_mode) pipeline_warm_start();
     printf("Native: renderer on %s (low_memory=%d, rings=%.1f MiB, tex_budget=%llu MiB)\n",
            properties.deviceName, low_memory_mode, (double)ring_bytes / (1 << 20),
            (unsigned long long)(texture_soft_budget >> 20));

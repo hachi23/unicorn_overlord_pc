@@ -797,6 +797,45 @@ static void test_warmed_pipeline_selection(void) {
     assert(warmed_count == WARM_HANDLES && warmed_pipeline(key) == handle);
 }
 
+static void test_pipeline_storage(void) {
+    VkPhysicalDeviceProperties gpu = {.vendorID=0x1002, .deviceID=0x1234, .driverVersion=17};
+    VkPipelineCacheHeaderVersionOne h = {.headerSize=sizeof(h),
+        .headerVersion=VK_PIPELINE_CACHE_HEADER_VERSION_ONE, .vendorID=gpu.vendorID, .deviceID=gpu.deviceID};
+    pipeline_cache_path(&gpu, 0);
+    char original[sizeof(pipeline_path)];
+    strcpy(original, pipeline_path);
+    pipeline_cache_path(&gpu, 1);
+    assert(strcmp(original, pipeline_path));
+    ++gpu.driverVersion;
+    pipeline_cache_path(&gpu, 0);
+    assert(strcmp(original, pipeline_path));
+    assert(cache_matches(&h, sizeof(h), &gpu));
+    assert(!cache_matches(&h, sizeof(h)-1, &gpu));
+    assert(!cache_matches(&h, MAX_CACHE_BYTES+1, &gpu));
+    ++gpu.deviceID;
+    assert(!cache_matches(&h, sizeof(h), &gpu));
+    --gpu.deviceID;
+    ++gpu.pipelineCacheUUID[0];
+    assert(!cache_matches(&h, sizeof(h), &gpu));
+    --gpu.pipelineCacheUUID[0];
+    FILE *file=tmpfile();
+    assert(file);
+    size_t bytes=1;
+    assert(fwrite(&h,sizeof(h),1,file)==1);
+    assert(!pipeline_cache_read(file,&gpu,&bytes) && !bytes);
+    assert(!fseek(file,0,SEEK_END));
+    uint64_t checksum=memory_hash((const uint8_t *)&h,sizeof(h));
+    assert(fwrite(&checksum,sizeof(checksum),1,file)==1);
+    void *loaded=pipeline_cache_read(file,&gpu,&bytes);
+    assert(loaded && bytes==sizeof(h) && !memcmp(loaded,&h,sizeof(h)));
+    free(loaded);
+    assert(!fseek(file,sizeof(h),SEEK_SET));
+    ++checksum;
+    assert(fwrite(&checksum,sizeof(checksum),1,file)==1);
+    assert(!pipeline_cache_read(file,&gpu,&bytes) && !bytes);
+    fclose(file);
+}
+
 static void test_fast_blur_selection(void) {
     reset_state();
     fast_blur = 1;
@@ -1277,6 +1316,7 @@ int main(void) {
     test_present_snapshot_and_shown_eviction();
     test_draw_early_scissor_and_viewport_culling();
     test_warmed_pipeline_selection();
+    test_pipeline_storage();
     test_fast_blur_selection();
     test_corrupt_shader_module_fails_gracefully();
     test_sustained_vram_pressure_churn();

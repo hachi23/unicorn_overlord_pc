@@ -8,6 +8,16 @@ Select **Image → Safe launch** or use `--safe-mode`. The launcher offers this 
 
 Choose a preset under **Image** and review the individual options before Play. On Steam Deck try the 40 FPS preset at 40 or 80 Hz, 45 FPS at 90 Hz, or Battery at 30 FPS. Open the controller overlay with R3 + L2. Hardware and driver overrides may lock individual options.
 
+## Shader cache recovery
+
+If graphics problems start after an update, try **Safe launch** first. It bypasses Vulkan pipeline data and warm-up history for that run. It can still use or regenerate converted shaders.
+
+To rebuild the cache, close any running game and choose **Tools → Shader cache → Review / clear**. Check the file count and size. Press Back to cancel or confirm again to clear. If the files change between checks, review them again. Expect a longer first launch and possible stutter as pipelines rebuild.
+
+The launcher checks generated files in the active user folder’s `native_shaders` directory and completed `out/shaders-*` generations in the data folder. It leaves saves, mods, settings, unrelated files and external shader directories alone. Clearing also removes the old `pipelines.bin` when present.
+
+Pipeline files are separated by GPU, driver, cache UUID, converter version and blur mode. Startup checks the header and checksum. The log reports a cold, loaded or bypassed cache and indicates when invalid data was ignored.
+
 ## Saves
 
 Select a source, an empty destination if needed, and an action. Choose **Run**. Confirm the displayed operation or press Back to cancel.
