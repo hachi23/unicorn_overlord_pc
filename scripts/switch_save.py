@@ -169,9 +169,16 @@ def switch_files(source):
     return sorted(found.items())
 
 
-def import_all(source, user_dir, slot=None, eboot=None):
+def is_stage_save(path):
+    """The shared Load Game header stores the slot type at 0x2c (3 = Stage)."""
+    with path.open('rb') as stream:
+        header = stream.read(RECORD)
+    return header[4:8] == MAGIC and header[0x2c:0x30] == b'\x03\0\0\0'
+
+
+def import_all(source, user_dir, slot=None, eboot=None, *, selected=None):
     """Converts and imports the Switch saves at `source`; returns [(slot, Switch file)]."""
-    files = switch_files(source)
+    files = switch_files(source) if selected is None else selected
     if not files:
         raise ValueError('%s: no Switch save (UCSAVEFILE*.DAT) found' % source)
     if len(files) == 1 and slot is not None:

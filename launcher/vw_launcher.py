@@ -32,6 +32,7 @@ Packaged, each start first looks for a newer release (unless check_updates=0 in 
 offers it; see scripts/updates.py.
 """
 import json
+import re
 import os
 from pathlib import Path
 import runpy
@@ -604,6 +605,11 @@ GPU_HINT = ('The graphics card or its driver lacks a Vulkan feature the game nee
 
 def failure_hint(log_text):
     """An explanation for a failure the log shows, or ''."""
+    if re.search(r"save data 'SAVEDATA\d+' mounted [^\n]*read-only", log_text) and re.search(
+            r'guest offset 0x(?:4435d0|4436eb|444200)\b', log_text, re.IGNORECASE):
+        return ('A save failed to load. If you imported a Switch battle save, try an overworld '
+                'save instead. Keep the original files. You can recover earlier slots from '
+                'data/user/savedata_backups. See issue #143.\n\n')
     if 'Display connection lost (X11)' in log_text:
         return 'The game lost its connection to the display server. Restart the game once the display is available.\n\n'
     if 'of guest memory (error' in log_text:
@@ -977,6 +983,25 @@ def import_switch_saves(data, source=None):
             messagebox.showerror(title, f'No Switch save (UCSAVEFILE00_AUTOSAVE.DAT, '
                                  f'UCSAVEFILE01.DAT, ...) was found in\n{source}', parent=root)
             return 1
+        try:
+            stages = [path for _, path in files if switch_save.is_stage_save(path)]
+        except OSError as error:
+            messagebox.showerror(title, str(error), parent=root)
+            return 1
+        if stages:
+            skip = messagebox.askyesnocancel(
+                title, 'These saves were made during a battle. Loading them can restart the stage, '
+                'freeze the game or cause a crash.\n\n' + '\n'.join(path.name for path in stages) +
+                '\n\nSkip these saves and keep the corresponding PC slots?\n'
+                'Choose No to include them, or Cancel to stop the import.',
+                default=messagebox.YES, icon='warning', parent=root)
+            if skip is None:
+                return 0
+            if skip:
+                files = [(slot, path) for slot, path in files if path not in stages]
+                if not files:
+                    messagebox.showinfo(title, 'All slots skipped. No saves were changed.', parent=root)
+                    return 0
         names = '\n'.join(f'{path.name}  →  {"Auto" if slot == 0 else f"slot {slot:02d}"}'
                           for slot, path in files)
         if switch_save.switch_global(source):
@@ -987,7 +1012,7 @@ def import_switch_saves(data, source=None):
             return 0
         user = Path(os.environ.get('VW_USER_DIR', data / 'user'))
         try:
-            switch_save.import_all(source, user, eboot=data / 'out' / 'eboot.elf')
+            switch_save.import_all(source, user, eboot=data / 'out' / 'eboot.elf', selected=files)
         except (ValueError, OSError) as error:
             messagebox.showerror(title, str(error), parent=root)
             return 1
