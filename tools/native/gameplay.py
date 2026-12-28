@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Exercise an early battle using an isolated copy of an existing autosave."""
 import argparse
+from contextlib import contextmanager
 import json
 import math
+import re
 from pathlib import Path
 import signal
 import time
@@ -10,15 +12,42 @@ import time
 from PIL import Image, ImageChops, ImageStat
 
 from scripts.prepare import sfo
-from tools.native.headless import Game
+from tools.native.headless import Game, RESOLUTIONS
+
+
+def capture_diagnostics(log):
+    """Resource counters sampled every 600 frames. Captures stall the GPU."""
+    samples = re.findall(
+        r'^Native: renderer drew .*?\d+ targets \(([\d.]+) MiB\), '
+        r'\d+ textures \(([\d.]+) MiB, .*?rings [\d.]+ MiB \(peak [\d.]+, (\d+) overflow\)',
+        log, re.M)
+    result = {'resource_samples': len(samples),
+              'frame_windows': len(re.findall(r'^Frame stats:', log, re.M))}
+    if samples:
+        targets, textures, chunks = zip(*samples)
+        result.update(max_observed_target_mib=max(map(float, targets)),
+                      max_observed_texture_mib=max(map(float, textures)),
+                      max_observed_overflow_chunks=max(map(int, chunks)))
+    return result
+
+
+def verify_output(log, image, expected):
+    """Check the registered display and decoded native target independently."""
+    registrations = re.findall(r'^VideoOut: [1-9]\d* display buffers (\d+)x(\d+),', log, re.M)
+    if not registrations or tuple(map(int, registrations[-1])) != expected:
+        raise ValueError(f'Expected VideoOut {expected}, got {registrations[-1:]}')
+    if image.size != expected:
+        raise ValueError(f'Expected native capture {expected}, got {image.size}')
 
 
 def matches(frame, reference, region, tolerance=14):
     """Compare a UI landmark in 512x288 coordinates, ignoring the surrounding animation."""
     def sample(image):
         return image.resize((512, 288), Image.Resampling.BILINEAR).crop(region)
-    expected = sample(reference)
-    actual = sample(frame)
+    return crop_matches(sample(frame), sample(reference), tolerance)
+
+
+def crop_matches(actual, expected, tolerance=14):
     if any(max(ImageStat.Stat(crop).stddev) < 15 for crop in (expected, actual)):
         return False
     return max(ImageStat.Stat(ImageChops.difference(actual, expected)).mean) <= tolerance
@@ -43,19 +72,27 @@ REGIONS = {
 }
 
 
-def matches_scene(name, frame, reference):
-    if not matches(frame, reference, REGIONS[name]):
+def matches_scene(name, frame, reference, paused=None):
+    if not matches(frame, reference, REGIONS[name]) and not (
+            name == 'ordered' and paused is not None and matches(frame, paused, REGIONS[name])):
         return False
     # The three paused screens share a banner. Also check the movement target
     # before combat and the changed formation on return.
-    if name in ('paused', 'ordered'):
+    if name == 'paused':
         return matches(frame, reference, (325, 126, 385, 156))
+    if name == 'ordered':
+        # Two timed analog presses can land a few frames apart. Only the
+        # destination beacon can move horizontally, never the entire scene.
+        scaled = frame.resize((512, 288), Image.Resampling.BILINEAR)
+        expected = reference.resize((512, 288), Image.Resampling.BILINEAR).crop((360, 132, 366, 150))
+        return any(crop_matches(scaled.crop((360 + dx, 132, 366 + dx, 150)), expected)
+                   for dx in range(-12, 13))
     if name == 'return':
         return matches(frame, reference, (208, 97, 336, 162))
     return True
 
 
-def checkpoint(game, artifacts, name, reference, timeout, label=None):
+def checkpoint(game, artifacts, name, reference, timeout, label=None, paused=None):
     label = label or name
     end = time.monotonic() + min(timeout, game.remaining())
     consecutive = 0
@@ -64,7 +101,7 @@ def checkpoint(game, artifacts, name, reference, timeout, label=None):
     try:
         while time.monotonic() < end:
             frame = game.frame(timeout=end - time.monotonic())
-            if matches_scene(name, frame, reference):
+            if matches_scene(name, frame, reference, paused):
                 consecutive += 1
                 if consecutive == 2 and time.monotonic() < end:
                     frame.save(artifacts / f'{label}.png')
@@ -101,12 +138,61 @@ def load_references(fixtures):
         refs[name] = image
     for name in ('paused', 'ordered', 'return'):
         for other in ('paused', 'ordered', 'return'):
-            if name != other and matches_scene(name, refs[other], refs[name]):
+            if name != other and matches_scene(name, refs[other], refs[name], refs['paused']):
                 raise ValueError(f'Indistinguishable references for {name} and {other}')
     return refs
 
 
-def battle(game, fixtures, artifacts, timeout):
+def native_checkpoint(session, artifacts, name, label, reference, expected, attempts):
+    """Retry animated HUD differences only. Keep every frame for diagnosis."""
+    start = time.monotonic()
+    deadline = start + min(session.remaining(), 10)
+    for number in range(1, 5):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f'Native frame deadline at {label}')
+        image = session.native_frame(timeout=remaining)
+        entry = {'file': f'native-{label}-{number}.png', 'size': image.size,
+                 'elapsed_seconds': round(time.monotonic() - start, 3)}
+        attempts.append(entry)
+        image.save(artifacts / entry['file'])
+        try:
+            verify_output(session.log(), image, expected)
+        except ValueError as exc:
+            entry['result'] = str(exc)
+            raise
+        scaled = image.resize((512, 288), Image.Resampling.BILINEAR)
+        diff = ImageChops.difference(scaled, reference)
+        entry['mean_rgb_error'] = [round(x, 2) for x in ImageStat.Stat(diff).mean]
+        entry['landmark_error'] = [round(x, 2) for x in ImageStat.Stat(diff.crop(REGIONS[name])).mean]
+        if name == 'paused':
+            entry['target_error'] = [round(x, 2) for x in ImageStat.Stat(diff.crop((325, 126, 385, 156))).mean]
+        matched = matches_scene(name, scaled, reference)
+        if time.monotonic() >= deadline:
+            entry['result'] = 'deadline'
+            raise TimeoutError(f'Native frame deadline at {label}')
+        if matched:
+            entry['result'] = 'matched'
+            return image.size
+        entry['result'] = 'landmark mismatch'
+    raise ValueError(f'Native capture missed the {label} landmark')
+
+
+@contextmanager
+def record_outcome(session, report, record):
+    try:
+        yield
+    except BaseException as exc:
+        report['failure'] = f'{type(exc).__name__}: {exc}'
+        raise
+    finally:
+        counters = capture_diagnostics(session.log())
+        report['capture_diagnostics'] = counters
+        report['telemetry_present'] = bool(counters['resource_samples'] and counters['frame_windows'])
+        record()
+
+
+def battle(game, fixtures, artifacts, timeout, resolution='720p'):
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError('Timeout must be finite and positive')
     refs = load_references(fixtures)
@@ -114,8 +200,10 @@ def battle(game, fixtures, artifacts, timeout):
     if (metadata.get('TITLE_ID'), metadata.get('APP_VER')) != ('CUSA36381', '01.04'):
         raise ValueError('This route requires CUSA36381 v01.04')
     started = time.monotonic()
-    with Game(game, fixtures, artifacts, timeout) as session:
-        report = {'completed': False, 'checkpoints': {}}
+    expected = RESOLUTIONS[resolution]
+    with Game(game, fixtures, artifacts, timeout, resolution=resolution) as session:
+        report = {'completed': False, 'checkpoints': {}, 'resolution': resolution,
+                  'native_captures': {}}
 
         def record():
             report['duration_seconds'] = round(time.monotonic() - started, 2)
@@ -125,61 +213,69 @@ def battle(game, fixtures, artifacts, timeout):
             label = label or name
             report['waiting_for'] = label
             record()
-            checkpoint(session, artifacts, name, refs[name], seconds, label)
+            checkpoint(session, artifacts, name, refs[name], seconds, label, refs['paused'])
             report['checkpoints'][label] = round(time.monotonic() - started, 2)
+
+            if label in ('paused', 'stage-after-win'):
+                report['waiting_for'] = f'native-{label}'
+                record()
+                attempts = report.setdefault('native_attempts', {}).setdefault(label, [])
+                report['native_captures'][label] = native_checkpoint(
+                    session, artifacts, name, label, refs[name], expected, attempts)
+                record()
 
         def press(keys, duration=.15):
             session.press(keys, duration)
             time.sleep(min(.35, session.remaining()))
 
-        expect('start', 100)
-        log = session.log()
-        renderer = next((line for line in log.splitlines() if line.startswith('Native: renderer on ')), '')
-        if not renderer or 'Game: CUSA36381 v01.04 ' not in log:
-            raise RuntimeError('Expected the native renderer and CUSA36381 v01.04')
-        report['renderer'] = renderer
-        press('cross')
-        expect('continue')
-        press('cross')
-        expect('paused', 40)
-        if "save data 'SAVEDATA0' mounted at /savedata0 (existing, read-only)" not in session.log():
-            raise RuntimeError('The expected battle autosave was not loaded')
-        press('options')
-        expect('stage')
-        press('circle')
-        press('cross')
-        expect('unit')
-        press('cross')
-        expect('move')
-        press('lx=255', .16)
-        press('lx=255', .16)
-        press('cross')
-        expect('ordered')
-        press('circle')
-        expect('preview', 25)
-        press('cross')
-        expect('combat', 20)
-        expect('win', 90)
-        press('cross')
-        expect('return', 25)
-        press('options')
-        expect('stage', label='stage-after-win')
-        for _ in range(4):
-            press('down')
-        press('cross')
-        expect('system')
-        press('up')
-        expect('exit')
-        press('cross')
-        expect('confirm')
-        press('left')
-        press('cross')
-        report['waiting_for'] = 'shutdown'
-        record()
-        session.wait_exit()
-        report.pop('waiting_for')
-        report['completed'] = True
-        record()
+        with record_outcome(session, report, record):
+            expect('start', 100)
+            log = session.log()
+            renderer = next((line for line in log.splitlines() if line.startswith('Native: renderer on ')), '')
+            if not renderer or 'Game: CUSA36381 v01.04 ' not in log:
+                raise RuntimeError('Expected the native renderer and CUSA36381 v01.04')
+            report['renderer'] = renderer
+            press('cross')
+            expect('continue')
+            press('cross')
+            expect('paused', 40)
+            if "save data 'SAVEDATA0' mounted at /savedata0 (existing, read-only)" not in session.log():
+                raise RuntimeError('The expected battle autosave was not loaded')
+            press('options')
+            expect('stage')
+            press('circle')
+            press('cross')
+            expect('unit')
+            press('cross')
+            expect('move')
+            press('lx=255', .16)
+            press('lx=255', .16)
+            press('cross')
+            expect('ordered')
+            press('circle')
+            expect('preview', 25)
+            press('cross')
+            expect('combat', 20)
+            expect('win', 90)
+            press('cross')
+            expect('return', 25)
+            press('options')
+            expect('stage', label='stage-after-win')
+            for _ in range(4):
+                press('down')
+            press('cross')
+            expect('system')
+            press('up')
+            expect('exit')
+            press('cross')
+            expect('confirm')
+            press('left')
+            press('cross')
+            report['waiting_for'] = 'shutdown'
+            record()
+            session.wait_exit()
+            report.pop('waiting_for')
+            report['completed'] = True
         print('Battle completed and game exited normally.')
 
 
@@ -190,6 +286,8 @@ if __name__ == '__main__':
     parser.add_argument('game', type=Path)
     parser.add_argument('fixtures', type=Path)
     parser.add_argument('artifacts', type=Path)
+    parser.add_argument('--resolution', choices=RESOLUTIONS, default='720p',
+                        help='Render preset. Use native for 1920x1080.')
     parser.add_argument('--timeout', type=float, default=240)
     args = parser.parse_args()
     battle(**vars(args))

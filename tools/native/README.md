@@ -8,13 +8,27 @@ pipe and the command never ends.
 
 ## Headless battle replay on Linux
 
-Run this optional check from the repository root after building the native desktop executable. It needs Python 3.10+, Pillow, KWin with the virtual Wayland backend, `dbus-run-session`, Vulkan and your own English CUSA36381 v01.04 installation. The runner launches the real game on a private display at 720p with a 30 FPS cap. Audio and mods are disabled. Use a short temporary directory path with space for shaders and prepared game data.
+Run this optional check from the repository root after building the native desktop executable. It needs Python 3.10+, Pillow, KWin with the virtual Wayland backend, `dbus-run-session`, Vulkan and your own English CUSA36381 v01.04 installation. The runner launches the real game on a private display at 720p by default with a 30 FPS cap. Audio and mods are disabled. Use a short temporary directory path with space for shaders and prepared game data.
 
 ```bash
 python3 -m tools.native.gameplay "$VW_GAME_DIR" "$FIXTURES" "$RESULTS" --timeout 240
 ```
 
 Choose a **new** results directory. Keep the fixtures and results outside the repository. The runner copies only `$FIXTURES/savedata` into temporary storage. It rejects linked save entries. Each run has its own pad input file, private home directory and process groups. It leaves other running games alone.
+
+### Resolution checks
+
+Use `--resolution 720p`, `--resolution native` (1080p) or `--resolution 1440p`. Use a separate results directory for each run. For example, from the repository root run
+
+```bash
+for preset in 720p native 1440p; do
+    python3 -m tools.native.gameplay "$VW_GAME_DIR" "$FIXTURES" "$RESULTS/$preset" --resolution "$preset" || break
+done
+```
+
+At the initial pause and the first stage menu after victory, the test checks the latest VideoOut buffer dimensions and the full native display PNG against the requested size. A size mismatch fails immediately. The same scene landmarks used for the presenter must match the original reference. An animated landmark can trigger up to three new captures within one ten-second deadline. The runner saves each attempt and its comparison data, including failures. The virtual window size can differ from the render target.
+
+The report lists elapsed seconds, mean absolute RGB differences in 8-bit channel values and sampled renderer memory counters. Only the landmark comparisons determine scene acceptance. Whole-frame differences include animation and are diagnostic. The counts are snapshots every 600 frames, so a reported maximum may miss short peaks. Check `telemetry_present` before interpreting measurements. A passing run confirms the two output sizes and the tested route. It cannot rule out dynamic blur, upscaling or defects away from the tested landmarks. Capture stalls affect timing. Use the separate timing procedure below for performance work.
 
 ### Reproducing this route
 
@@ -97,7 +111,11 @@ Native covers GPU replay through the display copy. Present covers the GPU displa
 including scaling and overlay. Both use timestamp queries collected after slot reuse fences.
 Flip measures the CPU interval between completed calls to PresentNative. The streams can
 overlap and are sampled independently. Avoid adding their percentiles. An interval over
-25 ms is a warning at 60 Hz, not a measurement of physical scanout. Disable logging for
+25 ms is a warning at 60 Hz. For other caps pass `--target-fps` to the analysis script.
+It counts intervals longer than 1.5 times the target frame duration. For example,
+`--target-fps 30 --last 1800` uses 50 ms for the last 1,800 samples. The runtime still
+prints its own slow-flip details at 25 ms. These statistics describe presentation calls
+and cannot measure physical scanout. Disable logging for
 ordinary play. Unsupported queue timestamps leave the GPU streams absent.
 
 Add `VW_NATIVE_DRAW_TIMINGS=1` to include CPU time spent inside the indexed draw

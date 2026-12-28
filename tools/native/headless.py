@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Run the port on a private KWin Wayland display with disposable saves."""
 from contextlib import ExitStack, suppress
+from io import BytesIO
 import os
 from pathlib import Path
 import re
@@ -10,6 +11,13 @@ import subprocess
 import sys
 import tempfile
 import time
+
+
+RESOLUTIONS = {
+    '720p': (1280, 720),
+    'native': (1920, 1080),
+    '1440p': (2560, 1440),
+}
 
 
 def _stop(process):
@@ -46,7 +54,11 @@ def _copy_saves(user, destination):
 
 
 class Game:
-    def __init__(self, game: Path, user: Path | None, artifacts: Path, timeout: float):
+    def __init__(self, game: Path, user: Path | None, artifacts: Path, timeout: float,
+                 resolution: str = '720p'):
+        if resolution not in RESOLUTIONS:
+            raise ValueError(f'Unknown render resolution: {resolution}')
+        self.resolution = resolution
         self.game = game.resolve()
         self.user = user
         self.artifacts = artifacts.resolve()
@@ -70,10 +82,11 @@ class Game:
             user = data / 'user'
             _copy_saves(self.user, user)
             (data / 'vw.ini').write_text(
-                'display_mode=windowed\nrender_resolution=720p\nvsync=0\nfps_limit=30\n')
+                f'display_mode=windowed\nrender_resolution={self.resolution}\nvsync=0\nfps_limit=30\n')
             self.pad = root / 'pad'
             self.pad.touch()
             self.trigger = root / 'trigger'
+            self.native_trigger = root / 'native-trigger'
             self.dumps = root / 'dumps'
             self.dumps.mkdir()
             base = dict(PATH='/usr/bin:/bin', HOME=str(root), XDG_RUNTIME_DIR=str(runtime))
@@ -100,7 +113,9 @@ class Game:
                        SDL_AUDIO_DRIVER='dummy', VW_AUDIO='none', VW_FRAME_STATS='1',
                        VW_DATA_DIR=str(data), VW_GAME_DIR=str(self.game), VW_USER_DIR=str(user),
                        VW_PAD_FILE=str(self.pad), VW_FRAME_DUMP_TRIGGER=str(self.trigger),
-                       VW_DUMP_DIR=str(self.dumps), VW_MODS_ENABLED='0', VW_UPDATES='0')
+                       VW_NATIVE_SHOT_TRIGGER=str(self.native_trigger),
+                       VW_NATIVE_DUMP_DIR=str(self.dumps), VW_DUMP_DIR=str(self.dumps),
+                       VW_MODS_ENABLED='0', VW_UPDATES='0')
             script = Path(__file__).resolve().parents[2] / 'run.py'
             self.process = launch([sys.executable, str(script)], env, 'game.log')
             self.cleanup = stack.pop_all()
@@ -130,8 +145,7 @@ class Game:
             self._set_pad('')
         self.remaining()
 
-    def frame(self, timeout: float | None = None):
-        """Wait up to timeout seconds, bounded by the gameplay deadline."""
+    def _frame_timer(self, timeout):
         deadline = self.deadline
         if timeout is not None:
             deadline = min(deadline, time.monotonic() + timeout)
@@ -142,6 +156,55 @@ class Game:
                 raise TimeoutError(f'Timed out waiting for frame. See {self.artifacts}')
             return left
 
+        return remaining
+
+    def _wait_for_frame(self, remaining):
+        remaining()
+        if self.process.poll() is not None:
+            raise RuntimeError(f'Game exited before frame. See {self.artifacts / "game.log"}')
+        self._check_kwin()
+        time.sleep(min(.02, remaining()))
+
+    def native_frame(self, timeout: float | None = None):
+        """Capture the full native display within both frame and gameplay deadlines."""
+        remaining = self._frame_timer(timeout)
+        from PIL import Image
+
+        pattern = 'native_shot_*.png'
+        remaining()
+        previous = set(self.dumps.glob(pattern))
+        remaining()
+        self.native_trigger.touch()
+        while True:
+            remaining()
+            if not self.native_trigger.exists():
+                for path in self.dumps.glob(pattern):
+                    remaining()
+                    if path in previous:
+                        continue
+                    try:
+                        data = path.read_bytes()
+                        remaining()
+                        # Pillow can load all pixels before the final IEND CRC arrives.
+                        if not data.endswith(bytes.fromhex('00000000 49454e44 ae426082')):
+                            continue
+                        with Image.open(BytesIO(data), formats=['PNG']) as png:
+                            png.verify()
+                        remaining()
+                        with Image.open(BytesIO(data), formats=['PNG']) as png:
+                            image = png.convert('RGB')
+                    except TimeoutError:
+                        raise
+                    except (OSError, SyntaxError, ValueError):
+                        continue
+                    path.unlink()
+                    remaining()
+                    return image
+            self._wait_for_frame(remaining)
+
+    def frame(self, timeout: float | None = None):
+        """Wait up to timeout seconds, bounded by the gameplay deadline."""
+        remaining = self._frame_timer(timeout)
         from PIL import Image
 
         remaining()
@@ -164,11 +227,7 @@ class Game:
                         image = Image.frombytes('RGB', (width, height), pixels, 'raw', 'BGRX')
                         remaining()
                         return image
-            remaining()
-            if self.process.poll() is not None:
-                raise RuntimeError(f'Game exited before frame. See {self.artifacts / "game.log"}')
-            self._check_kwin()
-            time.sleep(min(.02, remaining()))
+            self._wait_for_frame(remaining)
 
     def wait_exit(self):
         try:

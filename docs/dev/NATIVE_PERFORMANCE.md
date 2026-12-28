@@ -314,3 +314,19 @@ A second test kept two 256 KiB atlases active, changed byte 4096 in each and kep
 Each column is one run. The earlier 73.2 MiB upload took 11.5 and 12.2 ms of CPU copy time respectively. Neither the upload improvement nor a GPU benefit is established across scenes. Each charge missed one refresh. The first load still exceeds the frame budget.
 
 After the scripted stick sequence missed the selection, I adjusted the cursor and confirmed both panels before measuring. The preview averaged 59.80 FPS for 1,800 flips ending at native frame 10261, with six intervals over 25 ms and native GPU p99 of 15.77 ms. The first 30 s from the last confirmation included 1,795 flips at 59.83 FPS, five intervals over 25 ms and native GPU p99 of 15.61 ms. The battle reached victory. Peak process RSS was 3,500,736 KiB (3.34 GiB). These are application measurements on this PC. The preview and battle do not meet the 13.33 ms GPU target. The active atlas test exercises a synthetic change. No reload was observed in the preview diagnostic window.
+
+## Battle output checks
+
+The [headless route](../../tools/native/README.md#resolution-checks) completed the same English CUSA36381 v01.04 encounter on Linux with virtual KWin, RADV Polaris 11, VSync off and a 30 FPS cap. Each run reached all 15 gameplay checkpoints and closed through the stage menu. The last accepted native frames matched both the registered display dimensions and the scene landmarks before and after combat.
+
+| Output | Largest sampled render-target allocation total | Largest sampled texture total |
+| --- | ---: | ---: |
+| 1280×720 | 149.9 MiB | 596.6 MiB |
+| 1920×1080 | 241.4 MiB | 596.6 MiB |
+| 2560×1440 | 417.2 MiB | 596.6 MiB |
+
+Each run yielded three resource samples, one every 600 frames. These are observed values during one encounter. The counters omit transient peaks between samples and other allocations. Use a separate run without frame captures for timing.
+
+The pause banner animates. The first native captures missed its reference, so the test retains rejected images and checks fresh frames with the original threshold. A timed movement order can land about 12 pixels away from the reference at 512×288. The route allows that horizontal displacement only for the destination beacon. A battle forecast, combat and victory must still follow.
+
+1440p remains experimental. These checks leave moving-camera blur, other GPUs, alternate aspect ratios and sustained performance open.

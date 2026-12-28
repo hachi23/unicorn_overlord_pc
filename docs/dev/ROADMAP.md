@@ -9,7 +9,7 @@ Desktop development starts from v1.9.2. Android pre32 builds on experimental pre
 | 2. Saves | Slot archives, backups, duplication, repair and map recovery | Direct battle resume, cross-device validation and broader name coverage |
 | 3. Android | Opt-in thermal pacing in the separate pre32 branch | Device measurements, Android 16 startup, memory pressure and signing migration |
 | 4. Steam Deck | Controller-operated saves, presets, launcher and overlay feedback, automatic button, stick and trigger profiles by SDL model | Suspend, battery comparisons, combat rumble and Steam Input device testing |
-| 5. Rendering | Validated per-driver Vulkan pipeline caches, launcher cache recovery, FSR, Anime4K and high refresh options | 1440p and aspect comparisons, frame pacing and texture residency |
+| 5. Rendering | Per-driver Vulkan caches, launcher cache recovery, FSR, Anime4K, high refresh, [720p to 1440p battle checks](NATIVE_PERFORMANCE.md#battle-output-checks) and cap-aware timing analysis | Moving-camera blur, aspect comparisons, sustained frame pacing and texture residency |
 | 6. Audio and accessibility | Battle-map mouse sensitivity, remapping, language and gameplay options | Fast-forward mixing, keyboard and mouse coverage, accessibility and localization |
 | 7. Modding | Profiles, dependency warnings and path conflict review | Version constraints, deeper merge analysis, tooling and Android parity |
 | 8. Launcher | Recovery, saves and graphics in the launch panel | Integrate standalone utilities, diagnostics and update rollback |

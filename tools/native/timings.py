@@ -12,7 +12,17 @@ TIMING = re.compile(r'^(Native|Present|Flip) timing: (?:frame \d+ )?(?:gpu_ms|in
 HOST = re.compile(r'^Native host: frame (\d+) record_ms ([\d.]+) wait_ms ([\d.]+) replay_ms ([\d.]+) total_ms ([\d.]+)$')
 
 
-def summarize(lines, count, through_frame=None):
+def summarize(lines, count, through_frame=None, target_fps=None):
+    threshold = 25
+    if target_fps is not None:
+        if not math.isfinite(target_fps) or target_fps <= 0:
+            raise ValueError('--target-fps must be finite and positive')
+        threshold = 1500 / target_fps
+        if not math.isfinite(threshold) or threshold <= 0:
+            raise ValueError('--target-fps must yield a finite positive delay')
+        if threshold.is_integer():
+            threshold = int(threshold)
+
     samples = {name: deque(maxlen=count) for name in ('Native', 'Present', 'Flip')}
     reached = through_frame is None
     for line in lines:
@@ -43,8 +53,8 @@ def summarize(lines, count, through_frame=None):
         print(f'{name:7} {count} samples  p50 {median:.3f}  p99 {p99:.3f}  max {ordered[-1]:.3f} ms')
     flips = samples['Flip']
     if sum(flips):
-        late = sum(x > 25 for x in flips)
-        print(f'{1000 * count / sum(flips):.3f} FPS, {late} interval{"" if late == 1 else "s"} over 25 ms')
+        late = sum(x > threshold for x in flips)
+        print(f'{1000 * count / sum(flips):.3f} FPS, {late} interval{"" if late == 1 else "s"} over {threshold} ms')
 
 
 if __name__ == '__main__':
@@ -52,10 +62,12 @@ if __name__ == '__main__':
     parser.add_argument('log', type=argparse.FileType('r', errors='replace'))
     parser.add_argument('--last', type=int, default=3600, help='sample count per stream (default 3600)')
     parser.add_argument('--through-frame', type=int, help='stop at this native frame in a longer log')
+    parser.add_argument('--target-fps', type=float,
+                        help='warn for flip intervals over 1.5 target frames (default 25 ms)')
     args = parser.parse_args()
     if args.last <= 0:
         parser.error('--last must be positive')
     try:
-        summarize(args.log, args.last, args.through_frame)
+        summarize(args.log, args.last, args.through_frame, target_fps=args.target_fps)
     except ValueError as error:
         parser.error(str(error))

@@ -108,6 +108,72 @@ print('Window closed by user')"""
         self.assertTrue((self.artifacts / 'kwin.log').exists())
         self.assertTrue(all(p.poll() is not None for p in self.children))
 
+    def test_render_resolutions(self):
+        self.assertEqual(headless.RESOLUTIONS, {
+            '720p': (1280, 720), 'native': (1920, 1080), '1440p': (2560, 1440)})
+        for resolution in headless.RESOLUTIONS:
+            options = {} if resolution == '720p' else dict(resolution=resolution)
+            with self.subTest(resolution=resolution), headless.Game(
+                    self.root, None, self.root / resolution, 3, **options):
+                ini = Path(self.env['VW_DATA_DIR']) / 'vw.ini'
+                self.assertIn(f'render_resolution={resolution}', ini.read_text().splitlines())
+        with self.assertRaises(ValueError):
+            headless.Game(self.root, None, self.artifacts, 3, resolution='1080p')
+
+    @unittest.skipUnless(importlib.util.find_spec('PIL'), 'Frame decoding requires Pillow')
+    def test_native_frames_ignore_stale_and_incomplete_pngs(self):
+        self.program = """import os, time
+from pathlib import Path
+from PIL import Image
+dump = Path(os.environ['VW_NATIVE_DUMP_DIR'])
+trigger = Path(os.environ['VW_NATIVE_SHOT_TRIGGER'])
+stale = dump / 'native_shot_000000_ab.png'
+Image.new('RGBA', (3, 2)).save(stale)
+print('ready')
+for i in (1, 2):
+    while not trigger.exists():
+        time.sleep(.005)
+    trigger.unlink()
+    path = dump / f'native_shot_{i:06}_ab.png'
+    path.write_bytes(stale.read_bytes()[:-4])
+    time.sleep(.08)
+    corrupt = bytearray(stale.read_bytes())
+    corrupt[-13] ^= 1  # Break the IDAT checksum while preserving IEND.
+    path.write_bytes(corrupt)
+    time.sleep(.08)
+    Image.new('RGBA', (3, 2), (i, 5, 6, 0)).save(path)
+print('Window closed by user')"""
+        with self.runner() as g:
+            while 'ready' not in g.log():
+                time.sleep(min(.01, g.remaining()))
+            for i in (1, 2):
+                image = g.native_frame(timeout=1)
+                self.assertEqual((image.mode, image.size), ('RGB', (3, 2)))
+                self.assertEqual(image.tobytes(), bytes([i, 5, 6]) * 6)
+            g.wait_exit()
+
+    @unittest.skipUnless(importlib.util.find_spec('PIL'), 'Frame decoding requires Pillow')
+    def test_native_frame_deadlines(self):
+        from PIL import Image
+
+        with self.runner() as g:
+            with self.assertRaisesRegex(TimeoutError, 'frame'):
+                g.native_frame(timeout=.03)
+            self.assertGreater(g.remaining(), 1)
+            path = Path(self.env['VW_NATIVE_DUMP_DIR']) / 'native_shot_000001_ab.png'
+            def capture(trigger):
+                trigger.unlink(missing_ok=True)
+                Image.new('RGB', (2, 2)).save(path)
+
+            convert = Image.Image.convert
+            def slow_convert(image, *args, **kwargs):
+                time.sleep(.08)
+                return convert(image, *args, **kwargs)
+
+            with patch.object(Path, 'touch', capture), patch.object(
+                    Image.Image, 'convert', slow_convert), self.assertRaises(TimeoutError):
+                g.native_frame(timeout=.05)
+
     def test_exit_requires_marker_and_success(self):
         for code, message in [(0, 'quit'), (1, 'Window closed by user')]:
             with self.subTest(code=code):
