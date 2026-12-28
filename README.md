@@ -1,122 +1,121 @@
-# Unicorn Overlord PC (vwport)
+# Unicorn Overlord · PC, Steam Deck & Android
 
-[![Build](https://github.com/hachi23/unicorn_overlord_pc/actions/workflows/build.yml/badge.svg)](https://github.com/hachi23/unicorn_overlord_pc/actions/workflows/build.yml)
-[![License: GPL v2+](https://img.shields.io/badge/license-GPL--2.0--or--later-blue.svg)](LICENSE)
+[**Release notes · v1.9.2**](https://github.com/hachi23/unicorn_overlord_pc/releases/tag/v1.9.2) · [Setup](#requirements) · [Switch saves](#switch-save-recovery) · [Renderer changes](#retired-support) · [Development preview](#in-development) · [Report an issue](https://github.com/hachi23/unicorn_overlord_pc/issues/new/choose)
 
-A native Linux and Windows port of the PlayStation 4 version of **Unicorn Overlord**.
+This community port runs your copy of Unicorn Overlord with a native Vulkan renderer. On Windows and Linux, the game's x86-64 code runs directly on your CPU. Android builds ARM64 code on your phone.
 
-## ⚠️ Graphics problems? Switch to shadPS4.
-
-### In the game: Insert (or R3+L2) > Performance > Renderer > shadPS4 > Apply and restart.
-
-### If that does not work: download the shadPS4 edition (`Unicorn-Overlord-shadPS4-PC-windows.zip` or `Unicorn-Overlord-shadPS4-x86_64.AppImage`) from the [latest release](https://github.com/hachi23/unicorn_overlord_pc/releases/latest).
-
-The native renderer (the default since v1.6.0) is faster but experimental. shadPS4 is the
-renderer of v1.5.2 and earlier: slower, but longer tested. Since v1.6.1 the game asks which one
-to use on its first start ([details](#switching-the-renderer)).
-
-> **No longer developed.** Older builds are on the
-> [releases page](https://github.com/hachi23/unicorn_overlord_pc/releases).
-> The source is GPL-2.0-or-later: you are welcome to fork it and change it however you like.
-
-| Dump | State |
-|---|---|
-| CUSA36381 (Asia), app 01.04 (base game with the 1.04 update; Japanese, Chinese or, with the fan English patch, English text), or the Hong Kong 1.05 package | Prologue, chapter 1 and its first battle played; saving and loading work; every system function the game imports is implemented |
-
-> **Not finished.** The game has not been played to the end on the port. It holds 60 FPS on an
-> RX 560X with the native renderer. See [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md).
-
-### What it is
-
-Not an emulator, and not a decompilation. The PS4 and a PC use the same kind of processor
-(x86-64), so the game's own executable from your dump runs **directly on the PC's CPU**. What a
-PC doesn't have is the PS4's operating system and GPU, so this project supplies both:
-
-1. **Preparation** (`scripts/`): reads the game's `eboot.bin`, fixes up its addresses and links
-   the game's bundled system modules into one image.
-2. **Loader** (`src/probe.c`): loads that image into memory, applies a few small per-game code
-   patches (for example the render resolution) and jumps into the game's code.
-3. **Runtime** (`src/runtime_*.c`): about 700 PS4 system functions the game calls (memory,
-   threads, files, audio, video decoding, controller, saves, and offline stand-ins for PSN),
-   written for these games.
-4. **Renderer** (`src/native_*.c`, `gpu/platform/`, **experimental**): the game's calls into its
-   graphics library are taken over and drawn directly with Vulkan; its GPU shaders are translated
-   to SPIR-V from your `eboot.bin` at the first start. There is no GPU emulation (see
-   [below](#renderer-experimental)).
-5. **Start program** (`launcher/`): a one-time setup that installs your dump, then starts the
-   game; the in-game menu is Dear ImGui (`gpu/platform/vw_overlay.cpp`).
-
-Only the dump listed above is supported.
-
-> **No game files are included.** You need a dump of your own copy. This project is not
-> affiliated with Sony Interactive Entertainment, Atlus, Sega or Vanillaware.
+**Bring your own game files.** No game data is included. This project is independent of Sony Interactive Entertainment, Atlus, Sega and Vanillaware.
 
 ## Download
 
-Download [the latest release](https://github.com/hachi23/unicorn_overlord_pc/releases/latest):
-`Unicorn-Overlord-x86_64.AppImage` (Linux) or `Unicorn-Overlord-PC-windows.zip` (Windows).
-It has both renderers, and you can [switch between them](#switching-the-renderer) in the game:
+| Platform | v1.9.2 release files | First steps |
+| --- | --- | --- |
+| Windows 10 (1903+) or 11 · x64 | [Windows ZIP](https://github.com/hachi23/unicorn_overlord_pc/releases/download/v1.9.2/Unicorn-Overlord-PC-windows.zip) | Extract the entire ZIP to a fresh folder. Keep the launcher and supporting files together. |
+| Linux x86-64 and Steam Deck · glibc 2.35+ | [Linux AppImage](https://github.com/hachi23/unicorn_overlord_pc/releases/download/v1.9.2/Unicorn-Overlord-x86_64.AppImage) | Allow execution in file properties and launch the AppImage. On Deck, start in Desktop Mode. |
+| Android 12+ · ARM64 Snapdragon Adreno | [**Experimental** pre31 APK](https://github.com/hachi23/unicorn_overlord_pc/releases/download/v1.9.2/UnicornOverlord-Experimental-pre31-arm64-Adreno.apk) | [Android setup](https://github.com/hachi23/unicorn_overlord_pc/releases/download/v1.9.2/ANDROID_EXPERIMENTAL.md) · [Modding guide](https://github.com/hachi23/unicorn_overlord_pc/releases/download/v1.9.2/MODDING_GUIDE.md) |
 
-| Renderer | What it is |
-|---|---|
-| Native (default) | The port's own renderer ([experimental](#renderer-experimental)), faster |
-| shadPS4 | The emulated PS4 GPU of v1.5.2 and earlier, slower but longer tested |
+[Verify downloads with SHA256SUMS](https://github.com/hachi23/unicorn_overlord_pc/releases/download/v1.9.2/SHA256SUMS) · [Desktop source with dependencies](https://github.com/hachi23/unicorn_overlord_pc/releases/download/v1.9.2/unicorn-source-ce50c01001f8.tar.gz) · [Android source](https://github.com/hachi23/unicorn_overlord_pc/tree/android-experimental-pre31)
 
-The shadPS4 renderer is built from the
-[`shadps4-edition`](https://github.com/hachi23/unicorn_overlord_pc/tree/shadps4-edition) branch.
-Releases also carry the shadPS4 edition (`Unicorn-Overlord-shadPS4-...`), with only the shadPS4
-renderer, so installs of it keep updating. New installs don't need it.
+**Updating?** Back up your saves and settings first. On desktop, keep your existing `data` folder beside the new launcher or AppImage. On Android, pre30 can upgrade in place. If Android rejects the signature, keep the existing installation and saves intact.
 
-- **Linux:** make the `.AppImage` executable (`chmod +x`) and run it. It keeps its `data/`
-  folder next to the `.AppImage`.
-- **Windows:** extract the zip into its own folder and run the `.exe` in it. It keeps `data/`
-  beside itself. Keep `LICENSE` and `licenses/` with it.
+## What's new since v1.8.0
 
-The release also has checksums, the source and matching debug symbols. See
-[docs/RELEASING.md](docs/RELEASING.md) for how builds and releases are made.
+- **Launcher and controls.** The overhauled launcher supports controller navigation and Linux Steam shortcuts with custom artwork. Press **Insert** or hold **L2/LT and click R3** to open the controller-friendly in-game overlay. Adjust image settings, frame limits, bindings and button icons, or browse trophies.
+- **Offline trophies.** Track 51 trophies locally, filter earned and locked entries and preview notifications. Load an older save to sync earlier progress.
+- **Graphics and memory.** The renderer reuses texture workers, reclaims idle render targets under memory pressure and checks buffer ranges and Vulkan surface capabilities before drawing. Desktop settings include 16:10 framing, FSR 1, sharpening and Anime4K. Ultrawide, 1440p and 90/120 Hz modes remain experimental.
+- **Desktop compatibility.** Older AVX processors without BMI1, MOVBE or LZCNT have better support. Windows fixes cover startup races, thread leaks, pipeline cache replacement, trophy reads and Steam file handling. Linux improves X11 disconnect handling, resolution presets and controller filtering.
+- **Saves and mods.** The Switch importer now converts overworld gathering points and matches map identifiers using your game folder. See [recovery steps](#switch-save-recovery) for older imports. The [desktop mod guide](https://github.com/hachi23/unicorn_overlord_pc/blob/v1.9.2/docs/MODDING_GUIDE.md) covers the Mod Manager, compatible Switch mods and XML patches.
+
+### Steam Deck
+
+In hands-on testing with the v1.9.0 runtime, the maintainer measured **60 FPS**, **50–60% GPU use** and **about 3 hours of battery life**. Results vary with settings and scene. These are community test results, independent of Valve's Deck Verified program.
+
+Start with **720p and 16:10**. To add a library shortcut, exit Steam, select **Steam → Add to Steam** in the launcher and restart Steam. Use **LB/RB** to change tabs and **Menu** to play.
+
+### Android · Experimental pre31
+
+Select your merged game folder or supported base and update packages, verify the files and choose **Build ARM64 code on this phone**. Start without mods. The APK still displays version `1.7.0-arm64-adreno-experimental-pre31` (code 33).
+
+- Adjust touch control size, opacity and visibility. Choose a compatible Turnip driver under **GPU Driver**. The launcher can fall back to the system driver where supported.
+- Sprite batching, transparent sprite skipping and fewer blur samples reduce GPU work. Offline trophies and notification previews are available.
+- On the RMX3310 at 720p, deployment averaged **52.39 FPS** and the nighttime map averaged **55.11 FPS** in two roughly 32-second captures. Sustained performance under heat and compatibility across 8 GB devices remain open. The [Nubia black screen report](https://github.com/hachi23/unicorn_overlord_pc/issues/138) still needs confirmation on pre31.
+
+## Retired support
+
+**Native Vulkan is the only supported renderer since v1.9.0.** The shadPS4 backend, startup renderer prompt and in-game renderer switch are gone. Older instructions to set `renderer=shadps4` or use **Apply and restart** to switch backends apply only to legacy builds.
+
+If native Vulkan fails, please [report the problem](#report-a-problem). For a fallback, back up your data and install [v1.8.0](https://github.com/hachi23/unicorn_overlord_pc/releases/tag/v1.8.0) in a separate folder. Its standard [Windows ZIP](https://github.com/hachi23/unicorn_overlord_pc/releases/download/v1.8.0/Unicorn-Overlord-PC-windows.zip) and [Linux AppImage](https://github.com/hachi23/unicorn_overlord_pc/releases/download/v1.8.0/Unicorn-Overlord-x86_64.AppImage) include both renderers. Select shadPS4 in that version's renderer settings.
+
+Use the versioned downloads above. The older prerelease tagged `latest` predates v1.9.2. The separate Android pre31 release contains the same optimized APK.
 
 ## Requirements
 
-- 64-bit Linux, or Windows 10 (1903+) / 11.
-- A Vulkan 1.3 GPU.
-  - **Native renderer:** it needs buffer device addresses, descriptor indexing, 64-bit shader
-    integers, subgroup ballot/vote and push descriptors (AMD, NVIDIA and Intel GPUs of the last
-    years with a current driver). If one is missing, the game stops at start and the log names
-    it (`Native: <GPU> has no ...`).
-  - **shadPS4 renderer:** it needs sparse buffers (`sparseBinding`, `sparseResidencyBuffer`). AMD
-    and NVIDIA have them. On Linux, Intel integrated graphics older than Gen12 (UHD 620 and
-    similar) lack them.
-- Your own dump of the game with the 1.04 update merged in (or the Hong Kong 1.05 package), as a folder containing `eboot.bin`,
-  `sce_module`, `sce_sys` and the `.CPK` files (about 7 GB).
+All three platforms require **Vulkan 1.3**. Desktop also requires buffer device addresses, descriptor indexing, 64-bit shader integers, subgroup ballot/vote and push descriptors. Check the startup log for missing features.
+
+Use **CUSA36381 (Asia) with update 01.04 merged** or the **Hong Kong 1.05 package** on desktop. The Asia version supports Japanese and Chinese text, with English available through a fan patch. See the [language guide](https://github.com/hachi23/unicorn_overlord_pc/blob/v1.9.2/docs/LANGUAGES.md) and the [Android setup guide](https://github.com/hachi23/unicorn_overlord_pc/releases/download/v1.9.2/ANDROID_EXPERIMENTAL.md) for platform-specific instructions.
 
 ## Playing
 
-**First start:** choose your dump's folder. The start program checks it (title and version),
-installs it into `data/game` and starts the game. On the same drive the install takes a
-moment and needs no extra space (hard links); from another drive it copies about 7 GB with a
-progress window, and a cancelled install continues on the next start. **Later starts** go
-straight into the game; preparing the game image is skipped while nothing changed.
+Choose the folder containing `eboot.bin`, `sce_module`, `sce_sys` and the CPK files. The desktop launcher checks the title and version, then installs into `data/game`. Allow about 7 GB for a cross-drive copy. Select **Play**. Settings live in `data/vw.ini`.
 
-Packaged builds contain the start program and the game executable. From the source tree:
+## Switch save recovery
 
-```bash
-python launcher/unicorn_launcher.py
-```
+**Desktop only · [Issue #143](https://github.com/hachi23/unicorn_overlord_pc/issues/143)**
 
-The game's own **System → Options** screen (from the title or the in-game menu) has a **PC**
-section at the end: display mode, VSync, render resolution (applied at the next
-start), FSR 1 upscaling, sharpening and its strength, button icons, the stick dead zone and the
-performance overlay.
-Settings are saved in `vw.ini`; **Restore Defaults** resets them too.
+1. Close the game, copy the entire `data/user` folder somewhere safe and keep the original Switch files. Select your game folder in the launcher before importing.
+2. If you have no newer progress, reimport the original files. Otherwise run the launcher with `--repair-switch-save 7`, replacing 7 with each affected slot. Accepting partial recovery removes damaged gathering points and can leave resources missing. Decline to leave the slot unchanged. Backups go in `data/user/savedata_backups`.
+3. **Mid-battle resume can hang after a version warning.** Skip battle slots when importing if possible. For an existing import, use `--recover-switch-stage 8 9` with your battle slot and an empty manual destination. Load the new overworld copy to restart the battle. The original stays intact. Current-turn progress cannot be recovered, and some stages or autosaves may fail.
 
-> **Every render resolution change requires a restart.** Press **Insert** to open the overlay
-> menu, change the resolution under **Performance**, then choose **Apply and restart**. If you
-> change it in the game's **System → Options → PC** section, close and relaunch the game.
+## Report a problem
+
+[Open an issue](https://github.com/hachi23/unicorn_overlord_pc/issues/new/choose) with your build, OS or phone model, GPU, driver, steps to reproduce and any relevant screenshots. Mention active mods. Review logs before uploading.
+
+- **Desktop** — attach the launcher's diagnostics ZIP or the relevant log from `data/logs/`, including lines starting with `Native:`.
+- **Android** — include `last_run.txt` and `launcher.txt` from `Downloads/UnicornOverlord/`.
+
+## In development
+
+These features are **outside the v1.9.2 and pre31 downloads**. See the [desktop preview](https://github.com/hachi23/unicorn_overlord_pc/pull/145), [testing guide](https://github.com/hachi23/unicorn_overlord_pc/blob/development/native-roadmap/docs/PREVIEW.md) and [roadmap](https://github.com/hachi23/unicorn_overlord_pc/blob/development/native-roadmap/docs/dev/ROADMAP.md).
+
+| Area | Preview work |
+| --- | --- |
+| Startup and performance | Safe launch after repeated failures, isolated settings with mods and patches disabled, and quality, performance, balanced and battery presets |
+| Saves and tools | Controller-accessible backup, restore, duplicate, delete, slot transfer via `.uosave`, Switch import and recovery, diagnostics and mod management |
+| Mods | Shareable `.uomods` profiles with dependency and conflict checks |
+| Controls | Per-model bindings, separate stick dead zones, response curves, trigger thresholds, battle map mouse speed and vibration in the launcher and overlay. Combat rumble remains open. |
+| [Android pre32](https://github.com/hachi23/unicorn_overlord_pc/blob/development/android-pre32/docs/ANDROID_PRE32.md) | Optional temperature-based frame limits and timed performance reports for longer tests |
+
+<details>
+<summary><strong>Desktop guide · launch options, graphics, languages, DLC and controls</strong></summary>
+
+### Launch options
+
+Choose **Display** for resolution, aspect ratio, window settings, frame rate and VSync.
+**Image** controls Anime4K, FSR 1, sharpening, and the performance overlay. Press **Play** to save and start with
+these settings. Use `--play` to skip this panel on later launches.
+
+Use LB/RB or Q/E to switch tabs. Move up and down to select a setting and left or right
+to change it. The Menu button or P starts the game. B or Escape returns to Play, then exits
+without saving. Once in the game, changing resolution or aspect ratio requires a restart.
+
+### Steam library on Linux
+
+Sign in to the Steam desktop client once, then exit Steam before adding a new shortcut.
+Open the launcher and choose **Steam → Add to Steam**. Select the account first if several
+are installed. The launcher preserves existing shortcuts and backs up replaced artwork
+under the account's `config/vw-backups`. Restart Steam to reload the library art.
+
+Artwork uses local game files. Install `rsvg-convert` for the framed tiles, map background
+and transparent wordmark. To supply your own images, choose **PNG folder** and select a
+directory containing any of `cover.png`, `wide.png`, `hero.png`, `logo.png` or `icon.png`.
+Use a transparent PNG for the logo. The folder chooser works best in Desktop Mode.
+
+### In-game settings
 
 In game, **Insert** (R3+L2 on a controller) opens the port's overlay menu with every setting, and a
 **Quit game** button at the bottom. The game's own menus also get an **Exit Game** entry: on the
 title menu and in the System submenu of the battle map's Stage Menu and the world map's
-Overworld Menu (with the game's Yes/No question). The menu has four tabs:
+Overworld Menu (with the game's Yes/No question). The menu has five tabs.
 
 - **Image:** display mode, **Screen fit** (Fit with bars, or Stretch to fill non-16:9 screens
   such as 16:10), VSync, **Anime4K**, FSR 1 and RCAS sharpening. Anime4K (Fast or
@@ -125,9 +124,8 @@ Overworld Menu (with the game's Yes/No question). The menu has four tabs:
   frame, measured on an RX 560X-class GPU at 1080p: Fast 3.3 ms, Quality 7.5 ms (a frame at 60 FPS
   has 16.7 ms), so Quality is meant for a stronger GPU.
 - **Performance:** **FPS limit** (Off, 50, 45, 40 or 30: less GPU work, heat and battery use;
-  the game keeps its normal speed; on a 60 Hz screen 30 is the smoothest), render resolution and,
-  on the shadPS4 renderer, frames queued and shader compilation.
-- **Overlay:** the performance overlay, language choice, **Unlock True Zenoiran difficulty**
+  the game keeps its normal speed; on a 60 Hz screen 30 is the smoothest) and render resolution.
+- **Extras** includes the performance overlay, language choice, **Unlock True Zenoiran difficulty**
   (offers True Zenoiran at the New Game difficulty prompt after Palevia Harbor without needing a
   cleared save; `unlock_true_zenoiran=1` in `vw.ini` or `VW_UNLOCK_TRUE_ZENOIRAN=1`), and update checks.
 - **Controls:** keyboard and controller button bindings, saved in `vw.ini`, and the
@@ -136,23 +134,66 @@ Overworld Menu (with the game's Yes/No question). The menu has four tabs:
   The **stick dead zone** (15% by default) stops sticks that rest off centre from drifting:
   raise it if the cursor or camera still moves by itself.
 
-Settings are kept in `vw.ini` in the data directory. The Overlay tab also has a
+- **Trophies** shows progress, filters and notification previews.
+
+Settings are kept in `vw.ini` in the data directory. The Extras tab also has a
 **Change game folder** button to reopen setup.
 
 **Updates:** at start the program looks for a newer release on GitHub and asks before
 downloading it; the update keeps your settings, saves and installed game. Turn it off with
 **Check for updates at start** in the Insert menu.
 
-Something wrong? See [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) and
-[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md). Every run writes a log to `logs/` in the
+See [troubleshooting](https://github.com/hachi23/unicorn_overlord_pc/blob/v1.9.2/docs/TROUBLESHOOTING.md). Every run writes a log to `logs/` in the
 data directory. When the game stops with an error, the start program offers to save a
 diagnostics ZIP (the run log with your folders redacted, shown for review first) to attach to
 your issue. No game files or saves are included.
 
+### Experimental high refresh
+
+On the native renderer with CUSA36381 v01.04, set `VW_HIGH_REFRESH=90` or
+`VW_HIGH_REFRESH=120` before launch. Leave the FPS limit off. For Steam on Linux,
+use `VW_HIGH_REFRESH=120 %command%`. Remove the variable to return to the default.
+Leave `VW_VBLANK_HZ` alone. Raising it by itself speeds up the game.
+
+The game targets 60 simulation updates per second and samples compatible sprite
+animations between updates. Discrete poses and camera motion may still repeat.
+A high-refresh display and enough GPU headroom are needed to see the extra frames.
+This mode is experimental. See [timing and compatibility](https://github.com/hachi23/unicorn_overlord_pc/blob/v1.9.2/docs/dev/NATIVE_PERFORMANCE.md#experimental-high-refresh-mode).
+
+For the separate variable timing experiment, use `VW_VARIABLE_FPS=120 %command%`
+on Steam for Linux. It accepts a ceiling of 61–240 Hz and takes precedence over
+`VW_HIGH_REFRESH`. It advances supported animation tracks and map cursor motion
+using elapsed time. Gameplay scripts, combat and input consumption still run at
+60 Hz. See [scope and tests](https://github.com/hachi23/unicorn_overlord_pc/blob/v1.9.2/docs/dev/unicorn/VARIABLE_TIMING_RESEARCH.md).
+
 ### Render resolution
 
-The game renders at 1920×1080 by default. Set another size in the menu (Performance, applied on
-restart) or with `VW_RENDER_SCALE`: `720p` and `900p` for weak GPUs, `1440p` (experimental, see [map blur](docs/KNOWN_ISSUES.md)), `1800p` and `4K`
+On integrated AMD graphics, the native renderer uses a faster 17-sample blur for the
+title and map effects. It approximates the original 127-sample filter, so blurred edges
+can look different. Set `VW_NATIVE_FAST_BLUR=0` before starting to restore the original,
+or `VW_NATIVE_FAST_BLUR=1` to try it on other GPUs. For a 1280×800 handheld, try 720p
+with the 16:10 aspect ratio. [Measurements and test setup](https://github.com/hachi23/unicorn_overlord_pc/blob/v1.9.2/docs/dev/NATIVE_PERFORMANCE.md).
+
+The Linux launcher uses the same resolution and aspect settings on handhelds and desktops.
+The Deck shortcut starts at 720p with 16:10 framing (1280×800) and respects saved choices.
+Open **System → Options → PC** or hold LT and click the right stick, then select **Performance**.
+Save your game before applying a restart. Frame limits are under **Performance**.
+
+After a resolution or aspect change, let the game display 600 frames
+(about 10 seconds at 60 fps). Confirmation works with the overlay closed.
+If the game exits sooner, the next launch can restore the previous settings.
+
+Steam's `SteamDeck=1` enables the Deck defaults. Set `VW_DECK=0` to opt out,
+or disable individual optimizations with `VW_WHOLE_TILES=0` or `VW_NATIVE_PREALLOC_UPLOAD=0`.
+The older `UO_ECO=1` shortcut forces 60% scale unless `VW_RENDER_SCALE` is set.
+
+At 16:10, Eco renders at 1152×720, 900p at 1600×1000, native at 1920×1200,
+1440p at 2560×1600, 1800p at 3200×2000 and 4K at 3840×2400.
+These are internal render sizes. Higher settings can increase power use and reduce frame rate.
+For a 4K TV, 16:9 with 4K targets 3840×2160.
+
+The standard desktop configuration renders at 1920×1080 by default. Set another size in the menu (Performance, applied on
+restart) or with `VW_RENDER_SCALE`: `720p` and `900p` for weak GPUs, `1440p` (experimental, see [map blur](https://github.com/hachi23/unicorn_overlord_pc/blob/v1.9.2/docs/KNOWN_ISSUES.md)), `1800p` and `4K`
 for supersampling: the game is drawn larger and averaged down to the window, which gives smooth
 edges and sharper art (the port has no separate anti-aliasing setting; the game's art is mostly
 2D sprites, which anti-aliasing filters blur). Every size uses the game's own PS4 Pro path (`VW_NEO_MODE=1`)
@@ -179,45 +220,9 @@ template and attach:
   cut off or misplaced (Win+Shift+S on Windows, Spectacle or your desktop's tool on Linux);
 - your monitor's resolution and the display mode (Windowed, Borderless or Fullscreen).
 
-### Renderer (experimental)
-
-Since v1.6.0 the port draws with its own renderer by default instead of the shadPS4 GPU emulation
-it used before. The game's calls into its graphics library are recorded and drawn directly with Vulkan;
-the PS4 command buffers are no longer decoded. It is faster, most of all on weak GPUs: on an
-RX 560X the New Game opening holds 60 FPS where v1.5.2 dropped to 36-54, and on a Vega 8
-integrated GPU it runs 46-60 FPS where v1.5.2 ran 38-59.
-
-On its first start it translates the game's shaders from your `eboot.bin` into
-`<user data>/native_shaders` (a few seconds; again after a game or port update). Nothing from the
-game is shipped with the port. Every display option works with it: render resolution, aspect
-ratio, FSR 1, sharpening and Anime4K, and so do the text languages, the English patch, mods and
-patches. The menu shows **Renderer: Native (experimental)** under About.
-
-**It is experimental.** It was compared picture by picture with v1.5.2 through the prologue and
-chapter 1 (story scenes, the battle map, menus, saving and loading, the English patch, French
-from the Switch text, 21:9 and 32:9, the Hong Kong 1.05 package) on AMD GPUs on Linux. Windows,
-NVIDIA and Intel GPUs, the Steam Deck and later chapters have not been checked by the developer.
-The port is no longer developed. If something is missing or looks wrong,
-[switch to the shadPS4 renderer](#switching-the-renderer). For anyone forking the port: the log lines
-that start with `Native:` and [docs/dev/NATIVE_RENDERER.md](docs/dev/NATIVE_RENDERER.md) are the
-place to start.
-
-### Switching the renderer
-
-In the game, press **Insert** (or R3+L2 on a controller), open **Performance**, set
-**Renderer** to **shadPS4** or **Native (experimental)**, and choose **Apply and restart**. The game
-closes and starts again with the other renderer. Progress since your last save is lost. Your
-saves and settings are shared by both renderers.
-
-The first start of v1.6.1 or later (after an update too) asks once which renderer to use.
-
-If the game does not start with the new renderer, the next start goes back to the previous one
-by itself. To choose the renderer before the game starts, set `renderer=shadps4` or
-`renderer=native` in `data/vw.ini`. The log says which one ran (`Renderer: ...`).
-
 ### Other languages (experimental)
 
-**New to this? Start with [docs/LANGUAGES.md](docs/LANGUAGES.md)**: which language you get, how
+**New to this? Start with [docs/LANGUAGES.md](https://github.com/hachi23/unicorn_overlord_pc/blob/v1.9.2/docs/LANGUAGES.md)**: which language you get, how
 to change it, and how to add more, step by step.
 
 With the Switch version dumped from your own console, the game also runs in English, French,
@@ -226,7 +231,7 @@ German, Italian or Spanish: copy that language's `Unicorn_XX.CPK` from the Switc
 the Switch version (`Unicorn_US.CPK`, such as the Brazilian Portuguese one) and translations you
 write yourself as JSON files work as mods in `data/mods/`. Only the title menu and the opening
 dialogue have been checked so far. Step by step:
-[docs/LANGUAGE_MODS.md](docs/LANGUAGE_MODS.md). Reports are welcome with the
+[docs/LANGUAGE_MODS.md](https://github.com/hachi23/unicorn_overlord_pc/blob/v1.9.2/docs/LANGUAGE_MODS.md). Reports are welcome with the
 **Translation report** issue template.
 
 ### DLC
@@ -269,13 +274,20 @@ still chosen with the keys or a controller: the game has no pointer in its menus
 that brings the window to the front is not passed to the game. `VW_MOUSE=0` turns the cursor
 movement off. Works with v01.04 and the Hong Kong 1.05 package.
 
+</details>
+
 ## Building
+
+Use the [v1.9.2 source tree](https://github.com/hachi23/unicorn_overlord_pc/tree/v1.9.2) to match the desktop downloads. The default branch can differ from the packaged release.
+
+<details>
+<summary><strong>Desktop build instructions, tests and runtime architecture</strong></summary>
 
 Linux needs GCC or Clang, CMake, Ninja, Python 3, and the Vulkan, SDL3 and FFmpeg development
 packages. `shell.nix` lists them.
 
 ```bash
-git clone --recursive https://github.com/hachi23/unicorn_overlord_pc
+git clone --branch v1.9.2 --recursive https://github.com/hachi23/unicorn_overlord_pc
 cd unicorn_overlord_pc
 bash build.sh                                  # out/vwport and out/gpu/libvwgpu.so
 VW_GAME_DIR=/path/to/CUSA36381 bash run.sh     # builds, prepares the game and starts it
@@ -287,7 +299,7 @@ and shader caches go to `user/` in the data directory (`VW_DATA_DIR`, by default
 folder).
 
 On Windows, build in an MSYS2 CLANG64 shell. See
-[packaging/windows/README.md](packaging/windows/README.md).
+[packaging/windows/README.md](https://github.com/hachi23/unicorn_overlord_pc/blob/v1.9.2/packaging/windows/README.md).
 
 To package a release, run `python packaging/package.py unicorn`. On Linux it builds
 `packaging/deps.sh` (pinned static FFmpeg with only the decoders the port uses, SDL3, zlib; a few
@@ -304,7 +316,7 @@ bash build.sh --test                           # C tests; the shader translator 
 bash tools/native/check.sh [path/to/eboot.bin] # everything, and every game shader through spirv-val
 ```
 
-The C++ tests are `EXCLUDE_FROM_ALL` targets in [gpu/CMakeLists.txt](gpu/CMakeLists.txt). For
+The C++ tests are `EXCLUDE_FROM_ALL` targets in [gpu/CMakeLists.txt](https://github.com/hachi23/unicorn_overlord_pc/blob/v1.9.2/gpu/CMakeLists.txt). For
 example:
 
 ```bash
@@ -324,24 +336,26 @@ out/vwport out/boot-linked.bin --app0 <game folder> --check-imports
 | Preparation | `scripts/` | Reads `eboot.bin`, applies its relocations and links the game's own system modules into one image (cached in `out/` between starts) |
 | Loader | `src/probe.c` | Loads the image, applies the per-game code patches (render resolution) and starts the game's code |
 | Runtime | `src/runtime_*.c` | The PS4 system functions: memory, threads, files, audio, video, controller, saves and services |
-| Renderer (experimental) | `src/native_rec.c`, `src/native_vk.c` | Hooks the game's graphics library (Gnmx), records each frame and draws it with Vulkan ([notes](docs/dev/NATIVE_RENDERER.md)) |
+| Renderer (experimental) | `src/native_rec.c`, `src/native_vk.c` | Hooks the game's graphics library (Gnmx), records each frame and draws it with Vulkan ([notes](https://github.com/hachi23/unicorn_overlord_pc/blob/v1.9.2/docs/dev/NATIVE_RENDERER.md)) |
 | Shader translator | `src/native_shader.c`, `src/native_shader_spirv.c` | GCN shaders from `eboot.bin` to SPIR-V at the first start (`tools/native/ns_dump.c` from the command line) |
 | Graphics platform | `gpu/platform/` | Window, Vulkan device, presenter (FSR 1, CAS, Anime4K), and the PS4 libraries around drawing: GnmDriver, VideoOut, event queues |
 | In-game menu | `gpu/platform/vw_overlay.cpp` | The Dear ImGui menu and FPS overlay; settings in `gpu/platform/vw_settings.cpp` |
 | Per-game settings | `scripts/game_profiles.py` | Launch defaults and GPU workarounds for each title |
-| Mods and patches | `scripts/mods.py`, `scripts/mod_manager.py`, `scripts/mod_tools.py`, `scripts/patches.py` | GUI Mod Manager, Switch mod support, texture/authoring CLI, and XML patches ([Beginner's Modding Guide](docs/MODDING_GUIDE.md), [reference](docs/MODS.md)) |
-| Start program | `launcher/` | One-time setup (check and install the dump), then starts the game |
+| Mods and patches | `scripts/mods.py`, `scripts/mod_manager.py`, `scripts/mod_tools.py`, `scripts/patches.py` | GUI Mod Manager, Switch mod support, texture/authoring CLI, and XML patches ([Beginner's Modding Guide](https://github.com/hachi23/unicorn_overlord_pc/blob/v1.9.2/docs/MODDING_GUIDE.md), [reference](https://github.com/hachi23/unicorn_overlord_pc/blob/v1.9.2/docs/MODS.md)) |
+| Start program | `launcher/` | Game setup, graphics selection and Steam integration |
 | Game hooks | `src/unicorn_*.h` | Render size, button icon layouts |
 
 Developer notes (state, open problems, reverse-engineering findings) are in
-[docs/dev/](docs/dev/): [handoff](docs/dev/unicorn/HANDOFF.md),
-[native settings research](docs/dev/unicorn/NATIVE_SETTINGS.md),
-[renderer](docs/dev/NATIVE_RENDERER.md) and [its tools](tools/native/README.md),
-[Ghidra tools](tools/re/README.md).
+[docs/dev/](https://github.com/hachi23/unicorn_overlord_pc/tree/v1.9.2/docs/dev/): [handoff](https://github.com/hachi23/unicorn_overlord_pc/blob/v1.9.2/docs/dev/unicorn/HANDOFF.md),
+[native settings research](https://github.com/hachi23/unicorn_overlord_pc/blob/v1.9.2/docs/dev/unicorn/NATIVE_SETTINGS.md),
+[renderer](https://github.com/hachi23/unicorn_overlord_pc/blob/v1.9.2/docs/dev/NATIVE_RENDERER.md) and [its tools](https://github.com/hachi23/unicorn_overlord_pc/blob/v1.9.2/tools/native/README.md),
+[Ghidra tools](https://github.com/hachi23/unicorn_overlord_pc/blob/v1.9.2/tools/re/README.md).
+
+</details>
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Bugs: open an issue with the bug report template and
+See [CONTRIBUTING.md](https://github.com/hachi23/unicorn_overlord_pc/blob/v1.9.2/CONTRIBUTING.md). Bugs: open an issue with the bug report template and
 attach the run log.
 
 ## Credits
@@ -356,7 +370,7 @@ This port stands on the work of others. In order of descent:
 - **cuesta4**: [shadPS4 fork](https://github.com/cuesta4/shadPS4), for its GNM blend rewrite,
   depth/stencil state and image aliasing fixes.
 - **shadPS4 team**: the [shadPS4](https://github.com/shadps4-emu/shadPS4) video core and shader
-  recompiler, which drew the game up to v1.5.2 and still does in the shadPS4 edition, and its PS4 function names and library layouts,
+  recompiler, which drew the game up to v1.5.2 in the original port, and its PS4 function names and library layouts,
   which the port still follows (see [gpu/VENDOR.txt](gpu/VENDOR.txt)).
 - **yogesh1239**: CI builds for Windows and Linux, run logs, contributing docs and templates.
 - **rufaswan**: [Web2D_Games](https://github.com/rufaswan/Web2D_Games), whose notes on
