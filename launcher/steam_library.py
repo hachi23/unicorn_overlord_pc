@@ -120,15 +120,16 @@ def shortcut(raw, title, command, icon):
 
 
 def atomic_write(path, content):
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
-        tmp = Path(temp.name)
-        try:
+    temp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    tmp = Path(temp.name)
+    try:
+        with temp:
             temp.write(content)
             temp.flush()
             os.fsync(temp.fileno())
-            os.replace(tmp, path)
-        finally:
-            tmp.unlink(missing_ok=True)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def running():
