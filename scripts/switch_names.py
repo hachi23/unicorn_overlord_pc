@@ -69,7 +69,10 @@ IDENTIFIER = re.compile(rb'(?:^|\x00)([A-Za-z0-9_\x80-\xff]{4,64})(?=\x00)')
 
 
 def add_names(keys, data):
-    names = {m[1] for m in IDENTIFIER.finditer(data)}
+    add_identifiers(keys, {m[1] for m in IDENTIFIER.finditer(data)})
+
+
+def add_identifiers(keys, names):
     for name in names:
         try:
             if not name.decode('utf-8').isidentifier():
@@ -81,7 +84,23 @@ def add_names(keys, data):
             keys[source] = None  # ambiguous, never guess
 
 
-def dictionary(eboot=None):
+def add_overworld_names(keys, game_dir):
+    """Gathering point names are in the compiled map script, outside the executable."""
+    import cpk
+    for filename in ('UnicornPatch.CPK', 'Unicorn.CPK'):
+        try:
+            archive = cpk.Archive(cpk.child_file(game_dir, filename))
+            script = archive.extract('Script/Fl_OW.asb')
+        except (OSError, KeyError, ValueError, IndexError, struct.error):
+            continue
+        # Script identifiers can be length-prefixed rather than NUL-terminated.
+        names = {name for name in re.findall(rb'[A-Za-z0-9_\x80-\xff]+', script)
+                 if 4 <= len(name) <= 64}
+        add_identifiers(keys, names)
+        break
+
+
+def dictionary(eboot=None, game_dir=None):
     keys = {}
     # Confirmed examples from #132 also work without a prepared eboot.
     add_names(keys, 'TK_B04港町\0TK_B05城塞都市\0ST_OW_F_1\0'.encode())
@@ -89,6 +108,8 @@ def dictionary(eboot=None):
         eboot = Path(eboot)
         if eboot.is_file():
             add_names(keys, eboot.read_bytes())
+    if game_dir:
+        add_overworld_names(keys, game_dir)
     return keys
 
 

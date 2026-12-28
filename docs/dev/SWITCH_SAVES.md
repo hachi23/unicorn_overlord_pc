@@ -96,8 +96,9 @@ A copied key can cause an IsFacilityRegisteredToWM warning before a stage.
 Import translates matching aligned 64-bit keys after the 0x48-byte header.
 It uses the reported examples and NUL-terminated UTF-8 identifiers (4–64 bytes)
 from the save and prepared data/out/eboot.elf. Without that file coverage is
-reduced. Unknown or ambiguous keys stay unchanged. Names only in CPK archives
-may still be missing. This scan matches values, not a complete schema.
+reduced. The launcher also checks the local overworld script in UnicornPatch.CPK
+or Unicorn.CPK for map identifiers. Set VW_GAME_DIR to your game folder to use
+this lookup with the source command. Unknown or ambiguous keys stay unchanged. This scan matches values, not a complete schema.
 
 For a previously imported slot, close the game and run from the source tree
 (replace data/user with your actual user directory and 1 with the imported slot).

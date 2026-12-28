@@ -67,3 +67,16 @@ class GatheringSpots(unittest.TestCase):
         with self.assertRaises(ValueError):
             ss.convert_spots(data, repair=True, allow_partial=True)
         self.assertEqual(data, before)
+
+    def test_resolve_gathering_name_from_local_map_script(self):
+        import cpk
+        import switch_names
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = cpk.Memory()
+            script = 'Script/Fl_OW.asb'
+            name = '採取地点_TEST'.encode()
+            archive.add(script, b'\x01' + name + b'\x02')
+            cpk.write(root / 'UnicornPatch.CPK', {script: (archive, script)})
+            keys = switch_names.dictionary(game_dir=root)
+            self.assertEqual(keys[switch_names.switch_key(name)], switch_names.ps4_key(name))

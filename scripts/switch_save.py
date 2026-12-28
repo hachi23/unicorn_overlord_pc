@@ -14,7 +14,6 @@ is the same bytes, moved. Found by comparing the two builds' save init code (PS4
 - Two tables of 512 and 256 entries near the end are u32 on the PS4 and u64 on the Switch
   (only the low 20 and 8 bits are used).
 - The Switch pads its arrays more: the rest of the file is 0x20E0-0x2CF0 bytes later there.
-
 - Gathering spots have a 0x20-byte prefix on Switch and 0x10 bytes on desktop.
 
 usage: switch_save.py --repair <user folder> <slot>
@@ -25,6 +24,7 @@ a single file goes to the slot given. A UCGLOBALDATA.DAT next to the saves bring
 record (True Zenoiran at New Game, issue #110) and the Library. Close the game first. The saves are backed up first
 (data/user/savedata_backups, the same backups the launcher makes before every start).
 """
+import os
 import re
 import struct
 import sys
@@ -242,7 +242,7 @@ def is_stage_save(path):
     return header[4:8] == MAGIC and header[0x2c:0x30] == b'\x03\0\0\0'
 
 
-def import_all(source, user_dir, slot=None, eboot=None, *, selected=None):
+def import_all(source, user_dir, slot=None, eboot=None, *, selected=None, game_dir=None):
     """Converts and imports the Switch saves at `source`; returns [(slot, Switch file)]."""
     files = switch_files(source) if selected is None else selected
     if not files:
@@ -251,7 +251,7 @@ def import_all(source, user_dir, slot=None, eboot=None, *, selected=None):
         files = [(slot, files[0][1])]
     if any(s is None for s, _ in files):
         raise ValueError('give the slot for %s' % files[0][1].name)
-    keys = switch_names.dictionary(eboot or Path(user_dir).resolve().parent / 'out' / 'eboot.elf')
+    keys = switch_names.dictionary(eboot or Path(user_dir).resolve().parent / 'out' / 'eboot.elf', game_dir)
     converted = [(s, path, convert(path.read_bytes(), keys)) for s, path in files]  # all, before writing
     records = switch_global(source)
     if not title_dir(user_dir).joinpath('GLOBALDATA', 'UCGLOBALDATA.DAT').is_file():
@@ -266,7 +266,7 @@ def import_all(source, user_dir, slot=None, eboot=None, *, selected=None):
     return [(s, path) for s, path, _ in converted]
 
 
-def repair(user_dir, slot, eboot=None, *, allow_partial=False):
+def repair(user_dir, slot, eboot=None, *, game_dir=None, allow_partial=False):
     """Repair a previously imported slot without resetting subsequent progress."""
     from save_backup import backup
     if not 0 <= slot < SLOTS:
@@ -278,7 +278,7 @@ def repair(user_dir, slot, eboot=None, *, allow_partial=False):
     eboot_path = Path(eboot) if eboot else Path(user_dir).resolve().parent / 'out' / 'eboot.elf'
     if not eboot_path.is_file():
         print(f'Warning: {eboot_path} not found; using reduced built-in name dictionary', file=sys.stderr)
-    keys = switch_names.dictionary(eboot_path)
+    keys = switch_names.dictionary(eboot_path, game_dir)
     count = convert_spots(data, repair=True, allow_partial=allow_partial)
     count += switch_names.translate(data, keys)
     if count:
@@ -297,13 +297,15 @@ def repair(user_dir, slot, eboot=None, *, allow_partial=False):
 def main(argv):
     if len(argv) not in (3, 4):
         raise SystemExit(__doc__)
+    game_dir = os.environ.get('VW_GAME_DIR')
     try:
         if argv[1] in ('--repair', '--salvage'):
             if len(argv) != 4:
                 raise SystemExit(__doc__)
-            print('Records updated:', repair(argv[2], int(argv[3]), allow_partial=argv[1] == '--salvage'))
+            print('Records updated:', repair(argv[2], int(argv[3]), game_dir=game_dir,
+                                             allow_partial=argv[1] == '--salvage'))
             return
-        done = import_all(argv[1], argv[2], int(argv[3]) if len(argv) == 4 else None)
+        done = import_all(argv[1], argv[2], int(argv[3]) if len(argv) == 4 else None, game_dir=game_dir)
     except (ValueError, OSError) as error:
         raise SystemExit(str(error))
     for slot, path in done:

@@ -1012,7 +1012,8 @@ def import_switch_saves(data, source=None):
             return 0
         user = Path(os.environ.get('VW_USER_DIR', data / 'user'))
         try:
-            switch_save.import_all(source, user, eboot=data / 'out' / 'eboot.elf', selected=files)
+            switch_save.import_all(source, user, eboot=data / 'out' / 'eboot.elf', selected=files,
+                                   game_dir=load_settings(data).get('game_dir'))
         except (ValueError, OSError) as error:
             messagebox.showerror(title, str(error), parent=root)
             return 1
@@ -1061,14 +1062,16 @@ def main(key):
             if not messagebox.askyesno(title, f'Close the game first. Back up saves and repair '
                                        f'previously imported Switch slot {slot}?', parent=root):
                 sys.exit(0)
+            game_dir = load_settings(data).get('game_dir')
             try:
-                changed = switch_save.repair(user, slot, data / 'out' / 'eboot.elf')
+                changed = switch_save.repair(user, slot, data / 'out' / 'eboot.elf', game_dir=game_dir)
             except switch_save.DamagedSpots as error:
                 if not messagebox.askyesno(title, f'{error}\n\nOmit those gathering spots? '
                                            'They may disappear from the map. Choose No to leave '
                                            'the slot untouched.', default=messagebox.NO, parent=root):
                     sys.exit(0)
-                changed = switch_save.repair(user, slot, data / 'out' / 'eboot.elf', allow_partial=True)
+                changed = switch_save.repair(user, slot, data / 'out' / 'eboot.elf',
+                                             game_dir=game_dir, allow_partial=True)
             messagebox.showinfo(title, f'Updated {changed} records in slot {slot}.' if changed
                                 else 'No repairable records found.', parent=root)
         except (ValueError, OSError) as error:
