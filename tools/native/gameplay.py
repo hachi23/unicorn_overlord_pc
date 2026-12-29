@@ -15,14 +15,12 @@ from scripts.prepare import sfo
 from scripts.graphics_options import ASPECT_RATIOS, render_size
 from tools.native.framing import center_box, extension_evidence
 from tools.native.headless import Game, RESOLUTIONS
+from tools.native.measurement import RESOURCE, collect
 
 
 def capture_diagnostics(log):
     """Resource counters sampled every 600 frames. Captures stall the GPU."""
-    samples = re.findall(
-        r'^Native: renderer drew .*?\d+ targets \(([\d.]+) MiB\), '
-        r'\d+ textures \(([\d.]+) MiB, .*?rings [\d.]+ MiB \(peak [\d.]+, (\d+) overflow\)',
-        log, re.M)
+    samples = RESOURCE.findall(log)
     result = {'resource_samples': len(samples),
               'frame_windows': len(re.findall(r'^Frame stats:', log, re.M))}
     if samples:
@@ -227,7 +225,13 @@ def record_outcome(session, report, record):
         record()
 
 
-def battle(game, fixtures, artifacts, timeout, resolution='720p', aspect='16:9'):
+def write_report(path, report):
+    temp = path.with_suffix('.json.tmp')
+    temp.write_text(json.dumps(report, indent=2) + '\n')
+    temp.replace(path)
+
+
+def battle(game, fixtures, artifacts, timeout, resolution='720p', aspect='16:9', measure=False):
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError('Timeout must be finite and positive')
     overrides = []
@@ -239,14 +243,14 @@ def battle(game, fixtures, artifacts, timeout, resolution='720p', aspect='16:9')
     if aspect not in ASPECT_RATIOS:
         raise ValueError(f'Unsupported aspect ratio {aspect}')
     expected = render_size(resolution, aspect)
-    with Game(game, fixtures, artifacts, timeout, resolution=resolution, aspect=aspect) as session:
+    with Game(game, fixtures, artifacts, timeout, resolution=resolution, aspect=aspect, measure=measure) as session:
         report = {'completed': False, 'checkpoints': {}, 'resolution': resolution,
                   'reference_overrides': overrides, 'presenter_sizes': {},
                   'aspect': aspect, 'expected_size': expected, 'native_captures': {}}
 
         def record():
             report['duration_seconds'] = round(time.monotonic() - started, 2)
-            (artifacts / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
+            write_report(artifacts / 'report.json', report)
 
         def expect(name, seconds=12, label=None):
             label = label or name
@@ -281,6 +285,19 @@ def battle(game, fixtures, artifacts, timeout, resolution='720p', aspect='16:9')
             expect('paused', 40)
             if "save data 'SAVEDATA0' mounted at /savedata0 (existing, read-only)" not in session.log():
                 raise RuntimeError('The expected battle autosave was not loaded')
+            if measure:
+                report['waiting_for'] = 'map-measurement'
+                data = report['map_measurement'] = {'scene_confirmed': False}
+                record()
+                collect(session, data, record)
+                report['waiting_for'] = 'paused-after-measurement'
+                record()
+                # The first presenter frame already passed the independent baseline.
+                # Compare the same window geometry across the capture-free interval.
+                with Image.open(artifacts / 'paused.png') as initial:
+                    before = initial.crop(center_box(*initial.size)).convert('RGB')
+                checkpoint(session, artifacts, 'paused', before, 12, 'paused-after-measurement')
+                data['scene_confirmed'] = True
             press('options')
             expect('stage')
             press('circle')
@@ -329,6 +346,8 @@ if __name__ == '__main__':
     parser.add_argument('--resolution', choices=RESOLUTIONS, default='720p',
                         help='Render preset. Use native for 1920x1080.')
     parser.add_argument('--aspect', choices=ASPECT_RATIOS, default='16:9')
+    parser.add_argument('--measure', action='store_true',
+                        help='Use the 60 Hz game clock and sample the paused map for one minute.')
     parser.add_argument('--timeout', type=float, default=240)
     args = parser.parse_args()
     battle(**vars(args))

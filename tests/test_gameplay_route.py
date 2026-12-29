@@ -255,3 +255,17 @@ class GameplayTest(unittest.TestCase):
         self.assertFalse(matches_scene('win', frame, reference))
         frame.paste(label, (223, 214))
         self.assertTrue(matches_scene('win', frame, reference))
+
+    def test_report_survives_failed_replacement(self):
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import patch
+        from tools.native.gameplay import write_report
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'report.json'
+            write_report(path, {'completed': False})
+            original = path.read_bytes()
+            with patch.object(Path, 'replace', side_effect=OSError), self.assertRaises(OSError):
+                write_report(path, {'completed': True})
+            self.assertEqual(path.read_bytes(), original)

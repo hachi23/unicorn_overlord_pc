@@ -57,7 +57,7 @@ def _copy_saves(user, destination):
 
 class Game:
     def __init__(self, game: Path, user: Path | None, artifacts: Path, timeout: float,
-                 resolution: str = '720p', aspect: str = '16:9'):
+                 resolution: str = '720p', aspect: str = '16:9', measure: bool = False):
         if resolution not in RESOLUTIONS:
             raise ValueError(f'Unknown render resolution: {resolution}')
         if aspect not in ASPECT_RATIOS:
@@ -68,6 +68,7 @@ class Game:
         self.user = user
         self.artifacts = artifacts.resolve()
         self.timeout = timeout
+        self.fps_limit = 0 if measure else 30
 
     def remaining(self) -> float:
         left = self.deadline - time.monotonic()
@@ -88,7 +89,7 @@ class Game:
             _copy_saves(self.user, user)
             (data / 'vw.ini').write_text(
                 f'display_mode=windowed\nrender_resolution={self.resolution}\n'
-                f'aspect_ratio={self.aspect}\nvsync=0\nfps_limit=30\n')
+                f'aspect_ratio={self.aspect}\nvsync=0\nfps_limit={self.fps_limit}\n')
             self.pad = root / 'pad'
             self.pad.touch()
             self.trigger = root / 'trigger'

@@ -59,6 +59,13 @@ time.sleep(30)"""
         stack.enter_context(patch.object(Path, 'is_socket', Path.is_file))
         stack.enter_context(patch('subprocess.Popen', side_effect=launch))
 
+    def test_frame_limit_config(self):
+        for options, limit in [({}, 30), ({'measure': True}, 0)]:
+            with self.subTest(options=options), headless.Game(
+                    self.root, self.user, self.artifacts / str(limit), 3, **options):
+                config = Path(self.env['VW_DATA_DIR']) / 'vw.ini'
+                self.assertIn(f'fps_limit={limit}', config.read_text().splitlines())
+
     def runner(self, timeout=3):
         return headless.Game(self.root, self.user, self.artifacts, timeout)
 
@@ -93,7 +100,6 @@ print('Window closed by user')"""
             slot.write_text('changed')
             self.assertEqual(env['WAYLAND_DISPLAY'], 'uo-display')
             self.assertEqual(env['SDL_VIDEO_DRIVER'], 'wayland')
-            self.assertIn('fps_limit=30', (Path(env['VW_DATA_DIR']) / 'vw.ini').read_text())
             while 'ready' not in g.log():
                 time.sleep(min(.01, g.remaining()))
             g.press('l2 r3')

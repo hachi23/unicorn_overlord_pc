@@ -40,6 +40,18 @@ Keep the shared reference images at 16:9. When a verified aspect shifts a unit o
 
 The virtual display stays 720 pixels tall and widens for ultrawide runs so the central HUD remains legible. Check `presenter_sizes` and `reference_overrides` in `report.json` for the actual window sizes and the local references used.
 
+### Paused map measurement
+
+Add `--measure` to the battle replay to remove the 30 FPS limit for the entire run. The game uses its normal 60 Hz clock. Allow an extra 65 seconds in the session deadline. For example,
+
+```bash
+python3 -m tools.native.gameplay "$VW_GAME_DIR" "$FIXTURES" "$RESULTS" --aspect 16:10 --measure --timeout 305
+```
+
+After verifying the initial paused map and native capture, the runner stops taking screenshots and sending input. It discards the next five-second summary because that interval can include a capture stall. It records the following 12 complete windows. The separate `resource_evidence` flag is true when at least three renderer samples fall inside that interval. A slower run can still yield valid frame timings with fewer samples. It then checks the paused map again before resuming the battle.
+
+In `report.json`, check `map_measurement.scene_confirmed` and the overall `completed` flag. Each window gives application FPS, the worst flip interval in milliseconds and the configured vblank rate. The target, texture and overflow observations include first, last, maximum and change from first to last. The separate `capture_diagnostics` covers the whole run including screenshots. These observations cannot establish physical display smoothness, combat frame rates or total GPU memory usage. For per-frame percentiles use the separate timing procedure below.
+
 ### Reproducing this route
 
 Use a local copy of the early battle autosave with the objective **Defeat Hodrick**. The game must continue from slot 0, paused on Alain's unit, with the first enemy immediately to the right. The route assumes that two short pushes to the right on the left stick target that enemy and that the encounter ends in victory. Different saves need separate routes.

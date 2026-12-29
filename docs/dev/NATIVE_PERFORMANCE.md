@@ -344,3 +344,11 @@ All three runs passed 15 checkpoints, matched both native captures against Video
 | 32:9 | 2304×648 | 2560×720 |
 
 Inspect the full frames even when the automated checks pass. At 32:9 the map has dark diagonal bands in both upper corners and parts of the combat background are black near the edges. Both sides still contain enough detailed scenery to pass the extension check. Physical ultrawide displays remain unverified.
+
+### Paused map frame pacing
+
+The [capture-free measurement](../../tools/native/README.md#paused-map-measurement) ran on the Defeat Hodrick map at 1280×800 with a 1036×647 presenter, virtual KWin, Linux RADV Polaris 11, VSync off and the default 60 Hz clock. After discarding the first summary following the native capture, all 12 five-second windows reported 60.0 FPS. The longest application flip interval was 17.2 ms. The map matched its verified initial frame after the hold. The replay then finished the encounter and exited normally.
+
+Six samples showed 153.0 MiB in render targets, 459.5 MiB in textures and zero overflow chunks. The samples cover one paused scene and can miss transient peaks. Combat, scene transitions, longer sessions and physical display pacing need separate measurements.
+
+An earlier attempt reported about 23 FPS with GPU clock readings of 214 MHz. That attempt failed its post-hold banner comparison and is excluded from the verified result. The successful run showed 1275 MHz in spot checks. Power settings were unchanged. Record clock observations when comparing runs, as the same configuration produced different results.
