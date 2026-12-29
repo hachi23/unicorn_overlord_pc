@@ -269,3 +269,45 @@ class GameplayTest(unittest.TestCase):
             with patch.object(Path, 'replace', side_effect=OSError), self.assertRaises(OSError):
                 write_report(path, {'completed': True})
             self.assertEqual(path.read_bytes(), original)
+
+    def test_profile_rechecks_both_combat_flags(self):
+        from PIL import Image
+        from tools.native.gameplay import matches_scene
+        reference = Image.new('RGB', (512, 288))
+        reference.paste('red', (14, 16, 32, 50))
+        reference.paste('blue', (462, 16, 480, 50))
+        frame = reference.copy()
+        self.assertTrue(matches_scene('combat-after-profile', frame, reference))
+        frame.paste('black', (462, 16, 480, 50))
+        self.assertFalse(matches_scene('combat-after-profile', frame, reference))
+
+    def test_selection_cycles_verify_return_and_bound_artifacts(self):
+        from unittest.mock import Mock, patch
+        from tools.native.gameplay import selection_cycles
+        seen = []
+        with patch('tools.native.gameplay.time.sleep'):
+            selection_cycles(4, Mock(), lambda *args: seen.append(args), lambda: 99)
+        self.assertEqual([name for name, _, _ in seen], ['unit', 'paused'] * 4)
+        self.assertEqual([keep for _, _, keep in seen[::2]], [True, True, False, True])
+
+    def test_cancelled_selection_requires_instructions_and_enemy(self):
+        from PIL import Image
+        from tools.native.gameplay import matches_scene
+        frame = Image.new('RGB', (512, 288))
+        frame.paste('white', (24, 52, 86, 80))
+        frame.paste('red', (334, 130, 359, 148))
+        self.assertTrue(matches_scene('selection-paused', frame, frame))
+        for box in [(14, 51, 116, 96), (325, 126, 385, 156)]:
+            other = frame.copy()
+            other.paste('black', box)
+            self.assertFalse(matches_scene('selection-paused', other, frame))
+
+    def test_safe_desktop_rejects_full_width_presenter(self):
+        from PIL import Image
+        from unittest.mock import Mock
+        from tools.native.gameplay import checkpoint
+        game = Mock(safe_wide=True)
+        game.remaining.return_value = 10
+        game.frame.return_value = Image.new('RGB', (2560, 720))
+        with self.assertRaisesRegex(ValueError, 'presenter size'):
+            checkpoint(game, None, 'paused', None, 5)

@@ -6,7 +6,7 @@ import subprocess
 import sys
 import unittest
 
-from tools.native.timings import summarize
+from tools.native.timings import summarize, window_stats
 
 
 class NativeTimingTests(unittest.TestCase):
@@ -75,3 +75,41 @@ class NativeTimingTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn('--target-fps', result.stderr)
                 self.assertNotIn('Traceback', result.stderr)
+
+
+class WindowStatsTests(unittest.TestCase):
+    def test_independent_streams(self):
+        result = window_stats(iter([
+            'Native timing: frame 9 gpu_ms 8.000\n',
+            'Native timing: frame 10 gpu_ms 6.000\n',
+            'Present timing: gpu_ms 0.500\n',
+            'Native host: frame 12 record_ms 1.000 wait_ms 2.000 replay_ms 3.000 total_ms 7.000\n',
+            'Flip timing: interval_ms 25.000\n',
+            'Flip timing: interval_ms 35.000\n',
+            'Flip timing: interval_ms 15.000\n',
+        ]))
+        self.assertEqual(result['fps'], 40)
+        self.assertEqual(result['over_25_ms'], 1)
+        self.assertEqual({name: (stats['count'], stats['p50_ms'])
+                          for name, stats in result['streams'].items()},
+                         {'Native': (2, 6), 'Present': (1, .5), 'Flip': (3, 25),
+                          'Record': (1, 1), 'Wait': (1, 2), 'Replay': (1, 3), 'Host': (1, 7)})
+
+    def test_flip_only_nearest_rank(self):
+        result = window_stats(f'Flip timing: interval_ms {i}.000' for i in range(100, 0, -1))
+        self.assertEqual(result, {'streams': {'Flip': {'count': 100, 'p50_ms': 50,
+                                                       'p95_ms': 95, 'p99_ms': 99, 'max_ms': 100}},
+                                  'fps': 1000 / 50.5, 'over_25_ms': 75})
+
+    def test_zero_elapsed_time_has_undefined_fps(self):
+        result = window_stats(["Flip timing: interval_ms 0.000"])
+        self.assertIsNone(result["fps"])
+
+    def test_requires_flips(self):
+        with self.assertRaisesRegex(ValueError, 'Flip|flip'):
+            window_stats(['Native timing: gpu_ms 8.000'])
+
+    def test_rejects_captures(self):
+        for line in ('Frame dump: foo.raw', 'Native: 1280x720 image written to foo.png'):
+            with self.subTest(line=line), self.assertRaisesRegex(ValueError, 'capture'):
+                window_stats(['Flip timing: interval_ms 16.000', line])

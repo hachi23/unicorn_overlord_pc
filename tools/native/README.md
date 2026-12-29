@@ -40,6 +40,8 @@ Keep the shared reference images at 16:9. When a verified aspect shifts a unit o
 
 The virtual display stays 720 pixels tall and widens for ultrawide runs so the central HUD remains legible. Check `presenter_sizes` and `reference_overrides` in `report.json` for the actual window sizes and the local references used.
 
+Use `--aspect 21:9 --safe-wide` to verify 32:9 Safe on a 2560×720 virtual desktop. The expected borderless Fit presenter is 1706×720. Presenter dumps come from before the final blit and exclude the bars. For independent checks, capture the entire **private virtual desktop** at pause, stage, combat, victory and return. Run `python3 -m tools.native.framing desktop-*.png` on those unscaled screenshots. The checker expects 427 black pixels per side and visible content in the middle. Inspect the HUD and scenery separately.
+
 ### Paused map measurement
 
 Add `--measure` to the battle replay to remove the 30 FPS limit for the entire run. The game uses its normal 60 Hz clock. Allow an extra 65 seconds in the session deadline. For example,
@@ -152,3 +154,34 @@ command generation and submission. Host measures the complete interval directly.
 The tool aligns these samples by native frame number when using `--through-frame`.
 A flip can belong to a different frame. Host time excludes guest work before the
 first list, and does not measure physical scanout.
+
+## Combat profiling
+
+Run the [battle replay](#headless-battle-replay-on-linux) with `--resolution native --combat-profile` for 1080p at the normal 60 Hz clock. This enables timing logs independently of the optional paused-map hold. Repeat the same encounter at least three times. Keep game state, drivers, power settings and compositor configuration fixed.
+
+After combat appears, the runner waits one second, then records eight seconds without screenshots or input. It checks both animated flags afterward. Require `completed` and `combat_profile.scene_confirmed` in the final report. The byte offsets delimit the sampled portion of game.log. The profiler compares total flip time to the measured duration, rejecting discrepancies over 250 ms. Each stream has its own count and percentiles. GPU timestamps may be unavailable. Loading, the transition into combat and the remainder of the fight fall outside this window.
+
+The latest renderer sample at each checkpoint appears in `resource_checkpoints`. The renderer reports every 30 frames during profiling. Peak texture and target bytes track allocations since startup. These counters exclude other graphics allocations. On Linux, `drm_resident_mib` records separately sampled resident VRAM and GTT for the game client when the driver exposes both. Missing observations are null. Avoid adding these values to renderer totals.
+
+### Repeated unit selection
+
+Use `--selection-cycles 3` for a short check. For a half-hour hold followed by the normal battle replay, run
+
+```bash
+python3 -m tools.native.gameplay "$VW_GAME_DIR" "$FIXTURES" "$RESULTS" --resolution native --selection-cycles 180 --combat-profile --timeout 2100
+```
+
+The route holds the unit menu and the cancelled state for at least five seconds each. It verifies the Move command on selection. On cancellation it checks the map instructions and enemy position against the previously verified pause. The animated banner changes brightness independently of the selection. Evidence is saved for the first two cycles, every thirtieth cycle, the final cycle and failures. Compare matching states after warmup using `resource_checkpoints` and `drm_resident_mib`. The latter also includes `process_rss` if available. Check for missing observations before interpreting the results. This loop exercises repeated unit selection on one map. It does not exercise overworld travel.
+
+## Camera motion comparison
+
+Run the pan probe separately from timing tests. Use the same fixtures as the battle replay. It takes four native 1280×720 captures per run, then closes its isolated game session. The analysis needs NumPy and Pillow.
+
+```bash
+for blur in original fast; do
+    python3 -m tools.native.pan "$VW_GAME_DIR" "$FIXTURES" "$RESULTS/$blur" --blur "$blur" || break
+done
+python3 -m tools.native.pan_analysis "$RESULTS/original" "$RESULTS/fast"
+```
+
+Inspect the stationary, moving, just-released and settled frames. The comparison uses castle details on the Defeat Hodrick map. Check `comparable` before interpreting the moving sharpness ratio. It requires both runs to show displacement, the stationary controls to agree and multiple moving patches to match across runs. A ratio near one means similar edge energy on those patches. It cannot establish that the shaders look identical across the game.

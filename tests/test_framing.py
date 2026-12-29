@@ -69,3 +69,23 @@ class ExtensionTests(unittest.TestCase):
                     self.assertEqual(set(evidence), {side, opposite})
                     self.assertIs(evidence[side]['detailed'], False)
                     self.assertIs(evidence[opposite]['detailed'], True)
+
+
+@unittest.skipUnless(importlib.util.find_spec('PIL'), 'Image analysis requires Pillow')
+class SafeDesktopTests(unittest.TestCase):
+    def test_centered_scene_required(self):
+        from PIL import Image
+        from tools.native.framing import check_desktop
+
+        frame = Image.new('RGB', (2560, 720))
+        active = Image.new('RGB', (1706, 720), 'navy')
+        active.paste('gold', (100, 100, 1500, 550))
+        for image in (frame, active, active.resize(frame.size)):
+            with self.assertRaises(ValueError):
+                check_desktop(image)
+        frame.paste(active, (426, 0))
+        with self.assertRaises(ValueError):
+            check_desktop(frame)
+        frame.paste('black', (0, 0, 2560, 720))
+        frame.paste(active, (427, 0))
+        self.assertEqual(check_desktop(frame), (427, 0, 2133, 720))

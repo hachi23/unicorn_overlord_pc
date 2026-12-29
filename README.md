@@ -209,7 +209,11 @@ and scenes at the sides instead of stretching them; menus and text stay 16:9 in 
 render resolution: 4K at 21:9 renders 5120×2160. On a 16:9 screen a wider image gets black bars
 above and below.
 
-It is experimental: it was made on a 16:9 laptop and has not been tested on an ultrawide monitor.
+On a 32:9 display, choose **32:9 Safe** in the launcher's Aspect ratio setting to center
+a 21:9 image with side bars. This selects Borderless and Fit. The launcher shows the saved
+21:9 setting when reopened. **32:9 Experimental** keeps the full width. Some maps expose
+dark diagonal bands and combat can show black gaps at the edges. Existing 32:9 settings
+keep the full width. Physical ultrawide monitors still need testing.
 Reports are welcome, whether it looks right or wrong. Open an issue with the **Ultrawide report**
 template and attach:
 

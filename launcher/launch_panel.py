@@ -23,9 +23,12 @@ RES = {
     '1800p': '1800p',
     '4K': '4K',
 }
+SAFE_ASPECT = {'aspect_ratio': '21:9', 'screen_fit': 'fit', 'display_mode': 'borderless'}
+ASPECT_LABELS = {k: k for k in graphics.ASPECT_RATIOS}
+ASPECT_LABELS['32:9'] = '32:9 Experimental'
 DISPLAY = [
     ('render_resolution', 'Render resolution', RES),
-    ('aspect_ratio', 'Aspect ratio', {k: k for k in graphics.ASPECT_RATIOS}),
+    ('aspect_ratio', 'Aspect ratio', ASPECT_LABELS),
     (
         'display_mode',
         'Display mode',
@@ -67,7 +70,7 @@ HINT = {
     'folder': 'Open the active desktop save folder.',
     'cache': 'Review generated shaders and Vulkan pipelines. Clearing them forces a rebuild.',
     'render_resolution': 'Higher settings sharpen edges and use more GPU power.',
-    'aspect_ratio': '16:10 shows more above and below on the Deck.',
+    'aspect_ratio': '32:9 Safe centers 21:9 with side bars (Fit, Borderless). Experimental may show edge gaps. Restart required.',
     'display_mode': 'Borderless fills the desktop. Windowed allows resizing.',
     'window_size': 'Choose Windowed to set the size of the game window.',
     'screen_fit': 'Fit preserves proportions. Stretch fills the screen.',
@@ -229,6 +232,12 @@ class Pad:
 
 
 class Panel:
+    # Keep the preset out of persisted values and remember what cycling past it restores.
+    before_safe = None
+
+    def aspect_label(self):
+        return '32:9 Safe' if self.before_safe else ASPECT_LABELS[self.values['aspect_ratio']]
+
     def __init__(self, root, title, game, data, command, renderer=False, deck=False):
         import tkinter as tk
         import shader_cache
@@ -387,6 +396,21 @@ class Panel:
         self.message = ''
         self.draw()
 
+    def change_aspect(self, step):
+        choices = list(ASPECT_LABELS)
+        if self.locked.keys().isdisjoint(SAFE_ASPECT):
+            choices.insert(choices.index('32:9'), '32:9 Safe')
+        current = '32:9 Safe' if self.before_safe else self.values['aspect_ratio']
+        choice = choices[(choices.index(current) + step) % len(choices)]
+        if choice == '32:9 Safe':
+            self.before_safe = {name: self.values[name] for name in SAFE_ASPECT}
+            self.values.update(SAFE_ASPECT)
+        else:
+            if self.before_safe:
+                self.values.update(self.before_safe)
+                self.before_safe = None
+            self.values['aspect_ratio'] = choice
+
     def change(self, i, step):
         self.focus = i
         k, _, opts = self.pages[self.page][i]
@@ -410,10 +434,14 @@ class Panel:
                 self.message = self.custom.name[:64]
         elif k == 'install':
             self.install()
+        elif k == 'aspect_ratio':
+            self.change_aspect(step)
         else:
             keys = list(opts)
             v = self.values
             v[k] = keys[(keys.index(v[k]) + step) % len(keys)]
+            if k in SAFE_ASPECT:
+                self.before_safe = None
             if k == 'feedback':
                 try:
                     graphics.write_keys(self.feedback_path, {'launcher_vibration': v[k]})
@@ -711,7 +739,7 @@ class Panel:
                 '#594324' if hot else ('#211d18' if i % 2 == 0 else '#191612'),
                 bright if hot else '',
             )
-            value = choices[vals[k]]
+            value = self.aspect_label() if k == 'aspect_ratio' else choices[vals[k]]
             if k == 'rcas_strength':
                 box(695, y + 13, 847, y + 15, '#756348')
                 box(695, y + 13, 695 + 1.52 * int(vals[k]), y + 15, bright)
@@ -722,6 +750,8 @@ class Panel:
                     value += '  Eco'
             if k in self.locked:
                 value = self.locked[k][1][:18]
+                if k == 'aspect_ratio':
+                    value = ASPECT_LABELS.get(value, value)
             text(413, y, label, 17, muted if k in self.locked else ivory)
             text(771, y, value, 17, bright, 'center')
             if k in self.locked:
@@ -761,6 +791,8 @@ class Panel:
         if self.focus >= 0:
             key = rows[self.focus][0]
             help_text = HINT.get(key, 'Close Steam before adding a new shortcut.')
+            if key == 'aspect_ratio' and not self.locked.keys().isdisjoint(SAFE_ASPECT):
+                help_text = '32:9 Safe requires unlocked aspect ratio, screen fit and display mode.'
             if key in ('feedback', 'test_pad'):
                 help_text = 'Vibration applies to launcher navigation only. Test sends a short pulse even when off.'
             if key in ('preset', 'safe'):

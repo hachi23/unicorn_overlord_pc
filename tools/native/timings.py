@@ -12,20 +12,12 @@ TIMING = re.compile(r'^(Native|Present|Flip) timing: (?:frame \d+ )?(?:gpu_ms|in
 HOST = re.compile(r'^Native host: frame (\d+) record_ms ([\d.]+) wait_ms ([\d.]+) replay_ms ([\d.]+) total_ms ([\d.]+)$')
 
 
-def summarize(lines, count, through_frame=None, target_fps=None):
-    threshold = 25
-    if target_fps is not None:
-        if not math.isfinite(target_fps) or target_fps <= 0:
-            raise ValueError('--target-fps must be finite and positive')
-        threshold = 1500 / target_fps
-        if not math.isfinite(threshold) or threshold <= 0:
-            raise ValueError('--target-fps must yield a finite positive delay')
-        if threshold.is_integer():
-            threshold = int(threshold)
-
+def _samples(lines, count=None, through_frame=None):
     samples = {name: deque(maxlen=count) for name in ('Native', 'Present', 'Flip')}
     reached = through_frame is None
     for line in lines:
+        if count is None and re.match(r'^(Frame dump:|Native: .* image written to )', line):
+            raise ValueError('Unexpected capture in timing window')
         if through_frame is not None and line.startswith('Native timing: frame '):
             frame = int(line.split()[3])
             if frame > through_frame:
@@ -42,15 +34,53 @@ def summarize(lines, count, through_frame=None, target_fps=None):
             samples[match[1]].append(float(match[2]))
     if not reached:
         raise ValueError(f'no native timing for frame {through_frame}')
+    return samples
+
+
+def _distribution(times):
+    ordered = sorted(times)
+    count = len(ordered)
+    stats = {'count': count, 'max_ms': ordered[-1]}
+    for percentile in (50, 95, 99):
+        stats[f'p{percentile}_ms'] = ordered[math.ceil(count * (percentile / 100)) - 1]
+    return stats
+
+
+def window_stats(lines):
+    """Summarize all complete log lines in a bounded, capture-free window."""
+    samples = _samples(lines)
+    flips = samples['Flip']
+    if not flips:
+        raise ValueError('No Flip samples in timing window')
+    elapsed = sum(flips)
+    return {
+        'streams': {name: _distribution(times) for name, times in samples.items() if times},
+        'fps': 1000 * len(flips) / elapsed if elapsed else None,
+        'over_25_ms': sum(interval > 25 for interval in flips),
+    }
+
+
+def summarize(lines, count, through_frame=None, target_fps=None):
+    threshold = 25
+    if target_fps is not None:
+        if not math.isfinite(target_fps) or target_fps <= 0:
+            raise ValueError('--target-fps must be finite and positive')
+        threshold = 1500 / target_fps
+        if not math.isfinite(threshold) or threshold <= 0:
+            raise ValueError('--target-fps must yield a finite positive delay')
+        if threshold.is_integer():
+            threshold = int(threshold)
+
+    samples = _samples(lines, count, through_frame)
     for name, times in samples.items():
         if len(times) < count:
             raise ValueError(f'{name} has {len(times)} samples, need {count}')
     # Native submissions, presentations and flips may have different queue depths.
     # Report each distribution independently, without pretending they are frame-aligned.
     for name, times in samples.items():
-        ordered = sorted(times)
-        median, p99 = (ordered[math.ceil(count * p) - 1] for p in (.5, .99))
-        print(f'{name:7} {count} samples  p50 {median:.3f}  p99 {p99:.3f}  max {ordered[-1]:.3f} ms')
+        stats = _distribution(times)
+        print(f'{name:7} {count} samples  p50 {stats["p50_ms"]:.3f}  '
+              f'p99 {stats["p99_ms"]:.3f}  max {stats["max_ms"]:.3f} ms')
     flips = samples['Flip']
     if sum(flips):
         late = sum(x > threshold for x in flips)

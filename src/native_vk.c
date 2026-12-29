@@ -369,6 +369,7 @@ static uint32_t target_slots, texture_slots, target_count, texture_count, pipeli
 static uint64_t targets_created, textures_created;
 static VkDeviceSize texture_bytes, target_bytes, ring_bytes, ring_peak_bytes;
 static uint32_t overflow_chunk_count;
+static VkDeviceSize peak_texture_bytes, peak_target_bytes;
 static int low_memory_mode;
 static VkDeviceSize texture_soft_budget;
 static uint64_t texture_trim_backoff_until, texture_trim_created_mark;
@@ -939,6 +940,7 @@ static Target *target_get(const GnmTarget *t) {
         frame->retired_targets = old;
     }
     target_bytes += target->image.bytes;
+    if (target_bytes > peak_target_bytes) peak_target_bytes = target_bytes;
     ++targets_created;
     ++target_count;
     to_general(target->image.image, VK_IMAGE_LAYOUT_UNDEFINED);
@@ -1410,6 +1412,7 @@ static uint32_t texture_index(const uint8_t raw[32]) {
         return dummy_texture.index;
     }
     texture_bytes += x->image.bytes;
+    if (texture_bytes > peak_texture_bytes) peak_texture_bytes = texture_bytes;
     ++textures_created;
     ++texture_count;
     end_rendering();
@@ -2241,11 +2244,13 @@ int native_target_read(uint64_t address, void *out, uint32_t left, uint32_t top,
 
 /* Optional GPU measurements. Read a slot only after its existing reuse fence signals. */
 static VkQueryPool frame_queries;
+static int timing_enabled;
 static uint64_t timestamp_mask;
 static double timestamp_ms;
 
 static void timing_init(uint32_t family, float period) {
-    if (!getenv("VW_NATIVE_TIMINGS") || period <= 0) return;
+    timing_enabled = getenv("VW_NATIVE_TIMINGS") != NULL;
+    if (!timing_enabled || period <= 0) return;
     uint32_t count = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, NULL);
     if (family >= count) return;
@@ -2341,7 +2346,12 @@ static void render_frame(NativeList *lists) {
                (copy_start - draw_start) / 1e6, (submit_start - copy_start) / 1e6,
                (publish_start - submit_start) / 1e6, (submitted - publish_start) / 1e6,
                image_ns / 1e6, (slow_copy_ns + slow_alloc_ns) / 1e6);
-    if (frame_queries) {
+    if (timing_enabled) {
+        if (frame_number % 30 == 0)
+            printf("Native resources: frame %" PRIu64 " targets %" PRIu64 " textures %" PRIu64
+                   " peak_targets %" PRIu64 " peak_textures %" PRIu64 " overflow %u\n",
+                   frame_number, (uint64_t)target_bytes, (uint64_t)texture_bytes,
+                   (uint64_t)peak_target_bytes, (uint64_t)peak_texture_bytes, overflow_chunk_count);
         uint64_t start = wait_start;
         for (const NativeList *l = lists; l; l = l->next)
             if (l->record_start_ns && l->record_start_ns < start) start = l->record_start_ns;

@@ -20,6 +20,49 @@ class LaunchOptionsTest(unittest.TestCase):
         self.root = Path(temp.name)
         self.ini = self.root / 'vw.ini'
 
+    def display_panel(self):
+        p = panel.Panel.__new__(panel.Panel)
+        p.tabs, p.pages, p.page = ['Display'], [panel.DISPLAY], 0
+        p.locked = {}
+        p.draw = lambda: None
+        p.original = panel.initial({'aspect_ratio': '21:9', 'screen_fit': 'stretch',
+                                    'render_resolution': '4K', 'fps_limit': '45'}, False)
+        p.values = p.original.copy()
+        return p
+
+    def test_safe_aspect_is_explicit_and_saves_only_real_settings(self):
+        p = self.display_panel()
+        p.change(1, 1)
+        expected = dict(p.original, aspect_ratio='21:9', screen_fit='fit', display_mode='borderless')
+        self.assertEqual(p.values, expected)
+        self.assertEqual(p.aspect_label(), '32:9 Safe')
+        panel.save(self.ini, p.values, p.original, False)
+        saved = graphics.read_ini(self.ini)
+        self.assertEqual(panel.initial(saved, False), expected)
+        self.assertNotIn('32:9 Safe', self.ini.read_text())
+        for row in (2, 4):
+            p = self.display_panel()
+            p.change(1, 1)
+            p.change(row, 1)
+            self.assertEqual(p.aspect_label(), '21:9')
+
+    def test_cycling_past_safe_preserves_preferences(self):
+        p = self.display_panel()
+        p.change(1, 1)
+        p.change(1, 1)
+        self.assertEqual(p.values, dict(p.original, aspect_ratio='32:9'))
+        self.assertEqual(p.aspect_label(), '32:9 Experimental')
+        self.assertEqual(panel.initial(p.values, False)['aspect_ratio'], '32:9')
+
+    def test_safe_aspect_skipped_when_locked(self):
+        for key in ('aspect_ratio', 'screen_fit', 'display_mode'):
+            with self.subTest(key=key):
+                p = self.display_panel()
+                p.locked[key] = ('override', p.values[key])
+                p.change(1, 1)
+                expected = '21:9' if key == 'aspect_ratio' else '32:9'
+                self.assertEqual(p.values, dict(p.original, aspect_ratio=expected))
+
     def test_panel_recovers_before_edit_and_respects_new_choice(self):
         state = self.root / 'out' / 'graphics_state.json'
         state.parent.mkdir()

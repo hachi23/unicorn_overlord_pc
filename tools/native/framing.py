@@ -49,3 +49,27 @@ def extension_evidence(image):
         return {'top': _metrics(image.crop((0, 0, w, top)), 0, 1),
                 'bottom': _metrics(image.crop((0, bottom, w, h)), 0, 1)}
     return {}
+
+
+def check_desktop(image):
+    """Check an uncropped 32:9 virtual desktop captured after the final blit."""
+    from PIL import ImageStat
+
+    rgb = image.convert('RGB')
+    box = (427, 0, 2133, 720)
+    if rgb.size != (2560, 720) or rgb.getbbox() != box:
+        raise ValueError(f'Expected a centered 1706×720 image on 2560×720, got {rgb.size} with {rgb.getbbox()}')
+    if max(ImageStat.Stat(rgb.crop(box)).stddev) < 15:
+        raise ValueError('Expected visible gameplay inside the bars')
+    return box
+
+
+if __name__ == '__main__':
+    import argparse
+    from PIL import Image
+
+    parser = argparse.ArgumentParser(description='Verify 32:9 Safe desktop screenshots at 2560×720.')
+    parser.add_argument('captures', nargs='+')
+    for path in parser.parse_args().captures:
+        with Image.open(path) as image:
+            print(path, check_desktop(image))

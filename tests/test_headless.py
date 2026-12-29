@@ -305,3 +305,15 @@ if os.fork() == 0:
                 headless._stop(g.process)
             kill.assert_called_with(g.process.pid, signal.SIGKILL)
             self.assertEqual(wait.call_count, 2)
+
+    def test_diagnostic_modes(self):
+        with headless.Game(self.root, None, self.root / 'pan', 3, blur='original'):
+            self.assertEqual(self.env['VW_NATIVE_FAST_BLUR'], '0')
+            self.assertNotIn('VW_NATIVE_TIMINGS', self.env)
+        with headless.Game(self.root, None, self.root / 'safe', 3, aspect='21:9', safe_wide=True):
+            self.assertEqual(self.display_width, 2560)
+            config = (Path(self.env['VW_DATA_DIR']) / 'vw.ini').read_text().splitlines()
+            for line in ('display_mode=borderless', 'aspect_ratio=21:9', 'screen_fit=fit'):
+                self.assertIn(line, config)
+        with self.assertRaises(ValueError):
+            headless.Game(self.root, None, self.root, 3, safe_wide=True)

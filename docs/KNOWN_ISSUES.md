@@ -90,7 +90,7 @@ Measured on the test system above, 1080p, with the renderer of v1.6.0 (`VW_VSYNC
   untested. Please report with the **Translation report** issue template.
 - **Ultrawide (21:9, 32:9) is experimental.** On a virtual 32:9 display, the Defeat Hodrick
   map showed dark diagonal bands in the upper corners and combat showed black areas near
-  the edges. Try 21:9 if you see this. Menus and text stay centered at 16:9. Please include
+  the edges. Choose **32:9 Safe** in the launcher for centered 21:9 with side bars. Please include
   your monitor resolution and a full screenshot in the **Ultrawide report** issue template.
 - A render resolution change applies after a restart: the Insert menu has **Apply and
   restart**; in the game's Options screen it takes effect the next time the game starts.

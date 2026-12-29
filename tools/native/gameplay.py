@@ -15,7 +15,7 @@ from scripts.prepare import sfo
 from scripts.graphics_options import ASPECT_RATIOS, render_size
 from tools.native.framing import center_box, extension_evidence
 from tools.native.headless import Game, RESOLUTIONS
-from tools.native.measurement import RESOURCE, collect
+from tools.native.measurement import RESOURCE, collect, combat_stats, game_residency, resources
 
 
 def capture_diagnostics(log):
@@ -73,6 +73,18 @@ REGIONS = {
 
 
 def matches_scene(name, frame, reference, paused=None):
+    if name == 'selection-paused':
+        # The banner pulses. Map commands disappear on selection and the enemy
+        # landmark changes once an order has been issued.
+        return (matches(frame, reference, (14, 51, 116, 96))
+                and matches(frame, reference, (325, 126, 385, 156)))
+    if name == 'combat-after-profile':
+        # Both flags ripple while the scenery moves underneath them.
+        def flag(image, box):
+            return (image.resize((512, 288), Image.Resampling.BILINEAR).crop(box)
+                    .resize((18, 17), Image.Resampling.BILINEAR))
+        return all(crop_matches(flag(frame, box), flag(reference, box))
+                   for box in ((14, 16, 51, 50), (462, 16, 498, 50)))
     if not matches(frame, reference, REGIONS[name]) and not (
             name == 'ordered' and paused is not None and matches(frame, paused, REGIONS[name])):
         return False
@@ -92,7 +104,7 @@ def matches_scene(name, frame, reference, paused=None):
     return True
 
 
-def checkpoint(game, artifacts, name, reference, timeout, label=None, paused=None):
+def checkpoint(game, artifacts, name, reference, timeout, label=None, paused=None, retain=True):
     label = label or name
     end = time.monotonic() + min(timeout, game.remaining())
     consecutive = 0
@@ -101,12 +113,15 @@ def checkpoint(game, artifacts, name, reference, timeout, label=None, paused=Non
     try:
         while time.monotonic() < end:
             frame = game.frame(timeout=end - time.monotonic())
+            if getattr(game, "safe_wide", False) and frame.size != render_size("720p", "21:9"):
+                raise ValueError(f"Incorrect 32:9 Safe presenter size {frame.size}")
             box = center_box(*frame.size)
             view = frame if box == (0, 0, *frame.size) else frame.crop(box)
             if matches_scene(name, view, reference, paused):
                 consecutive += 1
                 if consecutive == 2 and time.monotonic() < end:
-                    frame.save(artifacts / f'{label}.png')
+                    if retain:
+                        frame.save(artifacts / f'{label}.png')
                     print(f'Passed {label}', flush=True)
                     return frame.size
             else:
@@ -231,9 +246,23 @@ def write_report(path, report):
     temp.replace(path)
 
 
-def battle(game, fixtures, artifacts, timeout, resolution='720p', aspect='16:9', measure=False):
+def selection_cycles(count, press, observe, remaining):
+    # Hold each state until the next five-second boundary. Keep evidence bounded.
+    for cycle in range(1, count + 1):
+        keep = cycle in (1, 2, count) or cycle % 30 == 0
+        for key, name in [('cross', 'unit'), ('circle', 'paused')]:
+            start = time.monotonic()
+            press(key)
+            observe(name, cycle, keep)
+            time.sleep(min(max(0, start + 5 - time.monotonic()), remaining()))
+
+
+def battle(game, fixtures, artifacts, timeout, resolution='720p', aspect='16:9', measure=False, combat_profile=False,
+           safe_wide=False, selection_cycles_count=0):
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError('Timeout must be finite and positive')
+    if selection_cycles_count < 0 or selection_cycles_count * 10 >= timeout:
+        raise ValueError('Selection cycles require a nonnegative count and at least 10 seconds each plus the route')
     overrides = []
     refs = load_references(fixtures, aspect, overrides)
     metadata = sfo((game / 'sce_sys/param.sfo').read_bytes())
@@ -243,14 +272,29 @@ def battle(game, fixtures, artifacts, timeout, resolution='720p', aspect='16:9',
     if aspect not in ASPECT_RATIOS:
         raise ValueError(f'Unsupported aspect ratio {aspect}')
     expected = render_size(resolution, aspect)
-    with Game(game, fixtures, artifacts, timeout, resolution=resolution, aspect=aspect, measure=measure) as session:
+    with Game(game, fixtures, artifacts, timeout, resolution=resolution, aspect=aspect,
+              measure=measure, combat_profile=combat_profile or selection_cycles_count > 0, safe_wide=safe_wide) as session:
         report = {'completed': False, 'checkpoints': {}, 'resolution': resolution,
                   'reference_overrides': overrides, 'presenter_sizes': {},
-                  'aspect': aspect, 'expected_size': expected, 'native_captures': {}}
+                  'aspect': aspect, 'safe_wide': safe_wide, 'expected_size': expected, 'native_captures': {}}
 
         def record():
             report['duration_seconds'] = round(time.monotonic() - started, 2)
             write_report(artifacts / 'report.json', report)
+
+        resource_offset = 0
+
+        def observe_resources(label):
+            nonlocal resource_offset
+            with (artifacts / 'game.log').open('rb') as stream:
+                stream.seek(resource_offset)
+                block = stream.read()
+                complete = block.rfind(b'\n') + 1
+                resource_offset += complete
+            samples = resources(block[:complete].decode(errors='replace'))
+            if samples:
+                report.setdefault('resource_checkpoints', {})[label] = samples[-1]
+            report.setdefault('drm_resident_mib', {})[label] = game_residency(session.process.pid)
 
         def expect(name, seconds=12, label=None):
             label = label or name
@@ -260,6 +304,8 @@ def battle(game, fixtures, artifacts, timeout, resolution='720p', aspect='16:9',
                 session, artifacts, name, refs[name], seconds, label, refs['paused'])
             report['checkpoints'][label] = round(time.monotonic() - started, 2)
 
+            if combat_profile:
+                observe_resources(label)
             if label in ('paused', 'stage-after-win'):
                 report['waiting_for'] = f'native-{label}'
                 record()
@@ -298,6 +344,23 @@ def battle(game, fixtures, artifacts, timeout, resolution='720p', aspect='16:9',
                     before = initial.crop(center_box(*initial.size)).convert('RGB')
                 checkpoint(session, artifacts, 'paused', before, 12, 'paused-after-measurement')
                 data['scene_confirmed'] = True
+            if selection_cycles_count:
+                report['selection_cycles'] = dict(requested=selection_cycles_count, completed=0)
+                with Image.open(artifacts / 'paused.png') as initial:
+                    paused = initial.crop(center_box(*initial.size)).convert('RGB')
+
+                def selection(name, cycle, keep):
+                    label = f'selection-{cycle}-{name}'
+                    report['waiting_for'] = label
+                    reference = paused if name == 'paused' else refs[name]
+                    scene = 'selection-paused' if name == 'paused' else name
+                    checkpoint(session, artifacts, scene, reference, 12, label, retain=keep)
+                    observe_resources(label)
+                    if name == 'paused':
+                        report['selection_cycles']['completed'] = cycle
+                        record()
+
+                selection_cycles(selection_cycles_count, press, selection, session.remaining)
             press('options')
             expect('stage')
             press('circle')
@@ -313,6 +376,23 @@ def battle(game, fixtures, artifacts, timeout, resolution='720p', aspect='16:9',
             expect('preview', 25)
             press('cross')
             expect('combat', 20)
+            if combat_profile:
+                report['waiting_for'] = 'combat-profile'
+                record()
+                log = artifacts / 'game.log'
+                time.sleep(min(1, session.remaining()))
+                start = log.stat().st_size
+                begin = time.monotonic()
+                time.sleep(min(8, session.remaining()))
+                end = log.stat().st_size
+                duration = time.monotonic() - begin
+                session.remaining()
+                profile = report['combat_profile'] = combat_stats(log, start, end, duration)
+                report['waiting_for'] = 'combat-after-profile'
+                record()
+                checkpoint(session, artifacts, 'combat-after-profile', refs['combat'], 4)
+                observe_resources('combat-after-profile')
+                profile['scene_confirmed'] = True
             expect('win', 90)
             press('cross')
             expect('return', 25)
@@ -346,6 +426,12 @@ if __name__ == '__main__':
     parser.add_argument('--resolution', choices=RESOLUTIONS, default='720p',
                         help='Render preset. Use native for 1920x1080.')
     parser.add_argument('--aspect', choices=ASPECT_RATIOS, default='16:9')
+    parser.add_argument('--selection-cycles', type=int, default=0, dest='selection_cycles_count',
+                        help='Repeat unit selection and cancellation at 60 Hz. Allow ten seconds per cycle.')
+    parser.add_argument('--safe-wide', action='store_true',
+                        help='Test borderless 21:9 Fit on a 32:9 desktop. Requires --aspect 21:9.')
+    parser.add_argument('--combat-profile', action='store_true',
+                        help='Collect eight seconds of combat timings with the 60 Hz game clock.')
     parser.add_argument('--measure', action='store_true',
                         help='Use the 60 Hz game clock and sample the paused map for one minute.')
     parser.add_argument('--timeout', type=float, default=240)

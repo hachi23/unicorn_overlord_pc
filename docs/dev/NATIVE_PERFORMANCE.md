@@ -352,3 +352,45 @@ The [capture-free measurement](../../tools/native/README.md#paused-map-measureme
 Six samples showed 153.0 MiB in render targets, 459.5 MiB in textures and zero overflow chunks. The samples cover one paused scene and can miss transient peaks. Combat, scene transitions, longer sessions and physical display pacing need separate measurements.
 
 An earlier attempt reported about 23 FPS with GPU clock readings of 214 MHz. That attempt failed its post-hold banner comparison and is excluded from the verified result. The successful run showed 1275 MHz in spot checks. Power settings were unchanged. Record clock observations when comparing runs, as the same configuration produced different results.
+
+### Combat and resource transitions
+
+Three fresh Linux RADV Polaris 11 runs completed the [combat profile](../../tools/native/README.md#combat-profiling) on the same English Defeat Hodrick save. Each used 1920×1080 native rendering, a 1152×648 presenter, the 60 Hz game clock, VSync off and audio disabled. All 15 route checkpoints, the additional post-sample flag check and both native captures passed. Each eight-second combat interval began one second after the combat HUD appeared.
+
+| Run | FPS | Flip p99 ms | Worst flip ms | Host p99 ms | Native GPU p99 ms | Present GPU p99 ms | Over 25 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 60.00 | 16.965 | 17.045 | 5.323 | 4.912 | 0.569 | 0 |
+| 2 | 60.00 | 16.845 | 17.008 | 4.745 | 4.916 | 0.570 | 0 |
+| 3 | 60.00 | 16.875 | 17.215 | 5.355 | 4.908 | 0.570 | 0 |
+
+These short samples cover the attack sequence. The game can still stutter during loads or transitions. Timing streams overlap and their percentiles cannot be added. These results do not cover the longer 60-second assessment per scene or physical scanout.
+
+The most recent renderer samples at each checkpoint agreed across all three runs to 0.1 MiB. Tracked textures rose from 459.5 MiB on the paused map to 474.5 MiB at preview, 586.5 MiB during combat and 596.6 MiB at victory. They remained at 596.6 MiB through return and exit confirmation. Targets rose from 232.9 to 241.4 MiB. One encounter per fresh process cannot distinguish cache retention from a leak.
+
+An additional 1080p pass collected the game's Linux DRM counters. Resident VRAM measured 747.6 MiB on the paused map, 763.0 MiB at preview, 883.5 MiB at both combat checkpoints and 893.6 MiB at victory and return. These figures include other allocations for the same DRM client. They cannot identify the physical placement of individual textures.
+
+### Moving camera
+
+The [camera probe](../../tools/native/README.md#camera-motion-comparison) used the 720p preset and normal 60 Hz clock. A right-stick probe left the castle stationary. A left-stick pan moved the castle 192 pixels left with the original filter and 206 pixels with the optional fast filter. All three stationary patches matched at zero displacement. The three moving patches matched across runs with a median horizontal offset of 14 pixels and normalized correlations of 0.967 to 0.989.
+
+The median fast-to-original Laplacian RMS ratio was 1.000 while stationary and 0.998 during motion. This comparison found similar detail in those patches. It leaves the GPU-specific default unchanged. Different scenes, motion on a physical display and other resolutions may give different results.
+
+### Super ultrawide presentation
+
+On a virtual 2560×720 KWin desktop, the launcher’s 32:9 Safe settings produced a 1706×720 active image. Independent desktop captures at pause, in combat, at victory, after returning to the map and in the stage menu had exactly 427 black columns on each side. The full battle passed all 15 checkpoints and both native dimension checks. The centered mode avoids the exposed corners by using the narrower camera. Unrestricted 32:9 remains experimental. A physical monitor was unavailable.
+
+### Repeated selection over 30 minutes
+
+The [selection regression](../../tools/native/README.md#repeated-unit-selection) completed 180 cycles at native 1920×1080 on Linux RADV Polaris 11. Each cycle selected Alain’s unit, verified the Move command, cancelled and verified the map commands and enemy position. The initial map was confirmed at 28.42 seconds and the next stage menu at 1830.47 seconds. All 360 observations included both renderer and driver counters.
+
+| Counter | Minimum MiB | Maximum MiB |
+| --- | ---: | ---: |
+| Renderer textures | 459.47 | 459.47 |
+| Renderer targets | 232.91 | 232.91 |
+| Resident VRAM | 747.57 | 747.57 |
+| Resident GTT | 307.64 | 307.64 |
+| Process RSS | 3448.74 | 3479.72 |
+
+All 360 selection observations showed zero overflow chunks. The renderer temporarily used up to 13 overflow chunks during initial loading and three during the combat transition. Both returned to zero. Process RSS reached 3477.50 MiB at five minutes and 3479.72 MiB at ten minutes. It was still 3479.72 MiB at thirty minutes. The subsequent eight-second combat sample covered 480 flips at 60.00 FPS with a 17.182 ms maximum and zero intervals over 25 ms. The battle ended in victory and the game exited normally. The source save and fixture remained identical.
+
+These results cover selection on one battle map. They leave travel across different maps and other hardware unverified. Landmark checks can miss brief corruption outside the sampled regions.

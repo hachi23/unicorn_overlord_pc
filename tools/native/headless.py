@@ -57,18 +57,26 @@ def _copy_saves(user, destination):
 
 class Game:
     def __init__(self, game: Path, user: Path | None, artifacts: Path, timeout: float,
-                 resolution: str = '720p', aspect: str = '16:9', measure: bool = False):
+                 resolution: str = '720p', aspect: str = '16:9', measure: bool = False,
+                 combat_profile: bool = False, safe_wide: bool = False, blur: str | None = None):
         if resolution not in RESOLUTIONS:
             raise ValueError(f'Unknown render resolution: {resolution}')
         if aspect not in ASPECT_RATIOS:
             raise ValueError(f'Unknown aspect ratio: {aspect}')
+        if safe_wide and aspect != '21:9':
+            raise ValueError('32:9 Safe requires 21:9 rendering')
+        if blur not in (None, 'original', 'fast'):
+            raise ValueError('Unknown blur mode')
+        self.safe_wide = safe_wide
+        self.blur = blur
         self.aspect = aspect
         self.resolution = resolution
         self.game = game.resolve()
         self.user = user
         self.artifacts = artifacts.resolve()
         self.timeout = timeout
-        self.fps_limit = 0 if measure else 30
+        self.combat_profile = combat_profile
+        self.fps_limit = 0 if measure or combat_profile else 30
 
     def remaining(self) -> float:
         left = self.deadline - time.monotonic()
@@ -87,8 +95,9 @@ class Game:
             data.mkdir()
             user = data / 'user'
             _copy_saves(self.user, user)
+            mode = 'borderless' if self.safe_wide else 'windowed'
             (data / 'vw.ini').write_text(
-                f'display_mode=windowed\nrender_resolution={self.resolution}\n'
+                f'display_mode={mode}\nscreen_fit=fit\nrender_resolution={self.resolution}\n'
                 f'aspect_ratio={self.aspect}\nvsync=0\nfps_limit={self.fps_limit}\n')
             self.pad = root / 'pad'
             self.pad.touch()
@@ -108,7 +117,7 @@ class Game:
                 return process
 
             display = 'uo-display'
-            width, _ = render_size('720p', self.aspect)
+            width, _ = render_size('720p', '32:9' if self.safe_wide else self.aspect)
             self.kwin = launch([
                 'dbus-run-session', '--', 'kwin_wayland', '--virtual', '--no-lockscreen',
                 '--width', str(width), '--height', '720', '--socket', display,
@@ -124,6 +133,10 @@ class Game:
                        VW_NATIVE_SHOT_TRIGGER=str(self.native_trigger),
                        VW_NATIVE_DUMP_DIR=str(self.dumps), VW_DUMP_DIR=str(self.dumps),
                        VW_MODS_ENABLED='0', VW_UPDATES='0')
+            if self.blur:
+                env['VW_NATIVE_FAST_BLUR'] = '1' if self.blur == 'fast' else '0'
+            if self.combat_profile:
+                env['VW_NATIVE_TIMINGS'] = '1'
             script = Path(__file__).resolve().parents[2] / 'run.py'
             self.process = launch([sys.executable, str(script)], env, 'game.log')
             self.cleanup = stack.pop_all()

@@ -42,3 +42,72 @@ def collect(session, result, persist=None):
         if len(result['windows']) == WINDOWS:
             return
         time.sleep(min(.5, session.remaining()))
+
+
+def resources(log):
+    """Allocation samples and cumulative high-water marks, independent of physical residency."""
+    pattern = (r'^Native resources: frame (\d+) targets (\d+) textures (\d+) '
+               r'peak_targets (\d+) peak_textures (\d+) overflow (\d+)$')
+    return [dict(frame=int(frame), targets_mib=int(targets)/1048576, textures_mib=int(textures)/1048576,
+                 peak_targets_mib=int(pt)/1048576, peak_textures_mib=int(px)/1048576, overflow=int(n))
+            for frame, targets, textures, pt, px, n in re.findall(pattern, log, re.M)]
+
+
+def combat_stats(path, start, end, seconds):
+    from tools.native.timings import TIMING, window_stats
+
+    with path.open('rb') as log:
+        log.seek(start)
+        data = log.read(end - start)
+    lines = data.decode(errors='replace').splitlines(keepends=True)
+    if lines and not lines[-1].endswith('\n'):
+        lines.pop()
+    result = window_stats(lines)
+    elapsed = sum(float(m[2]) for line in lines if (m := TIMING.match(line)) and m[1] == 'Flip') / 1000
+    # A partial stream could look smooth while omitting a long stall at either end.
+    if abs(elapsed - seconds) > .25:
+        raise ValueError(f'Flip duration {elapsed:.3f}s disagrees with wall time {seconds:.3f}s')
+    result.update(start_byte=start, end_byte=end, seconds=seconds, flip_seconds=elapsed)
+    return result
+
+
+def resident_mib(entries):
+    """Linux DRM client totals. Multiple handles can refer to one client."""
+    clients = {}
+    for entry in entries:
+        fields = dict(re.findall(r'^(drm-[\w-]+):[ \t]*(.*)$', entry, re.M))
+        if 'drm-client-id' not in fields or 'drm-pdev' not in fields:
+            continue
+        key = fields['drm-pdev'], fields['drm-client-id']
+        values = {}
+        for pool in ('vram', 'gtt'):
+            value = fields.get('drm-resident-' + pool, '')
+            if value == '0':
+                values[pool] = 0
+            elif re.fullmatch(r'\d+ KiB', value):
+                values[pool] = int(value.split()[0]) / 1024
+        if len(values) == 2:
+            clients[key] = values
+    if clients:
+        return {pool: sum(v[pool] for v in clients.values()) for pool in ('vram', 'gtt')}
+    return None
+
+
+def game_residency(group):
+    import os
+    from pathlib import Path
+
+    proc = Path('/proc')
+    try:
+        children = (proc / f'{group}/task/{group}/children').read_text().split()
+        games = [proc / pid for pid in [str(group), *children] if os.getpgid(int(pid)) == group
+                 and (proc / pid / 'comm').read_text().strip() == 'vwport']
+        if len(games) == 1:
+            rss = re.search(r'^VmRSS:\s+(\d+) kB', (games[0] / 'status').read_text(), re.M)
+            data = resident_mib(f.read_text(errors='replace') for f in (games[0] / 'fdinfo').iterdir())
+            if data and rss:
+                data['process_rss'] = int(rss[1]) / 1024
+            return data
+    except OSError:
+        pass
+    return None
