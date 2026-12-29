@@ -552,12 +552,12 @@ def export_diagnostics(root, data, game_dir):
     import diagnostics
     from tkinter import filedialog, messagebox
     import tkinter as tk
-    logs = sorted((data / 'logs').glob('run-*.log'))
-    if not logs:
+    log = diagnostics.latest_run(data)
+    if log is None:
         messagebox.showerror('Diagnostics', f'No run log in {data / "logs"}.', parent=root)
         return
     try:
-        files = diagnostics.support_files(logs[-1], data, (game_dir, RUNTIME, HERE))
+        files = diagnostics.support_files(log, data, (game_dir, RUNTIME, HERE))
     except (OSError, ValueError) as error:
         messagebox.showerror('Diagnostics', str(error), parent=root)
         return

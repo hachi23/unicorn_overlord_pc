@@ -48,6 +48,35 @@ class LaunchOptionsTest(unittest.TestCase):
     def rendered(self, p):
         return [call.kwargs['text'] for call in p.canvas.create_text.call_args_list]
 
+    def test_diagnostics_focus_and_export(self):
+        p = self.access_panel()
+        p.command = ['launcher']
+        p.key('Prior')
+        p.key('Down')
+        with patch.object(panel.subprocess, 'run') as run, patch.object(p, 'refresh_saves'):
+            p.key('Down')
+            self.assertIn('No run logs available', self.rendered(p))
+            p.key('Escape')
+            self.assertEqual(p.focus, -1)
+            self.assertFalse(p.message)
+            logs = self.root / 'logs'
+            logs.mkdir()
+            (logs / 'run-private.log').write_bytes(b'secret')
+            p.key('Down')
+            p.key('Down')
+            p.canvas.reset_mock()
+            p.key('Down')
+            shown = ' '.join(self.rendered(p))
+            self.assertIn('Latest run', shown)
+            self.assertIn('Log size: 6 B', shown)
+            for private in ('private', 'secret', str(self.root)):
+                self.assertNotIn(private, shown)
+            self.assertFalse(self.ini.exists())
+            run.assert_not_called()
+            p.key('Return')
+            run.assert_called_once_with(['launcher', '--export-diagnostics'],
+                                        env={**panel.os.environ, 'PYINSTALLER_RESET_ENVIRONMENT': '1'})
+
     def test_access_languages_and_controller_navigation(self):
         p = self.access_panel({'VW_LANGUAGES_DIR': str(self.root / 'missing')})
         header = (paths.ROOT / 'gpu/platform/vw_graphics.h').read_text()

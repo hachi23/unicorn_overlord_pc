@@ -88,6 +88,11 @@ def exercise(root, panel, shim, current, target, *, first=False, cancel=False):
                 f'Expected {expected} on open')
         for page in [1, 0, *range(1, panel.tabs.index('Access') + 1)]:
             press(9 if page == 0 else 10, panel.tabs[page], lambda page=page: panel.page == page)
+            if first and panel.tabs[page] == 'Tools':
+                press(12, 'Down Switch saves', lambda: panel.focus == 1)
+                press(12, 'Down Diagnostics', lambda: panel.focus == 2 and 'Log size: 5 B' in panel.message)
+                require('System summary: Available' in panel.message, 'Missing diagnostics summary')
+                press(1, 'B leave Diagnostics', lambda: panel.focus == -1 and not panel.message)
         if first:
             press(14, 'Right mono', lambda: panel.values['mono_audio'] == '1')
         press(12, 'Down language', lambda: panel.focus == 1)
@@ -109,6 +114,59 @@ def exercise(root, panel, shim, current, target, *, first=False, cancel=False):
         require(detached, 'Virtual detach failed')
 
 
+def review_smoke(root):
+    """Drive the Tk review while a deliberately slow scan waits for the UI."""
+    from threading import Event
+    from types import SimpleNamespace
+    from mod_manager import show_review
+
+    root.deiconify()
+    root.update()
+    release = Event()
+    rows = [f'Finding {i}' for i in range(25)]
+
+    def scan(*, cancelled):
+        require(release.wait(3), 'Review blocked the Tk event loop')
+        return rows
+
+    def wait(ready):
+        end = time.monotonic() + 5
+        while not ready():
+            require(time.monotonic() < end, 'Review did not finish')
+            root.update()
+            time.sleep(.01)
+
+    model = SimpleNamespace(check_order=scan)
+    root.after(75, release.set)
+    text = show_review(root, model)
+    wait(lambda: text.get('1.0', 'end-1c') == '\n'.join(rows))
+    require(text['state'] == 'disabled', 'Review should be read-only')
+    text.winfo_toplevel().destroy()
+    root.update()
+    def slow_scan(*, cancelled):
+        while not cancelled():
+            time.sleep(.01)
+        release.set()
+        return []
+
+    release.clear()
+    text = show_review(root, SimpleNamespace(check_order=slow_scan))
+    dialog = text.winfo_toplevel()
+    wait(dialog.winfo_ismapped)
+    dialog.event_generate('<Escape>')
+    wait(lambda: not dialog.winfo_exists())
+    require(release.is_set() and not root.grab_current(), 'Cancel left the manager busy')
+
+    def bad_scan(*, cancelled):
+        raise ValueError('Test invalid manifest')
+
+    text = show_review(root, SimpleNamespace(check_order=bad_scan))
+    wait(lambda: 'Test invalid manifest' in text.get('1.0', 'end-1c'))
+    text.winfo_toplevel().destroy()
+    root.update()
+    print('Responsive load order review, 25 findings, cancellation and error handling', flush=True)
+
+
 def worker():
     import tkinter as tk
 
@@ -121,9 +179,15 @@ def worker():
     shim.set_button.argtypes = [ct.c_int, ct.c_bool]
     shim.set_button.restype = shim.detach_pad.restype = ct.c_bool
     data = home / 'data'
+    logs = data / 'logs'
+    logs.mkdir()
+    (logs / 'run-1.log').write_bytes(b'smoke')
+    (logs / 'run-1.json').write_text('{}')
     ini = data / 'vw.ini'
     ini.write_text('mono_audio=0\ntext_language=auto\nsmoke_keep=42\n')
     root = tk.Tk()
+    root.withdraw()
+    review_smoke(root)
     root.withdraw()
 
     languages = ('auto', 'japanese', 'traditional_chinese', 'simplified_chinese', 'korean',

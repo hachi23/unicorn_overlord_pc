@@ -10,6 +10,7 @@ from pathlib import Path
 
 if __name__ == '__main__':
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import diagnostics
 from game_profiles import PROFILES
 import graphics_options as graphics
 import steam_library
@@ -724,6 +725,8 @@ class Panel:
         else:
             return
         self.message = ''
+        if self.focus >= 0 and rows[self.focus][0] == 'diagnostics':
+            self.message = diagnostics.run_summary(self.data)
         self.draw()
 
     def click(self, event):

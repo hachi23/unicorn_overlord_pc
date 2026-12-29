@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Explicit, local-only support export. Never walk the user's data/game directories."""
 import ctypes
+from datetime import datetime
 import json
 import os
 from pathlib import Path
 import platform
 import re
+import stat
 import zipfile
 
 LAUNCH_KEYS = ('VW_PATCHES', 'VW_PATCHES_ONLY', 'VW_RENDER_SCALE', 'VW_ASPECT_RATIO', 'VW_NEO_MODE',
@@ -60,11 +62,52 @@ def redact(text, paths=()):
     return re.sub(r'/(?:home|Users)/[^/\s"\']+', '<home>', text)
 
 
+RUN_NAME = re.compile(r'run-[\w-]+\.log')
+
+
+def _regular_file(path):
+    try:
+        info = path.lstat()
+        return info if stat.S_ISREG(info.st_mode) else None
+    except OSError:
+        return None
+
+
+def latest_run(data):
+    """Keep export's timestamped filename order, ignoring links and invalid entries."""
+    folder = Path(data) / 'logs'
+    try:
+        if stat.S_ISDIR(folder.lstat().st_mode):
+            for log in sorted(folder.iterdir(), reverse=True):
+                if RUN_NAME.fullmatch(log.name) and _regular_file(log):
+                    return log
+    except OSError:
+        pass
+    return None
+
+
+def run_summary(data):
+    log = latest_run(data)
+    info = _regular_file(log) if log else None
+    if not info:
+        return 'No run logs available'
+    try:
+        modified = datetime.fromtimestamp(info.st_mtime).strftime('%Y-%m-%d %H:%M')
+    except (OSError, OverflowError, ValueError):
+        modified = 'Unavailable'
+    size = info.st_size
+    label = f'{size} B'
+    if size >= 1024:
+        label = f'{size / 1024:.1f} KiB' if size < 2**20 else f'{size / 2**20:.1f} MiB'
+    summary = 'Available' if _regular_file(log.with_suffix('.json')) else 'Unavailable'
+    return f'Latest run: {modified}\nLog size: {label}\nSystem summary: {summary}'
+
+
 def support_files(log, data, paths=()):
     """Only a selected run, its one rotation and its summary; reject symlink escapes."""
     folder = (Path(data) / 'logs').resolve()
     log = Path(log)
-    if log.is_symlink() or log.resolve().parent != folder or not re.fullmatch(r'run-[\w-]+\.log', log.name):
+    if log.is_symlink() or log.resolve().parent != folder or not RUN_NAME.fullmatch(log.name):
         raise ValueError('Select a timestamped run log in the logs folder.')
     files = {}
     for source, name in ((log.with_suffix('.log.1'), 'previous.log'),

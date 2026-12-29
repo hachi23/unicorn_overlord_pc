@@ -29,13 +29,15 @@ Select a source, an empty destination if needed, and an action. Choose **Run**. 
 
 ## Mod profiles
 
-Open the Mod Manager with `--mods`. Save a .uomods file to record folder order and enabled states. Profiles contain no mod files. Loading refuses missing folders and disables newly installed mods absent from the profile. **Check conflicts** compares enabled PC paths and matching entries in like-named CPKs. Later mods usually win. Review overlaps before playing. The check cannot predict every interaction between scripts or merged data.
+Open the Mod Manager with `--mods`. Save a .uomods file to record folder order and enabled states. Profiles contain no mod files. Loading refuses missing folders and disables newly installed mods absent from the profile. **Check conflicts** reviews dependencies, gameplay edits and overlapping file contents. [Read the conflict report](MODDING_GUIDE.md#reading-a-conflict-report) before playing. The check cannot predict every interaction between scripts or merged data.
 
 Authors can add optional arrays of folder names to mod.json. For example, `{"requires":["Base"],"conflicts":["Alternative"]}` warns if Base is absent or loads later, or if Alternative is enabled.
 
 ## Tools and controller feedback
 
-Use **Tools** to open Mod Manager, import a Switch save folder, review diagnostics before export or open your save directory. Launcher vibration is optional. Choose a strength to feel a short pulse while navigating with a controller. **Vibrate** sends a test pulse even if navigation feedback is off. This setting applies only to the launcher.
+Use **Tools** to open Mod Manager, import a Switch save folder, review diagnostics before export or open your save directory. Focus **Diagnostics** to see the latest log’s modification time, size and whether a system summary file exists. This reads file metadata only. Select **Review log** to inspect the redacted export before saving a ZIP.
+
+Launcher vibration is optional. Choose a strength to feel a short pulse while navigating with a controller. **Vibrate** sends a test pulse even if navigation feedback is off. This setting applies only to the launcher.
 
 The Saves tab shows the recorded date and format when available. **Delete manual** requires confirmation, snapshots the save set and refuses autosaves or an inconsistent index. It needs an existing empty record as a template. Restore the snapshot to undo deletion. Restoring replaces the entire save set.
 

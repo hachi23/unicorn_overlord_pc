@@ -9,6 +9,48 @@ import diagnostics
 
 
 class DiagnosticsTests(unittest.TestCase):
+    def test_latest_metadata_uses_filename_order_without_reading(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as temp:
+            data = Path(temp)
+            logs = data / 'logs'
+            self.assertEqual(diagnostics.run_summary(data), 'No run logs available')
+            self.assertFalse(logs.exists())
+            logs.mkdir()
+            log = logs / 'run-2.log'
+            log.write_bytes(b'x' * 1536)
+            (logs / 'run-1.log').touch()
+            (logs / 'run-9.log').mkdir()
+            (logs / 'run-z.bad.log').touch()
+            self.assertEqual(diagnostics.latest_run(data), log)
+            with patch.object(Path, 'open', side_effect=AssertionError):
+                summary = diagnostics.run_summary(data)
+            self.assertIn('Log size: 1.5 KiB', summary)
+            self.assertIn('System summary: Unavailable', summary)
+            log.with_suffix('.json').write_text('private')
+            with patch.object(Path, 'open', side_effect=AssertionError):
+                self.assertIn('System summary: Available', diagnostics.run_summary(data))
+            with patch.object(Path, 'iterdir', side_effect=PermissionError(temp)):
+                self.assertEqual(diagnostics.run_summary(data), 'No run logs available')
+
+    def test_latest_metadata_skips_links(self):
+        with tempfile.TemporaryDirectory() as temp:
+            data = Path(temp)
+            logs = data / 'logs'
+            logs.mkdir()
+            log = logs / 'run-1.log'
+            log.touch()
+            try:
+                (logs / 'run-2.log').symlink_to(log)
+                log.with_suffix('.json').symlink_to(log)
+                (data / 'other').mkdir()
+                (data / 'other/logs').symlink_to(logs, target_is_directory=True)
+            except OSError:
+                self.skipTest('Symlinks unavailable')
+            self.assertEqual(diagnostics.latest_run(data), log)
+            self.assertIn('Unavailable', diagnostics.run_summary(data))
+            self.assertIsNone(diagnostics.latest_run(data / 'other'))
+
     def test_export_only_selected_run_redacts_paths_and_preserves_fault(self):
         with tempfile.TemporaryDirectory() as temp:
             data = Path(temp)
