@@ -57,6 +57,46 @@ class ModManagerModelTests(unittest.TestCase):
             encoding='utf-8',
         )
 
+    def test_minimum_versions(self):
+        self._add_dummy_mod('Base')
+        self._add_dummy_mod('Patch')
+        base = self.mods_dir / 'Base' / 'mod.json'
+        patch_manifest = self.mods_dir / 'Patch' / 'mod.json'
+        patch_manifest.write_text('{"requires":["Base"],"minimum_versions":{"Base":"1.10.0"}}')
+        overlap = 'script/ucbattle.asb — Base → Patch'
+        for version in ('1.10.0', '1.10.1', '2.0.0'):
+            base.write_text(json.dumps(dict(version=version)))
+            self.assertEqual(self.model.check_order(), [overlap])
+        base.write_text('{"version":"1.9.99"}')
+        self.assertEqual(self.model.check_order(), [
+            'Patch requires Base >= 1.10.0 (installed 1.9.99).', overlap])
+        for metadata in ({}, dict(version='dev'), dict(version=1), dict(version='1.2.' + '9' * 5000)):
+            base.write_text(json.dumps(metadata))
+            self.assertEqual(self.model.check_order(), [
+                'Patch requires Base >= 1.10.0 (installed version unknown).', overlap])
+        self.assertFalse(self.config.exists())
+        self.model.move('Patch', -1)
+        order_warning = 'Patch requires Base earlier in the load order.'
+        self.assertEqual(self.model.check_order(), [order_warning, 'script/ucbattle.asb — Patch → Base'])
+        self.model.toggle('Base')
+        before = self.config.read_bytes()
+        self.assertEqual(self.model.check_order(), [order_warning])
+        self.assertEqual(self.config.read_bytes(), before)
+        base.write_text('{"minimum_versions":null}')
+        patch_manifest.write_text('{"requires":["Base >= 1.0.0"]}')
+        self.assertEqual(self.model.check_order(), ['Patch requires Base >= 1.0.0 earlier in the load order.'])
+
+    def test_invalid_minimum_versions(self):
+        self._add_dummy_mod('Patch')
+        manifest = self.mods_dir / 'Patch' / 'mod.json'
+        bad = [None, [], '1.0.0', {'Other': '1.0.0'}]
+        bad.extend({'Base': v} for v in (None, 1, '1.2', '1.2.3.4', 'v1.2.3', '1.2.3-rc',
+                                          '1.2.3+build', ' 1.2.3', '1.2.3\n', '１.2.3'))
+        for value in bad:
+            manifest.write_text(json.dumps(dict(requires=['Base'], minimum_versions=value)))
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'Patch.*minimum_versions'):
+                self.model.check_order()
+
     def test_list_toggle_move_inspect_validate_and_remove(self):
         self._add_dummy_mod('Alpha')
         self._add_dummy_mod('Beta')

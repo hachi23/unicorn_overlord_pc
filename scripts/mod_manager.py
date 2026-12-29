@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -20,6 +21,31 @@ import sys
 import mod_tools
 import mods
 import switch_mods
+
+
+def _numeric_version(value):
+    if isinstance(value, str) and re.fullmatch(r'[0-9]{1,20}[.][0-9]{1,20}[.][0-9]{1,20}', value):
+        return tuple(map(int, value.split('.')))
+    return None
+
+
+def _check_requirements(name, refs, minimums, earlier, warnings):
+    if not isinstance(minimums, dict):
+        raise ValueError(f'{name} needs a minimum_versions object.')
+    for ref, value in minimums.items():
+        if ref not in refs or _numeric_version(value) is None:
+            raise ValueError(f'{name} minimum_versions entry for {ref!r} needs a requires entry and x.y.z version.')
+    for ref in refs:
+        if ref not in earlier:
+            warnings.append(f'{name} requires {ref} earlier in the load order.')
+        elif ref in minimums:
+            required = minimums[ref]
+            installed = _numeric_version(earlier[ref])
+            message = f'{name} requires {ref} >= {required}'
+            if installed is None:
+                warnings.append(f'{message} (installed version unknown).')
+            elif installed < _numeric_version(required):
+                warnings.append(f'{message} (installed {earlier[ref]}).')
 
 
 class ModManagerModel:
@@ -62,8 +88,9 @@ class ModManagerModel:
     def check_order(self):
         names = mod_tools._names_for(self.game_dir)
         targets, warnings = {}, []
-        enabled = [r['name'] for r in self.list_mods() if r['enabled']]
-        for i, name in enumerate(enabled):
+        enabled = {r['name']: r['version'] for r in self.list_mods() if r['enabled']}
+        earlier = {}
+        for name, version in enabled.items():
             folder = self.mods_dir / name
             manifest = folder / 'mod.json'
             if manifest.is_file():
@@ -72,11 +99,13 @@ class ModManagerModel:
                     refs = meta.get(field, [])
                     if not isinstance(refs, list) or not all(isinstance(r, str) for r in refs):
                         raise ValueError(f'{name} needs a list of folder names for {field}.')
-                    for ref in refs:
-                        if field == 'requires' and ref not in enabled[:i]:
-                            warnings.append(f'{name} requires {ref} earlier in the load order.')
-                        if field == 'conflicts' and ref in enabled:
-                            warnings.append(f'{name} conflicts with {ref}.')
+                    if field == 'requires':
+                        _check_requirements(name, refs, meta.get('minimum_versions', {}), earlier, warnings)
+                    else:
+                        for ref in refs:
+                            if ref in enabled:
+                                warnings.append(f'{name} conflicts with {ref}.')
+            earlier[name] = version
             if not mods.content_roots(folder, names):
                 warnings.append(f'{name} has no PC files to compare.')
                 continue

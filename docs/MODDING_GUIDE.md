@@ -19,6 +19,19 @@ Inside the Mod Manager:
 3. Use **Move Up / Move Down** to order file replacements. Later files win within a layer. Conflicting gameplay values stop launch.
 4. Click **Validate** to check for any warnings, then click **Launch Game** if available. A standalone manager saves your selections for the next launch.
 
+Use **Check conflicts** to review dependencies and overlapping files without changing files, load order or enabled states. A mod author can add an optional `minimum_versions` object to the mod's `mod.json`.
+
+```json
+{
+  "requires": ["Base", "Extra"],
+  "minimum_versions": {"Base": "1.2.0"}
+}
+```
+
+Both folders must be enabled and load earlier. Only `Base` needs a version of at least `1.2.0`. Each key must match a literal folder name in `requires`. Each minimum must be a string of three dot-separated groups of 1–20 ASCII digits each. The review rejects malformed minimums and undeclared keys.
+
+The manager compares components numerically, so `1.10.0` exceeds `1.2.0`. It warns if an earlier dependency's `version` is too low, missing or unreadable as a numeric triple. Missing, disabled or later dependencies get only the load-order warning. Disabled mods' own requirements are skipped. These warnings do not block launch.
+
 ### Option B — Manual Drag-and-Drop
 
 Extract one mod per folder under `data/mods/<Mod Name>/` (or `mods/<Mod Name>/` when running from source). Examples include
