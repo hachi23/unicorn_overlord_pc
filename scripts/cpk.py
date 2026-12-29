@@ -13,6 +13,13 @@ STRING, DATA = 0xa, 0xb
 ZERO, CONSTANT, ROW = 0x10, 0x30, 0x50
 
 
+# Bound metadata independently of archive payload size. Constant columns can
+# expand to many Python objects even when the serialized rows take no space.
+MAX_TABLE_BYTES = 256 * 1024 * 1024
+MAX_ROWS = 1_000_000
+MAX_CELLS = 12_000_000
+
+
 def decrypt(table):
     """A table as stored: plain, or XOR-masked (the PS4 archives)."""
     if table[:4] == b'@UTF':
@@ -24,43 +31,80 @@ def decrypt(table):
     return bytes(out)
 
 
-def read_table(table):
+def read_table(table, *, single_row=False, cancelled=None):
     """The rows of an @UTF table, as dicts."""
+    if not 32 <= len(table) <= MAX_TABLE_BYTES:
+        raise ValueError('invalid CRI table length')
     table = decrypt(table)
     if table[:4] != b'@UTF':
         raise ValueError('not a CRI table')
     size, rows_at, strings_at, data_at, _, ncols, row_length, nrows = struct.unpack('>IIIIIHHI', table[4:32])
+    if single_row and nrows != 1:
+        raise ValueError('expected one CPK header')
+    if not 24 + 5 * ncols <= rows_at <= strings_at <= data_at <= size <= len(table) - 8:
+        raise ValueError('invalid CRI table sections')
+    if (nrows > MAX_ROWS or nrows * ncols > MAX_CELLS
+            or rows_at + nrows * row_length > strings_at):
+        raise ValueError('invalid CRI table dimensions')
     body = table[8:8 + size]
+    remaining = MAX_TABLE_BYTES
+
+    def charge(length):
+        # Repeated references can copy the same string or blob many times.
+        nonlocal remaining
+        remaining -= length
+        if remaining < 0:
+            raise ValueError('expanded CRI values too large')
 
     def string(at):
-        return body[strings_at + at:body.index(b'\0', strings_at + at)].decode('utf-8', 'replace')
+        start = strings_at + at
+        end = body.find(b'\0', start, data_at)
+        if end < 0:
+            raise ValueError('invalid CRI string')
+        charge(end - start)
+        return body[start:end].decode('utf-8', 'replace')
 
     def value(kind, at):
         if kind == STRING:
-            return string(struct.unpack_from('>I', body, at)[0]), 4
+            return string(struct.unpack_from('>I', body, at)[0])
         if kind == DATA:
             offset, length = struct.unpack_from('>II', body, at)
-            return body[data_at + offset:data_at + offset + length], 8
-        return struct.unpack_from('>' + TYPES[kind], body, at)[0], struct.calcsize(TYPES[kind])
+            if data_at + offset + length > size:
+                raise ValueError('invalid CRI data range')
+            charge(length)
+            return body[data_at + offset:data_at + offset + length]
+        return struct.unpack_from('>' + TYPES[kind], body, at)[0]
 
-    columns, at = [], 24
+    widths = {kind: struct.calcsize(fmt) for kind, fmt in TYPES.items()}
+    widths.update({STRING: 4, DATA: 8})
+    columns, at, width = [], 24, 0
     for _ in range(ncols):
-        flags, name = body[at], string(struct.unpack_from('>I', body, at + 1)[0])
+        if at + 5 > rows_at:
+            raise ValueError('truncated CRI column')
+        flags = body[at]
+        storage, kind = flags & 0xf0, flags & 0xf
+        if storage not in (ZERO, CONSTANT, ROW) or kind not in widths:
+            raise ValueError('invalid CRI column type')
+        name = string(struct.unpack_from('>I', body, at + 1)[0])
         at += 5
-        constant = None
-        if flags & 0xf0 == CONSTANT:
-            constant, length = value(flags & 0xf, at)
-            at += length
-        columns.append((flags, name, constant))
+        if storage == CONSTANT:
+            if at + widths[kind] > rows_at:
+                raise ValueError('truncated CRI constant')
+            columns.append((name, None, value(kind, at)))
+            at += widths[kind]
+        elif storage == ROW:
+            columns.append((name, kind, width))
+            width += widths[kind]
+    if nrows and width > row_length:
+        raise ValueError('short CRI row')
     rows = []
     for r in range(nrows):
+        if cancelled and r % 256 == 0 and cancelled():
+            from concurrent.futures import CancelledError
+            raise CancelledError
         at, row = rows_at + r * row_length, {}
-        for flags, name, constant in columns:
-            if flags & 0xf0 == CONSTANT:
-                row[name] = constant
-            elif flags & 0xf0 == ROW:
-                row[name], length = value(flags & 0xf, at)
-                at += length
+        for name, kind, field in columns:
+            row[name] = field if kind is None else value(kind, at + field)
         rows.append(row)
     return rows
 
@@ -95,25 +139,56 @@ def write_table(name, columns, rows):
 class Archive:
     """A CPK's files: path -> (offset, stored size, extract size)."""
 
-    def __init__(self, path):
+    def __init__(self, path, *, cancelled=None):
         self.path = Path(path)
         with open(self.path, 'rb') as f:
-            head = f.read(16)
-            if head[:4] != b'CPK ':
-                raise ValueError(f'{self.path.name}: not a CPK archive')
-            header = read_table(f.read(struct.unpack_from('<Q', head, 8)[0]))[0]
-            if not header.get('TocOffset'):
+            size = f.seek(0, 2)
+
+            def section(offset, label, extent):
+                if not 16 <= extent <= size - offset:
+                    raise ValueError(f'invalid {label!r} section range')
+                f.seek(offset)
+                head = f.read(16)
+                if len(head) != 16 or head[:4] != label:
+                    raise ValueError(f'invalid {label!r} section header')
+                length = struct.unpack_from('<Q', head, 8)[0]
+                if not 32 <= length <= min(MAX_TABLE_BYTES, extent - 16):
+                    raise ValueError(f'invalid {label!r} table size')
+                table = f.read(length)
+                if len(table) != length:
+                    raise ValueError('truncated CPK metadata')
+                return table
+
+            packet = section(0, b'CPK ', size)
+            header = read_table(packet, single_row=True)[0]
+            offset, extent = header.get('TocOffset'), header.get('TocSize')
+            if not offset:
                 raise ValueError(f'{self.path.name}: no file names (an ID-only CPK)')
-            f.seek(header['TocOffset'])
-            toc = f.read(header['TocSize'])  # with the 16-byte section header
-        if toc[:4] != b'TOC ':
-            raise ValueError(f'{self.path.name}: bad file table')
+            if (not isinstance(offset, int) or offset < 16 + len(packet)
+                    or not isinstance(extent, int) or extent > MAX_TABLE_BYTES + 16):
+                raise ValueError('invalid CPK file table location')
+            toc = section(offset, b'TOC ', extent)
         # File offsets count from the table or the content, whichever comes first.
-        base = min(header['TocOffset'], header.get('ContentOffset') or header['TocOffset'])
+        content = header.get('ContentOffset', 0)
+        if not isinstance(content, int) or content < 0:
+            raise ValueError('invalid CPK content offset')
+        base = min(offset, content or offset)
         self.files = {}
-        for row in read_table(toc[16:]):
-            name = '/'.join(p for p in (row.get('DirName'), row['FileName']) if p and p != '<NULL>')
-            self.files[name] = (base + row['FileOffset'], row['FileSize'], row['ExtractSize'])
+        remaining = MAX_TABLE_BYTES
+        for row in read_table(toc, cancelled=cancelled):
+            folder, file = row.get('DirName', ''), row.get('FileName')
+            fields = row.get('FileOffset'), row.get('FileSize'), row.get('ExtractSize')
+            if (not isinstance(folder, str) or not isinstance(file, str)
+                    or any(not isinstance(v, int) or v < 0 for v in fields)):
+                raise ValueError('invalid CPK file entry')
+            relative, stored, extracted = fields
+            if base + relative + stored > size:
+                raise ValueError('CPK file extends beyond archive')
+            name = '/'.join(p for p in (folder, file) if p and p != '<NULL>')
+            remaining -= len(name)
+            if remaining < 0:
+                raise ValueError('expanded CPK paths too large')
+            self.files[name] = (base + relative, stored, extracted)
 
     def read(self, name):
         offset, size, _ = self.files[name]
