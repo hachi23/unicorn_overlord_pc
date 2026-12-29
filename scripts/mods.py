@@ -88,15 +88,25 @@ NATIVE_VALUES = {
 }
 
 
-def _has_native_env_manifest(folder):
-    manifest = Path(folder) / 'mod.json'
-    if not manifest.is_file():
-        return False
+def read_manifest(folder, *, strict=False):
+    """Allow broken mods to be listed and disabled. Report errors during explicit review."""
+    path = Path(folder) / 'mod.json'
+    if not path.is_file():
+        return {}
     try:
-        meta = json.loads(manifest.read_text(encoding='utf-8'))
-    except (OSError, json.JSONDecodeError):
-        return False
-    return isinstance(meta, dict) and isinstance(meta.get('native_env'), dict) and bool(meta['native_env'])
+        meta = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(meta, dict):
+            raise ValueError('expected a JSON object')
+        return meta
+    except (OSError, ValueError) as error:
+        if strict:
+            raise ValueError(f'{path.parent.name}/mod.json: {error}') from error
+        return {}
+
+
+def _has_native_env_manifest(folder):
+    hooks = read_manifest(folder).get('native_env')
+    return isinstance(hooks, dict) and bool(hooks)
 
 
 def is_mod_folder(folder, names):
@@ -807,6 +817,18 @@ def write_slots(overlay, merge, sources, pictures=None, loose=()):
         print_fitted(destination.name, fitted)
 
 
+def translated_components(patches, gameplay_seen):
+    """Use the same gameplay component order and deduplication for review and launch."""
+    for patch in patches:
+        translation = switch_mods.match_known_exefs(patch)
+        if translation and translation.get('gameplay'):
+            signature = tuple(patch.entries)
+            if signature in gameplay_seen:
+                continue
+            gameplay_seen.add(signature)
+        yield patch, translation
+
+
 def build_overlay(game, out, mods, languages=None, text_language=None):
     """The game folder as the game sees it: `game` itself, or a view (links) with the mods'
     files and the language archives (`languages`: a folder of Switch Unicorn_XX.CPK files).
@@ -849,16 +871,12 @@ def build_overlay(game, out, mods, languages=None, text_language=None):
             changes = gameplay.read_json(custom)
             gameplay_paths.append(str(custom.resolve()))
             print(f'Mods: {name}: gameplay.json ({len(changes)} writes)', file=sys.stderr)
-        for patch in exefs_patches:
-            tr = switch_mods.match_known_exefs(patch)
+        for patch, tr in translated_components(exefs_patches, gameplay_seen):
             if tr:
                 if tr.get('gameplay'):
                     gameplay_data = True
-                    signature = tuple(patch.entries)
-                    if signature not in gameplay_seen:
-                        gameplay_paths.append(str(patch.path.resolve()))
-                        gameplay_seen.add(signature)
-                        print(f'Mods: {name}: {switch_mods.component_name(patch)}: {tr["name"]}', file=sys.stderr)
+                    gameplay_paths.append(str(patch.path.resolve()))
+                    print(f'Mods: {name}: {switch_mods.component_name(patch)}: {tr["name"]}', file=sys.stderr)
                 elif tr['id'] not in seen_exefs_ids:
                     seen_exefs_ids.add(tr['id'])
                     TRANSLATED_ENV.update(tr['env'])

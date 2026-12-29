@@ -609,12 +609,7 @@ def cmd_status(mods_dir, config_path=None, game_dir=None):
     for idx, name in enumerate(ordered, 1):
         folder = mods_dir / name
         sw = switch_mods.find_switch_layout(folder)
-        meta = {}
-        if (folder / 'mod.json').is_file():
-            try:
-                meta = json.loads((folder / 'mod.json').read_text(encoding='utf-8'))
-            except (OSError, json.JSONDecodeError):
-                meta = {}
+        meta = mods.read_manifest(folder)
         rows.append({
             'index': idx,
             'name': name,

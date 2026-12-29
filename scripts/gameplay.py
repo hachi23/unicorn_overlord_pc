@@ -126,6 +126,15 @@ def translate(patch):
     return writes
 
 
+def track_write(owners, source, at, data):
+    """Track the last writer of each byte and yield overlaps with other sources."""
+    for index, byte in enumerate(data, at):
+        old = owners.get(index)
+        owners[index] = (source, byte)
+        if old and old[0] != source:
+            yield old[0], old[1] != byte
+
+
 def compile_files(paths, segments):
     import switch_mods
     writes = []
@@ -136,11 +145,9 @@ def compile_files(paths, segments):
         for at, data in changes:
             if not any(lo <= at and at + len(data) <= hi for lo, hi in segments):
                 raise ValueError(f'{path.name}: field outside the game image')
-            for index, byte in enumerate(data, at):
-                old = owners.get(index)
-                if old and old[0] != path and old[1] != byte:
-                    raise ValueError(f'Conflicting gameplay edits in {old[0]} and {path}')
-                owners[index] = (path, byte)
+            for previous, differs in track_write(owners, path, at, data):
+                if differs:
+                    raise ValueError(f'Conflicting gameplay edits in {previous} and {path}')
         writes.extend(changes)
         print(f'Gameplay: {path.name} applied to patch list ({len(changes)} writes)')
     return writes

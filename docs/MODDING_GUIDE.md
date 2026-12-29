@@ -32,6 +32,18 @@ Both folders must be enabled and load earlier. Only `Base` needs a version of at
 
 The manager compares components numerically, so `1.10.0` exceeds `1.2.0`. It warns if an earlier dependency's `version` is too low, missing or unreadable as a numeric triple. Missing, disabled or later dependencies get only the load-order warning. Disabled mods' own requirements are skipped. These warnings do not block launch.
 
+#### Reading a conflict report
+
+The desktop preview scans enabled mods in the background. Scroll the results to see every finding. Cancel stops the review at the next checkpoint. A file being read or decompressed can take a moment to finish. Close the review to change the mod list.
+
+- **[CONFLICT] Gameplay** means two enabled components write different values to at least one shared byte. Disable one component or reconcile the edits before launch. Reordering alone cannot resolve this. The check uses the same supported gameplay translations as launch, including PC `gameplay.json` files and recognized Switch gameplay components.
+- **[DIFFERENT]** means the compared files have different contents. On a recognized CUSA36381 installation, the review groups `Unicorn.CPK`, `UnicornPatch.CPK` and loose data files by their merged destination. Within a mod, loose files take precedence over the patch archive, which takes precedence over the base archive. A loose-only overlap lists the path and load order.
+- **[IDENTICAL]** means matching extracted contents or equal values in the overlapping part of two gameplay sources. Other edits in those sources can still differ.
+- **[SHARED SHEET]** marks a potential overlap when translation archives or loose JSON and FMS files target the same text sheet. The mods may edit different strings.
+- **[UNVERIFIED]** means the review could not compare an archive or entry. The comparison limits stored and decompressed data to 16 MiB per entry.
+
+Arrows show load order. The check compares source content before texture conversion and language selection. External XML patches, native hooks and runtime compatibility still require separate validation.
+
 ### Option B — Manual Drag-and-Drop
 
 Extract one mod per folder under `data/mods/<Mod Name>/` (or `mods/<Mod Name>/` when running from source). Examples include

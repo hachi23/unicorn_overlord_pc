@@ -10,14 +10,17 @@ Or from the packaged port / launcher:
   ./Unicorn-Overlord-x86_64.AppImage --mods
 """
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 
+import gameplay
 import mod_tools
 import mods
 import switch_mods
@@ -46,6 +49,55 @@ def _check_requirements(name, refs, minimums, earlier, warnings):
                 warnings.append(f'{message} (installed version unknown).')
             elif installed < _numeric_version(required):
                 warnings.append(f'{message} (installed {earlier[ref]}).')
+
+
+def _gameplay_sources(folder, seen):
+    custom = folder / 'gameplay.json'
+    if custom.is_file():
+        yield custom, gameplay.read_json(custom)
+    patches = switch_mods.discover_exefs_patches(folder)
+    for patch, translation in mods.translated_components(patches, seen):
+        if translation and translation.get('gameplay'):
+            yield patch.path, gameplay.translate(patch)
+
+
+REVIEW_LIMIT = 16 * 1024 * 1024
+
+
+def _digest(source, entry):
+    """Bound both the input and the decompressor allocation for one overlapping entry."""
+    if entry is None:
+        with source.open('rb') as stream:
+            raw = stream.read(REVIEW_LIMIT + 1)
+        if len(raw) > REVIEW_LIMIT:
+            raise ValueError('Large loose file')
+    else:
+        offset, stored, extracted = source.files[entry]
+        if not (0 <= stored <= REVIEW_LIMIT and 0 <= extracted <= REVIEW_LIMIT and offset >= 0):
+            raise ValueError('Invalid or large CPK entry')
+        raw = source.read(entry)
+        if len(raw) != stored:
+            raise ValueError('Incomplete CPK entry')
+    if raw.startswith(b'CRILAYLA'):
+        size, packed = struct.unpack_from('<II', raw, 8)
+        if size + 256 > REVIEW_LIMIT or packed + 272 > len(raw):
+            raise ValueError('Invalid or large CRILAYLA payload')
+        raw = mod_tools.cpk.crilayla(raw)
+    if entry is not None and len(raw) != extracted:
+        raise ValueError("Unexpected CPK extraction size")
+    return hashlib.sha256(raw).digest()
+
+
+def _review_payloads(owners, cancelled):
+    digests = set()
+    try:
+        for _, source, entry in owners.values():
+            if cancelled():
+                return None
+            digests.add(_digest(source, entry))
+    except (ValueError, OSError, struct.error):
+        return 'UNVERIFIED'
+    return 'IDENTICAL' if len(digests) == 1 else 'DIFFERENT'
 
 
 class ModManagerModel:
@@ -85,16 +137,28 @@ class ModManagerModel:
         extra = [name for name in installed if name not in order]
         mod_tools._save_mods_config(self.config_path, order + extra, disabled + extra)
 
-    def check_order(self):
+    def check_order(self, *, cancelled=lambda: False):
         names = mod_tools._names_for(self.game_dir)
-        targets, warnings = {}, []
+        merge = (mods.archive_merge(self.game_dir) or {}) if self.game_dir else {}
+        destination = merge.get('data_into', '').casefold()
+        archives = {item.casefold() for item in merge.get('data_archives', ())}
+        folders = {item.casefold() for item in merge.get('data_folders', ())}
+        translations = {item.casefold() for item in merge.get('archives', ())}
+        sheet_folders = {item.casefold() for item in merge.get('folders', ())}
+        sheets = {}
+        merged = archives | translations
+        merged.update(item.casefold() for item in merge.get('slots', {}).values())
+        targets, warnings, unreadable = {}, [], {}
+        writers, overlaps, seen = {}, {}, set()
         enabled = {r['name']: r['version'] for r in self.list_mods() if r['enabled']}
         earlier = {}
         for name, version in enabled.items():
+            if cancelled():
+                return []
             folder = self.mods_dir / name
             manifest = folder / 'mod.json'
             if manifest.is_file():
-                meta = json.loads(manifest.read_text(encoding='utf-8'))
+                meta = mods.read_manifest(folder, strict=True)
                 for field in ('requires', 'conflicts'):
                     refs = meta.get(field, [])
                     if not isinstance(refs, list) or not all(isinstance(r, str) for r in refs):
@@ -106,20 +170,77 @@ class ModManagerModel:
                             if ref in enabled:
                                 warnings.append(f'{name} conflicts with {ref}.')
             earlier[name] = version
+            has_gameplay = False
+            for path, changes in _gameplay_sources(folder, seen):
+                has_gameplay = True
+                source_name = path.relative_to(self.mods_dir).as_posix()
+                for at, data in changes:
+                    if cancelled():
+                        return []
+                    for previous, differs in gameplay.track_write(writers, source_name, at, data):
+                        pair = previous, source_name
+                        overlaps[pair] = differs or overlaps.get(pair, False)
             if not mods.content_roots(folder, names):
+                if has_gameplay:
+                    continue
                 warnings.append(f'{name} has no PC files to compare.')
                 continue
+            # Within a mod, loose files override the patch archive, then the base archive.
             for relative, source in mods.mod_files(folder, names):
+                if cancelled():
+                    return []
                 path = relative.as_posix().casefold()
-                keys = (path,)
-                if path.endswith('.cpk'):
-                    keys = (path + '/' + entry.casefold() for entry in mod_tools.cpk.Archive(source).files)
-                for key in keys:
-                    targets.setdefault(key, []).append(name)
-        for key, owners in targets.items():
-            if len(owners) > 1:
-                warnings.append(f"{key} — {' → '.join(owners)}")
-        return warnings
+                if path in merged or (not self.game_dir and len(relative.parts) == 1 and path.endswith('.cpk')):
+                    target = destination if path in archives else path
+                    rank = int(path == target)
+                    try:
+                        archive = mod_tools.cpk.Archive(source, cancelled=cancelled)
+                    except (OSError, ValueError, IndexError, KeyError, OverflowError, struct.error):
+                        warnings.append(f'[UNVERIFIED] {name}/{relative.as_posix()} — unreadable archive')
+                        unreadable[target, name] = max(rank, unreadable.get((target, name), -1))
+                        continue
+                    for entry in archive.files:
+                        if cancelled():
+                            return []
+                        if path in translations and entry.casefold().endswith('.fms'):
+                            sheets.setdefault(entry.casefold(), {})[name] = path
+                        owners = targets.setdefault((target, entry.casefold()), {})
+                        if name not in owners or owners[name][0] <= rank:
+                            owners[name] = (rank, archive, entry)
+                else:
+                    top = relative.parts[0].casefold()
+                    if top in sheet_folders and len(relative.parts) == 2 and path.endswith(('.fms', '.json')):
+                        sheet = path.rsplit('.', 1)[0] + '.fms'
+                        sheets.setdefault(sheet, {})[name] = path
+                    target = destination if top in folders else None
+                    targets.setdefault((target, path), {})[name] = (2, source, None)
+        conflicts, identical = [], []
+        for (first, second), differs in overlaps.items():
+            if differs:
+                conflicts.append(f'[CONFLICT] Gameplay — {first} → {second}')
+            else:
+                identical.append(f'[IDENTICAL] Gameplay overlap — {first} → {second}')
+        for sheet, sources in sheets.items():
+            if len(set(sources.values())) > 1:
+                warnings.append(f"[SHARED SHEET] {sheet} — {' → '.join(sources)}")
+        for (archive, key), owners in targets.items():
+            if cancelled():
+                return []
+            if len(owners) < 2:
+                continue
+            order = ' → '.join(owners)
+            if all(entry is None for _, _, entry in owners.values()):
+                warnings.append(f'{key} — {order}')
+                continue
+            if any(unreadable.get((archive, name), -1) >= value[0] for name, value in owners.items()):
+                status = 'UNVERIFIED'
+            else:
+                status = _review_payloads(owners, cancelled)
+                if status is None:
+                    return []
+            group = identical if status == 'IDENTICAL' else warnings
+            group.append(f'[{status}] {archive}/{key} — {order}')
+        return conflicts + warnings + identical
 
     def toggle(self, name):
         """Flip enabled/disabled state for `name`. Returns new enabled bool."""
@@ -160,14 +281,7 @@ class ModManagerModel:
         """Return inspection summary + manifest for installed mod `name`."""
         mod_path = self.mods_dir / name
         info = switch_mods.inspect_mod(mod_path)
-        manifest = {}
-        mp = mod_path / 'mod.json'
-        if mp.is_file():
-            try:
-                manifest = json.loads(mp.read_text(encoding='utf-8'))
-            except (OSError, json.JSONDecodeError):
-                manifest = {}
-        info['manifest'] = manifest
+        info['manifest'] = mods.read_manifest(mod_path)
         return info
 
     def remove_mod(self, name):
@@ -197,6 +311,64 @@ def _open_folder(path):
         subprocess.Popen(['xdg-open', str(path)])
 
 
+def show_review(root, model):
+    """Keep the mod list modal while scanning. Only the main thread touches Tk."""
+    import tkinter as tk
+    from tkinter import ttk
+    from tkinter.scrolledtext import ScrolledText
+    from threading import Event, Thread
+
+    window = tk.Toplevel(root)
+    window.title('Load order review')
+    window.transient(root)
+    window.geometry('720x400')
+    text = ScrolledText(window, wrap='word', padx=10, pady=10)
+    text.insert('1.0', 'Checking enabled mods…')
+    text.configure(state='disabled')
+    text.pack(fill='both', expand=True)
+    cancelled = Event()
+    result = []
+
+    def scan():
+        try:
+            rows = model.check_order(cancelled=cancelled.is_set)
+            result.append('\n'.join(rows) or 'No conflicts or dependency warnings found.')
+        except Exception as error:
+            result.append(f'Review failed: {error}')
+
+    worker = Thread(target=scan, daemon=True)
+
+    def close():
+        if worker.is_alive():
+            cancelled.set()
+            button.configure(text='Stopping…', state='disabled')
+        else:
+            window.destroy()
+
+    def poll():
+        if worker.is_alive():
+            window.after(50, poll)
+        elif cancelled.is_set():
+            window.destroy()
+        else:
+            text.configure(state='normal')
+            text.delete('1.0', 'end')
+            text.insert('1.0', result[0])
+            text.configure(state='disabled')
+            button.configure(text='Close')
+
+    button = ttk.Button(window, text='Cancel', command=close)
+    button.pack(pady=8)
+    window.protocol('WM_DELETE_WINDOW', close)
+    window.bind('<Escape>', lambda event: close())
+    window.bind('<Destroy>', lambda event: cancelled.set() if event.widget == window else None)
+    window.grab_set()
+    button.focus_set()
+    worker.start()
+    window.after(50, poll)
+    return text
+
+
 def run_gui(mods_dir, config_path, game_dir=None, title='Unicorn Overlord — Mod Manager',
             on_launch=None):
     """Launch the Tkinter Mod Manager window. Returns True if the user clicked 'Launch Game'."""
@@ -216,7 +388,7 @@ def run_gui(mods_dir, config_path, game_dir=None, title='Unicorn Overlord — Mo
 
     header = ttk.Frame(main_frame)
     header.pack(fill='x', pady=(0, 8))
-    ttk.Label(header, text='Installed Mods (later mods in load order win conflicts)',
+    ttk.Label(header, text='Installed Mods (later file replacements take priority)',
               font=('TkDefaultFont', 10, 'bold')).pack(side='left')
     game_label = f'Game: {Path(game_dir).name}' if game_dir else 'Game folder: not set'
     ttk.Label(header, text=game_label, foreground='#555').pack(side='right')
@@ -266,16 +438,17 @@ def run_gui(mods_dir, config_path, game_dir=None, title='Unicorn Overlord — Mo
             return
         parts = []
         manifest = info.get('manifest') or {}
-        for component in manifest.get('skipped_switch_patches', []):
+        skipped = manifest.get('skipped_switch_patches')
+        for component in skipped if isinstance(skipped, list) else ():
             parts.append(f'Skipped: {component}')
         if manifest.get('description'):
-            parts.append(manifest['description'])
+            parts.append(str(manifest['description']))
         if manifest.get('author'):
             parts.append(f'Author: {manifest["author"]}')
         cpk_count = len(info.get('cpks', ()))
         loose_count = len(info.get('loose_files', ()))
         parts.append(f'CPKs: {cpk_count}, Loose files: {loose_count}')
-        if manifest.get('native_env'):
+        if isinstance(manifest.get('native_env'), dict) and manifest['native_env']:
             hooks_str = ', '.join(f'{k}={v}' for k, v in manifest['native_env'].items())
             parts.append(f'PS4 native hooks: {hooks_str}')
         for ep in info.get('exefs_patches', ()):
@@ -419,11 +592,7 @@ def run_gui(mods_dir, config_path, game_dir=None, title='Unicorn Overlord — Mo
     def profile(action):
         try:
             if action == 'check':
-                warnings = model.check_order()
-                report = '\n'.join(warnings[:18]) or 'No overlapping paths or dependency warnings found.'
-                if len(warnings) > 18:
-                    report += f'\n…and {len(warnings) - 18} more.'
-                messagebox.showinfo('Load order review', report, parent=root)
+                show_review(root, model)
                 return
             choose = filedialog.asksaveasfilename if action == 'save' else filedialog.askopenfilename
             path = choose(parent=root, defaultextension='.uomods', filetypes=[('Mod profile', '*.uomods')])
