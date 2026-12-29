@@ -552,6 +552,8 @@ class Panel:
                     os.startfile(path)
                 else:
                     subprocess.Popen(['xdg-open', str(path)])
+            elif key == 'diagnostics' and diagnostics.latest_run(self.data) is None:
+                self.message = 'No run logs available'
             else:
                 flag = {'mods': '--mods', 'switch': '--import-switch-save', 'diagnostics': '--export-diagnostics'}[key]
                 args = [*self.command, flag]

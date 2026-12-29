@@ -167,6 +167,67 @@ def review_smoke(root):
     print('Responsive load order review, 25 findings, cancellation and error handling', flush=True)
 
 
+def export_smoke(root, data, shim):
+    import tkinter as tk
+    import zipfile
+    from tkinter import ttk
+    from launch_panel import Pad
+    from vw_launcher import export_diagnostics
+
+    owner = Pad()
+    require(shim.attach_pad(), 'Cannot attach diagnostics controller')
+    folder = data / 'diagnostics'
+    errors = []
+
+    def scenario():
+        window = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
+        window.focus_force()
+        tabs = next(w for w in window.winfo_children() if isinstance(w, ttk.Notebook))
+        require(len(tabs.tabs()) == 2, 'Summary has no preview')
+        log, summary = tabs.winfo_children()
+        require(summary.get('1.0', 'end-1c') == '{}', 'Unexpected summary')
+        log.insert('end', ' edited')
+        yield 250
+        for step, button in enumerate((10, 0, 1, 0, 0, 1)):
+            require(len(list(folder.glob('*.zip'))) == int(step == 5), 'Unexpected ZIP count')
+            if step == 2:
+                require(tabs.index('current') == 1, 'Shoulder did not switch file')
+            require(shim.set_button(button, True), 'Press failed')
+            yield 120
+            require(shim.set_button(button, False), 'Release failed')
+            yield 120
+
+    def drive():
+        nonlocal timer
+        try:
+            timer = root.after(next(steps), drive)
+        except StopIteration:
+            errors.append(RuntimeError('B did not close diagnostics'))
+        except Exception as exc:
+            errors.append(exc)
+        if errors:
+            for window in root.winfo_children():
+                if isinstance(window, tk.Toplevel):
+                    window.destroy()
+
+    try:
+        steps = scenario()
+        timer = root.after(150, drive)
+        export_diagnostics(root, data, data / 'game')
+        root.after_cancel(timer)
+        if errors:
+            raise errors[0]
+        archives = list(folder.glob('*.zip'))
+        require(len(archives) == 1, 'Expected exactly one confirmed local ZIP')
+        with zipfile.ZipFile(archives[0]) as archive:
+            require(archive.read('run.log') == b'smoke edited', 'Preview edits lost')
+            require(archive.read('system.json') == b'{}', 'Missing system summary')
+        print('Controller diagnostics review and local ZIP passed', flush=True)
+    finally:
+        shim.detach_pad()
+        owner.close()
+
+
 def worker():
     import tkinter as tk
 
@@ -188,6 +249,7 @@ def worker():
     root = tk.Tk()
     root.withdraw()
     review_smoke(root)
+    export_smoke(root, data, shim)
     root.withdraw()
 
     languages = ('auto', 'japanese', 'traditional_chinese', 'simplified_chinese', 'korean',

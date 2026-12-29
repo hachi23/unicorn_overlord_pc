@@ -37,6 +37,8 @@ Authors can add optional arrays of folder names to mod.json. For example, `{"req
 
 Use **Tools** to open Mod Manager, import a Switch save folder, review diagnostics before export or open your save directory. Focus **Diagnostics** to see the latest log’s modification time, size and whether a system summary file exists. This reads file metadata only. Select **Review log** to inspect the redacted export before saving a ZIP.
 
+Use **LB/RB** to switch files and the **D-pad** to scroll by line (up/down) or page (left/right). Check every tab for personal details. You can edit the text with a keyboard. Press **A** twice to save a new ZIP under `data/diagnostics/`. Press **B** to cancel confirmation or close the preview. The desktop save button opens a file picker. Nothing is uploaded.
+
 Launcher vibration is optional. Choose a strength to feel a short pulse while navigating with a controller. **Vibrate** sends a test pulse even if navigation feedback is off. This setting applies only to the launcher.
 
 The Saves tab shows the recorded date and format when available. **Delete manual** requires confirmation, snapshots the save set and refuses autosaves or an inconsistent index. It needs an existing empty record as a template. Restore the snapshot to undo deletion. Restoring replaces the entire save set.

@@ -56,6 +56,9 @@ class LaunchOptionsTest(unittest.TestCase):
         with patch.object(panel.subprocess, 'run') as run, patch.object(p, 'refresh_saves'):
             p.key('Down')
             self.assertIn('No run logs available', self.rendered(p))
+            p.key('Return')
+            run.assert_not_called()
+            self.assertEqual(p.message, 'No run logs available')
             p.key('Escape')
             self.assertEqual(p.focus, -1)
             self.assertFalse(p.message)

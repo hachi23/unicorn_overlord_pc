@@ -565,32 +565,105 @@ def export_diagnostics(root, data, game_dir):
     preview.title('Diagnostics: review before sharing')
     preview.geometry('900x600')
     preview.attributes('-topmost', True)
-    tk.Label(preview, text='Known folders are replaced by <local-path>. Remove anything else you do not '
-             'want to share; the ZIP holds exactly this text.').pack(anchor='w', padx=8, pady=4)
-    text = tk.Text(preview, wrap='none')
-    text.pack(fill='both', expand=True)
-    text.insert('end', '\n\n'.join(f'--- {name} ---\n{content}' for name, content in files.items()
-                                    if name != 'system.json'))
-    summary = files.get('system.json')
+    from tkinter import ttk
+    from launch_panel import Pad
+
+    status = tk.StringVar()
+    guide = 'LB/RB switch files   D-pad scroll   A save locally   B close'
+    tk.Label(preview, text='Known paths are redacted. Check every tab for personal details before sharing.').pack()
+    tk.Label(preview, textvariable=status, wraplength=800).pack(side='bottom', pady=5)
+    tabs = ttk.Notebook(preview)
+    editors = {}
+    for name, content in files.items():
+        editor = tk.Text(tabs, wrap='char', undo=True)
+        editor.insert('1.0', content)
+        tabs.add(editor, text=name)
+        editors[name] = editor
+
+    def contents():
+        return {name: editor.get('1.0', 'end-1c') for name, editor in editors.items()}
+
+    pending = None
+
+    def reset(event=None):
+        nonlocal pending
+        pending = None
+        status.set(guide)
 
     def save():
+        reset()
         destination = filedialog.asksaveasfilename(parent=preview, title='Save the diagnostics ZIP',
                                                    defaultextension='.zip', initialfile='vwport-diagnostics.zip',
                                                    filetypes=[('ZIP archive', '*.zip')])
         if not destination:
             return
-        chosen = {'run.log': text.get('1.0', 'end-1c')}
-        if summary:
-            chosen['system.json'] = summary
         try:
-            diagnostics.export_archive(destination, chosen)
+            diagnostics.export_archive(destination, contents())
         except (OSError, ValueError) as error:
             messagebox.showerror('Diagnostics', str(error), parent=preview)
             return
         preview.destroy()
         messagebox.showinfo('Diagnostics', 'Saved. Attach the ZIP to your GitHub issue.', parent=root)
-    tk.Button(preview, text='Save diagnostics ZIP…', command=save).pack(pady=6)
-    preview.wait_window()
+
+    tk.Button(preview, text='Save diagnostics ZIP…', command=save).pack(side='bottom', pady=6)
+    tabs.pack(fill='both', expand=True)
+    for event in ('<FocusOut>', '<KeyPress>', '<ButtonPress>', '<MouseWheel>'):
+        preview.bind(event, reset)
+
+    def handle(key):
+        nonlocal pending
+        if key == 'Return':
+            chosen = contents()
+            if chosen != pending:
+                pending = chosen
+                status.set('Save all tabs to data/diagnostics? A confirm   B cancel. Nothing is uploaded.')
+                return
+            pending = None
+            try:
+                path = diagnostics.export_local(data, chosen)
+                status.set(f'Saved data/diagnostics/{path.name}   B close')
+            except (OSError, ValueError, RuntimeError):
+                status.set('Could not save ZIP. Check folder permissions and free space. A retry   B close')
+        elif key == 'Escape' and pending is None:
+            preview.destroy()
+        else:
+            reset()
+            if key in ('Prior', 'Next'):
+                tabs.select((tabs.index('current') + (1 if key == 'Next' else -1)) % len(editors))
+            elif key in ('Up', 'Down', 'Left', 'Right'):
+                editor = tabs.nametowidget(tabs.select())
+                editor.yview_scroll(1 if key in ('Down', 'Right') else -1,
+                                    'pages' if key in ('Left', 'Right') else 'units')
+
+    try:
+        pad = Pad()
+    except (OSError, AttributeError):
+        pad = None
+    ready = False
+
+    def poll():
+        nonlocal ready
+        key = pad.poll()
+        if not pad.pads or preview.focus_displayof() is None or preview.grab_current():
+            ready = False
+            if pending is not None:
+                reset()
+        elif not pad.last:
+            ready = True
+        elif ready and key:
+            handle(key)
+        if preview.winfo_exists():
+            preview.after(25, poll)
+
+    try:
+        if pad:
+            reset()
+            preview.after(25, poll)
+        preview.after_idle(preview.focus_force)
+        preview.wait_window()
+    finally:
+        if pad:
+            pad.close()
 
 
 MEMORY_HINT = ('Windows could not give the game the memory it needs (about 6 GB of RAM and page file).\n'

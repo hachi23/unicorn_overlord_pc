@@ -133,3 +133,23 @@ def export_archive(destination, files):
             if name not in ('run.log', 'previous.log', 'system.json'):
                 raise ValueError('Unexpected support file')
             archive.writestr(name, content)
+
+
+def export_local(data, files):
+    """Save a fresh private ZIP without opening a system file picker."""
+    from tempfile import NamedTemporaryFile
+
+    folder = Path(data) / 'diagnostics'
+    folder.mkdir(mode=0o700, exist_ok=True)
+    if not stat.S_ISDIR(folder.lstat().st_mode):
+        raise ValueError('Invalid diagnostics folder')
+    with NamedTemporaryFile(dir=folder, prefix='vwport-', suffix='.zip', delete=False) as stream:
+        path = Path(stream.name)
+        try:
+            export_archive(stream, files)
+            stream.flush()
+        except Exception:
+            stream.close()
+            path.unlink(missing_ok=True)
+            raise
+    return path

@@ -31,7 +31,9 @@ The launcher check uses a temporary home, private D-Bus, virtual KWin, Xwayland 
 An SDL3 virtual controller navigates the real Tk window, changes audio and language settings,
 saves them and checks persistence on reopen. The test also verifies that cancel preserves
 the file after editing. All ten language settings are saved and reopened. The test focuses
-Diagnostics without exporting anything. It also checks that the load order review displays
+Diagnostics without writing a ZIP. A separate preview test uses synthetic logs to check
+controller tab navigation, cancellation and a confirmed local ZIP with edits preserved.
+It also checks that the load order review displays
 more than 18 rows, responds during a scan and handles cancellation and worker errors. A separate X11
 disconnect check exercises the handler on the same private display. These checks need Tk,
 SDL3 and X11 development headers, pkg-config, C and C++23 compilers and permission to

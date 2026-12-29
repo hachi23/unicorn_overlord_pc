@@ -72,6 +72,19 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertIn('guest+0x123', text)
             self.assertIn('abc123', text)
 
+    def test_local_exports_are_unique_and_failed_exports_leave_no_zip(self):
+        with tempfile.TemporaryDirectory() as temp:
+            data = Path(temp)
+            first = diagnostics.export_local(data, {'run.log': 'first'})
+            second = diagnostics.export_local(data, {'run.log': 'second'})
+            self.assertEqual(first.parent, data / 'diagnostics')
+            self.assertNotEqual(first, second)
+            with zipfile.ZipFile(first) as archive:
+                self.assertEqual(archive.read('run.log'), b'first')
+            with self.assertRaises(ValueError):
+                diagnostics.export_local(data, {'secret': 'ignored'})
+            self.assertEqual(set(first.parent.iterdir()), {first, second})
+
     def test_rejects_files_outside_logs_and_symlinks(self):
         with tempfile.TemporaryDirectory() as temp:
             data = Path(temp)
