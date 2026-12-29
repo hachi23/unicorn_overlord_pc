@@ -317,3 +317,12 @@ if os.fork() == 0:
                 self.assertIn(line, config)
         with self.assertRaises(ValueError):
             headless.Game(self.root, None, self.root, 3, safe_wide=True)
+
+    def test_audio_check_requires_config_and_no_dumps(self):
+        with headless.Game(self.root, None, self.artifacts, 3, audio_check=True):
+            self.assertEqual(self.env['SDL_AUDIO_DRIVER'], 'dummy')
+            self.assertEqual(self.env['VW_AUDIO'], 'dummy-stereo')
+            self.assertEqual(self.env['VW_AUDIO_STATS'], '1')
+            self.assertNotIn('VW_MONO_AUDIO', self.env)
+            self.assertNotIn('VW_AUDIO_DUMP', self.env)
+            self.assertIn('mono_audio=1', (Path(self.env['VW_DATA_DIR']) / 'vw.ini').read_text())

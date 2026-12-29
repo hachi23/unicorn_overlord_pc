@@ -10,6 +10,7 @@ from pathlib import Path
 
 if __name__ == '__main__':
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from game_profiles import PROFILES
 import graphics_options as graphics
 import steam_library
 
@@ -62,8 +63,39 @@ IMAGE = [
     ('rcas_strength', 'Strength', {str(n): f'{n}%' for n in range(101)}),
     ('show_fps', 'Performance overlay', OFF_ON),
 ]
+LANGUAGES = {
+    'auto': 'Game default',
+    'japanese': 'Japanese',
+    'traditional_chinese': 'Traditional Chinese',
+    'simplified_chinese': 'Simplified Chinese',
+    'korean': 'Korean',
+    'english': 'English',
+    'french': 'Français',
+    'spanish': 'Español',
+    'german': 'Deutsch',
+    'italian': 'Italiano',
+}
+ACCESS = [('mono_audio', 'Mono audio', OFF_ON), ('text_language', 'Text language', LANGUAGES)]
+ACCESS_OPTIONS = {key: choices for key, _, choices in ACCESS}
+SLOTS = PROFILES['CUSA36381']['mod_archive_merge']['slots']
+
+
+def language_hint(language):
+    if language == 'auto':
+        return 'Game default uses English with the English patch. Other languages may require additional files.'
+    if language == 'korean':
+        return 'Requires Unicorn_KO.CPK from the Korean PS4 release.'
+    if language in SLOTS:
+        fallback = ' or the English patch' if language == 'english' else ''
+        return f'Requires {SLOTS[language]}{fallback}.'
+    if language == 'japanese':
+        return 'Japanese text is included.'
+    return 'Chinese text is included. The English patch may replace it with English.'
+
+
 RENDERER = ('renderer', 'Renderer', {'native': 'Native', 'shadps4': 'shadPS4'})
 HINT = {
+    'mono_audio': 'Mix left and right channels so you hear both through either ear on stereo output.',
     'mods': 'Manage installed mods and profiles.',
     'switch': 'Choose the original Switch save folder to start an import.',
     'diagnostics': 'Review the latest log before exporting a diagnostics archive.',
@@ -112,6 +144,12 @@ def overrides(env):
                 var,
                 options.get(value, value) if key in ('fsr1', 'rcas', 'vsync', 'anime4k') else value,
             )
+    language = env.get('VW_TEXT_LANGUAGE')
+    if language:
+        locked['text_language'] = ('VW_TEXT_LANGUAGE', LANGUAGES.get(language, 'Custom'))
+    mono = env.get('VW_MONO_AUDIO')
+    if mono in OFF_ON:
+        locked['mono_audio'] = ('VW_MONO_AUDIO', OFF_ON[mono])
     if env.get('UO_ECO') == '1':
         locked.setdefault('render_resolution', ('UO_ECO', '60%'))
     return locked
@@ -131,13 +169,18 @@ def initial(ini, deck):
     return {
         k: values[k] if values.get(k) in options else next(iter(options))
         for k, _, options in DISPLAY + IMAGE + [RENDERER]
+    } | {
+        k: ini.get(k, next(iter(options))) for k, _, options in ACCESS
     }
 
 
-def save(path, values, original, renderer):
+def save(path, values, original, renderer, access_changes=()):
     # Re-read other settings so progress, input bindings and language are preserved.
     ini = graphics.read_ini(path)
     changes = {k: v for k, v in values.items() if v != original[k] or k not in ini}
+    for key, choices in ACCESS_OPTIONS.items():
+        if key not in access_changes or values.get(key) not in choices:
+            changes.pop(key, None)
     if 'deck_eco' in ini:
         changes.update(render_resolution=values['render_resolution'], deck_eco=None)
     if not renderer:
@@ -249,6 +292,11 @@ class Panel:
         self.original = initial(ini, deck)
         self.values = self.original.copy()
         self.locked = overrides(os.environ)
+        self.access_changes = set()
+        self.access_overrides = {
+            key: os.environ[self.locked[key][0]] for key in ACCESS_OPTIONS if key in self.locked
+        }
+        self.languages_dir = Path(os.environ.get('VW_LANGUAGES_DIR', self.data / 'languages'))
         self.result = False
         self.page = 0
         self.focus = -1
@@ -292,6 +340,8 @@ class Panel:
             ('test_pad', 'Controller test', {'0': 'Vibrate'}),
         ]
         self.pages.append(tools)
+        self.tabs.append('Access')
+        self.pages.append(ACCESS)
         self.values.update({k: '0' for k, _, _ in tools})
         self.feedback_path = self.data / 'launcher-input.ini'
         self.values['feedback'] = graphics.read_ini(self.feedback_path).get('launcher_vibration', '0')
@@ -381,7 +431,8 @@ class Panel:
             self.window.destroy()
             return
         try:
-            save(self.path, {k: self.values[k] for k in self.original}, self.original, self.renderer)
+            preferences = {k: self.values[k] for k in self.original}
+            save(self.path, preferences, self.original, self.renderer, self.access_changes)
         except OSError as exc:
             self.message = str(exc)[:132]
             self.draw()
@@ -422,6 +473,12 @@ class Panel:
             self.confirming = False
         if self.tabs[self.page] == 'Tools' and k != 'feedback':
             self.tool_action(k)
+        elif k in ACCESS_OPTIONS:
+            keys = list(opts)
+            current = self.values[k]
+            index = keys.index(current) if current in opts else (-1 if step > 0 else 0)
+            self.values[k] = keys[(index + step) % len(keys)]
+            self.access_changes.add(k)
         elif k == 'execute':
             self.save_action()
         elif k == 'browse':
@@ -739,7 +796,7 @@ class Panel:
                 '#594324' if hot else ('#211d18' if i % 2 == 0 else '#191612'),
                 bright if hot else '',
             )
-            value = self.aspect_label() if k == 'aspect_ratio' else choices[vals[k]]
+            value = self.aspect_label() if k == 'aspect_ratio' else choices.get(vals[k], 'Custom')
             if k == 'rcas_strength':
                 box(695, y + 13, 847, y + 15, '#756348')
                 box(695, y + 13, 695 + 1.52 * int(vals[k]), y + 15, bright)
@@ -749,7 +806,7 @@ class Panel:
                 if vals[k] == '0.6':
                     value += '  Eco'
             if k in self.locked:
-                value = self.locked[k][1][:18]
+                value = self.locked[k][1] if k in ACCESS_OPTIONS else self.locked[k][1][:18]
                 if k == 'aspect_ratio':
                     value = ASPECT_LABELS.get(value, value)
             text(413, y, label, 17, muted if k in self.locked else ivory)
@@ -773,6 +830,12 @@ class Panel:
                 muted,
                 width=460,
             )
+        elif self.tabs[self.page] == 'Access':
+            language = self.access_overrides.get('text_language', vals['text_language'])
+            if language in LANGUAGES:
+                text(415, 298, language_hint(language), 16, ivory, width=455)
+                if language in SLOTS:
+                    text(415, 365, f'Language folder: {self.languages_dir}', 15, muted, width=455)
         elif self.tabs[self.page] == 'Saves':
             if vals['slot'] != '-':
                 import save_library
@@ -801,6 +864,13 @@ class Panel:
                 help_text = 'Choose a slot and action, then select Run. Back cancels a pending confirmation.'
             if key in self.locked:
                 help_text = f'Set by {self.locked[key][0]}. Remove this launch option to change it here.'
+            if key in ACCESS_OPTIONS:
+                raw = self.access_overrides.get(key, vals[key])
+                if raw not in ACCESS_OPTIONS[key]:
+                    source = self.locked[key][0] if key in self.locked else 'vw.ini'
+                    help_text = f'Custom value from {source}: {raw}'
+                elif key == 'text_language' and key not in self.locked:
+                    help_text = 'Changes game text only. Voice and launcher language are unaffected.'
         box(403, 412, 897, 413, '#665239')
         text(413, 448, self.message or help_text, 15, bright if self.message else muted, width=476)
         box(0, 540, 960, 600, '#18130e')

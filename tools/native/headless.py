@@ -58,7 +58,8 @@ def _copy_saves(user, destination):
 class Game:
     def __init__(self, game: Path, user: Path | None, artifacts: Path, timeout: float,
                  resolution: str = '720p', aspect: str = '16:9', measure: bool = False,
-                 combat_profile: bool = False, safe_wide: bool = False, blur: str | None = None):
+                 combat_profile: bool = False, safe_wide: bool = False, blur: str | None = None,
+                 audio_check: bool = False):
         if resolution not in RESOLUTIONS:
             raise ValueError(f'Unknown render resolution: {resolution}')
         if aspect not in ASPECT_RATIOS:
@@ -68,6 +69,7 @@ class Game:
         if blur not in (None, 'original', 'fast'):
             raise ValueError('Unknown blur mode')
         self.safe_wide = safe_wide
+        self.audio_check = audio_check
         self.blur = blur
         self.aspect = aspect
         self.resolution = resolution
@@ -98,7 +100,7 @@ class Game:
             mode = 'borderless' if self.safe_wide else 'windowed'
             (data / 'vw.ini').write_text(
                 f'display_mode={mode}\nscreen_fit=fit\nrender_resolution={self.resolution}\n'
-                f'aspect_ratio={self.aspect}\nvsync=0\nfps_limit={self.fps_limit}\n')
+                f'aspect_ratio={self.aspect}\nmono_audio={int(self.audio_check)}\nvsync=0\nfps_limit={self.fps_limit}\n')
             self.pad = root / 'pad'
             self.pad.touch()
             self.trigger = root / 'trigger'
@@ -133,6 +135,8 @@ class Game:
                        VW_NATIVE_SHOT_TRIGGER=str(self.native_trigger),
                        VW_NATIVE_DUMP_DIR=str(self.dumps), VW_DUMP_DIR=str(self.dumps),
                        VW_MODS_ENABLED='0', VW_UPDATES='0')
+            if self.audio_check:
+                env.update(VW_AUDIO='dummy-stereo', VW_AUDIO_STATS='1')
             if self.blur:
                 env['VW_NATIVE_FAST_BLUR'] = '1' if self.blur == 'fast' else '0'
             if self.combat_profile:

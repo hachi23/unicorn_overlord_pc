@@ -362,6 +362,21 @@ void runtime_pad_spec(int keyboard, char *out, size_t size) {
 static void key_axis(uint8_t *axis, bool negative, bool positive) {
     if (negative || positive) *axis=(uint8_t)(128-(negative ? 128 : 0)+(positive ? 127 : 0));
 }
+/* The entire menu session can fall between pad reads. Remember its held buttons
+ * before publishing the close, and accept releases even between reads. */
+static SDL_MouseButtonFlags captured_mouse;
+void runtime_pad_capture_mouse(void) {
+    pthread_mutex_lock(&lock);
+    pending_buttons=0;
+    captured_mouse=SDL_GetMouseState(NULL,NULL);
+    pthread_mutex_unlock(&lock);
+}
+void runtime_pad_mouse_release(uint32_t mask) {
+    pthread_mutex_lock(&lock);
+    captured_mouse&=~mask;
+    pthread_mutex_unlock(&lock);
+}
+
 /* Mouse buttons over the game window: left Cross, right Circle. The click that focuses the window
  * is not passed on (held buttons wait for release after the window gains focus). */
 static uint32_t mouse_buttons(void) {
@@ -369,11 +384,12 @@ static uint32_t mouse_buttons(void) {
     static int wait_release;
     SDL_Window *w=SDL_GetMouseFocus();
     const SDL_MouseButtonFlags held=SDL_GetMouseState(NULL,NULL);
+    captured_mouse&=held;
     if (!w || !(SDL_GetWindowFlags(w)&SDL_WINDOW_INPUT_FOCUS)) { wait_release=1; return 0; }
     if (wait_release) { if (!held) wait_release=0; return 0; }
     uint32_t b=0;
-    if (held&SDL_BUTTON_LMASK) b|=BTN_CROSS;
-    if (held&SDL_BUTTON_RMASK) b|=BTN_CIRCLE;
+    if (held&~captured_mouse&SDL_BUTTON_LMASK) b|=BTN_CROSS;
+    if (held&~captured_mouse&SDL_BUTTON_RMASK) b|=BTN_CIRCLE;
     return b;
 }
 static uint64_t last_stick_input_us; /* suppress Steam Input desktop mouse bleed while a real stick moves */
@@ -384,7 +400,11 @@ static void sample_host(PadData *d) {
     d->connected=1; d->connected_count=connected_count ? connected_count : 1;
     d->timestamp=now_us();
     SDL_Gamepad *g=current_gamepad();
-    if (vwgpu_overlay_captures_input()) return; /* settings menu open: neutral input */
+    if (vwgpu_overlay_captures_input()) {
+    pending_buttons=0;
+        if (SDL_WasInit(SDL_INIT_VIDEO)) captured_mouse=SDL_GetMouseState(NULL,NULL);
+        return;
+    }
     const bool *k=SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetKeyboardState(NULL) : NULL;
     load_button_maps();
     d->buttons|=mouse_buttons();

@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
+import re
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import paths
 
@@ -29,6 +30,140 @@ class LaunchOptionsTest(unittest.TestCase):
                                     'render_resolution': '4K', 'fps_limit': '45'}, False)
         p.values = p.original.copy()
         return p
+
+    def access_panel(self, env=None, deck=True):
+        tk = MagicMock()
+        tk.Toplevel.return_value.winfo_screenwidth.return_value = 1280
+        tk.Toplevel.return_value.winfo_screenheight.return_value = 800
+        with patch.dict(sys.modules, tkinter=tk), patch.dict(panel.os.environ, env or {}, clear=True), \
+                patch.object(steam, 'accounts', return_value=[]), patch.object(panel, 'Pad'), \
+                patch.object(panel.Panel, 'refresh_saves'):
+            p = panel.Panel(MagicMock(), 'Game', self.root, self.root, [], deck=deck)
+        p.switch(0)
+        p.key('Prior')
+        self.assertEqual(p.tabs[p.page], 'Access')
+        self.assertEqual(p.pages[p.page][0], ('mono_audio', 'Mono audio', panel.OFF_ON))
+        return p
+
+    def rendered(self, p):
+        return [call.kwargs['text'] for call in p.canvas.create_text.call_args_list]
+
+    def test_access_languages_and_controller_navigation(self):
+        p = self.access_panel({'VW_LANGUAGES_DIR': str(self.root / 'missing')})
+        header = (paths.ROOT / 'gpu/platform/vw_graphics.h').read_text()
+        keys = re.findall(r'"([^"]+)"', header.split('TextLanguages = {')[1].split('}')[0])
+        key, label, choices = p.pages[p.page][1]
+        self.assertEqual((key, label), ('text_language', 'Text language'))
+        self.assertEqual(list(choices), keys)
+        self.assertEqual(list(choices.values()), [
+            'Game default', 'Japanese', 'Traditional Chinese', 'Simplified Chinese', 'Korean',
+            'English', 'Français', 'Español', 'Deutsch', 'Italiano'])
+        p.key('Down')
+        for language in keys[1:]:
+            p.key('Right')
+            self.assertEqual(p.values[key], language)
+        hints = ' '.join(self.rendered(p))
+        for requirement in ('Korean PS4', 'Unicorn_KO.CPK', 'Unicorn_US.CPK or the English patch',
+                            'Unicorn_IT.CPK', str(self.root / 'missing')):
+            self.assertIn(requirement, hints)
+        p.play()
+        self.assertEqual(graphics.read_ini(self.ini)[key], 'italian')
+        p = self.access_panel()
+        p.key('Down')
+        p.key('Right')
+        p.play()
+        self.assertEqual(graphics.read_ini(self.ini)[key], 'auto')
+
+    def test_access_defaults_and_preset(self):
+        p = self.access_panel()
+        p.switch(1)
+        p.change(-2, 1)
+        p.play()
+        self.assertTrue({'mono_audio', 'text_language'}.isdisjoint(graphics.read_ini(self.ini)))
+        p = self.access_panel()
+        p.key('Right')
+        p.play()
+        self.assertNotIn('text_language', graphics.read_ini(self.ini))
+
+    def test_custom_access_preferences(self):
+        self.ini.write_text('mono_audio=future\ntext_language=unknown\n')
+        p = self.access_panel({'VW_MONO_AUDIO': 'invalid', 'VW_TEXT_LANGUAGE': ''})
+        p.key('Down')
+        self.assertIn('Custom', self.rendered(p))
+        for raw in ('future', 'unknown'):
+            self.assertIn(raw, ' '.join(self.rendered(p)))
+        p.play()
+        saved = graphics.read_ini(self.ini)
+        self.assertEqual((saved['mono_audio'], saved['text_language']), ('future', 'unknown'))
+        p = self.access_panel()
+        p.key('Down')
+        p.key('Right')
+        p.play()
+        self.assertEqual(graphics.read_ini(self.ini)['text_language'], 'auto')
+
+    def test_language_overrides(self):
+        for raw, label in [('traditional_chinese', 'Traditional Chinese'), ('future', 'Custom')]:
+            self.ini.write_text('text_language=korean\n')
+            p = self.access_panel({'VW_TEXT_LANGUAGE': raw})
+            p.key('Down')
+            p.key('Right')
+            self.assertIn(label, self.rendered(p))
+            self.assertIn('VW_TEXT_LANGUAGE', ' '.join(self.rendered(p)))
+            if label == 'Custom':
+                self.assertIn(raw, ' '.join(self.rendered(p)))
+            self.assertEqual(p.values['text_language'], 'korean')
+            p.play()
+            self.assertEqual(graphics.read_ini(self.ini)['text_language'], 'korean')
+
+    def test_mono_audio_persists_across_launches(self):
+        self.ini.write_text('custom=3\n')
+        p = self.access_panel()
+        self.assertEqual(p.values['mono_audio'], '0')
+        p.key('Right')
+        p.play()
+        self.assertEqual(graphics.read_ini(self.ini)['mono_audio'], '1')
+        p = self.access_panel(deck=False)
+        self.assertEqual(p.values['mono_audio'], '1')
+        p.values['show_fps'] = '1'
+        p.play()
+        p = self.access_panel()
+        self.assertEqual(p.values['mono_audio'], '1')
+        p.key('Left')
+        p.play()
+        saved = graphics.read_ini(self.ini)
+        self.assertEqual(saved['mono_audio'], '0')
+        self.assertEqual(saved['custom'], '3')
+
+    def test_mono_audio_override_locks_without_saving(self):
+        for value, label, saved in [('0', 'Off', '1'), ('1', 'On', '0')]:
+            self.ini.write_text(f'mono_audio={saved}\n')
+            p = self.access_panel({'VW_MONO_AUDIO': value})
+            self.assertEqual(p.locked['mono_audio'], ('VW_MONO_AUDIO', label))
+            p.key('Return')
+            self.assertEqual(p.values['mono_audio'], saved)
+            p.play()
+            self.assertEqual(graphics.read_ini(self.ini)['mono_audio'], saved)
+
+    def test_mono_audio_override_leaves_missing_preference_unset(self):
+        p = self.access_panel({'VW_MONO_AUDIO': '1'})
+        p.play()
+        self.assertNotIn('mono_audio', graphics.read_ini(self.ini))
+        self.assertEqual(panel.initial({}, False)['mono_audio'], '0')
+        self.assertNotIn('mono_audio', panel.overrides({'VW_MONO_AUDIO': 'invalid'}))
+
+    def test_access_cancel_and_safe_launch(self):
+        self.ini.write_text('mono_audio=1\n')
+        for safe in (False, True):
+            p = self.access_panel()
+            p.key('Right')
+            p.key('Down')
+            p.key('Right')
+            if safe:
+                p.values['safe'] = '1'
+                p.play()
+            else:
+                p.cancel()
+            self.assertEqual(self.ini.read_text(), 'mono_audio=1\n')
 
     def test_safe_aspect_is_explicit_and_saves_only_real_settings(self):
         p = self.display_panel()

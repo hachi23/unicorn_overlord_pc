@@ -15,7 +15,7 @@ from scripts.prepare import sfo
 from scripts.graphics_options import ASPECT_RATIOS, render_size
 from tools.native.framing import center_box, extension_evidence
 from tools.native.headless import Game, RESOLUTIONS
-from tools.native.measurement import RESOURCE, collect, combat_stats, game_residency, resources
+from tools.native.measurement import RESOURCE, collect, combat_audio, combat_stats, game_residency, resources
 
 
 def capture_diagnostics(log):
@@ -258,7 +258,7 @@ def selection_cycles(count, press, observe, remaining):
 
 
 def battle(game, fixtures, artifacts, timeout, resolution='720p', aspect='16:9', measure=False, combat_profile=False,
-           safe_wide=False, selection_cycles_count=0):
+           safe_wide=False, selection_cycles_count=0, audio_check=False):
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError('Timeout must be finite and positive')
     if selection_cycles_count < 0 or selection_cycles_count * 10 >= timeout:
@@ -273,7 +273,8 @@ def battle(game, fixtures, artifacts, timeout, resolution='720p', aspect='16:9',
         raise ValueError(f'Unsupported aspect ratio {aspect}')
     expected = render_size(resolution, aspect)
     with Game(game, fixtures, artifacts, timeout, resolution=resolution, aspect=aspect,
-              measure=measure, combat_profile=combat_profile or selection_cycles_count > 0, safe_wide=safe_wide) as session:
+              measure=measure, combat_profile=combat_profile or selection_cycles_count > 0, safe_wide=safe_wide,
+              audio_check=audio_check) as session:
         report = {'completed': False, 'checkpoints': {}, 'resolution': resolution,
                   'reference_overrides': overrides, 'presenter_sizes': {},
                   'aspect': aspect, 'safe_wide': safe_wide, 'expected_size': expected, 'native_captures': {}}
@@ -376,6 +377,11 @@ def battle(game, fixtures, artifacts, timeout, resolution='720p', aspect='16:9',
             expect('preview', 25)
             press('cross')
             expect('combat', 20)
+            if audio_check:
+                report['waiting_for'] = 'combat-audio'
+                record()
+                setup = session.log()
+                audio_start = time.monotonic()
             if combat_profile:
                 report['waiting_for'] = 'combat-profile'
                 record()
@@ -390,7 +396,12 @@ def battle(game, fixtures, artifacts, timeout, resolution='720p', aspect='16:9',
                 profile = report['combat_profile'] = combat_stats(log, start, end, duration)
                 report['waiting_for'] = 'combat-after-profile'
                 record()
+            if audio_check:
+                time.sleep(min(max(0, audio_start + 10.5 - time.monotonic()), session.remaining()))
+                report['combat_audio'] = combat_audio(setup, session.log()[len(setup):])
+            if combat_profile or audio_check:
                 checkpoint(session, artifacts, 'combat-after-profile', refs['combat'], 4)
+            if combat_profile:
                 observe_resources('combat-after-profile')
                 profile['scene_confirmed'] = True
             expect('win', 90)
@@ -430,6 +441,8 @@ if __name__ == '__main__':
                         help='Repeat unit selection and cancellation at 60 Hz. Allow ten seconds per cycle.')
     parser.add_argument('--safe-wide', action='store_true',
                         help='Test borderless 21:9 Fit on a 32:9 desktop. Requires --aspect 21:9.')
+    parser.add_argument('--audio-check', action='store_true',
+                        help='Check a full combat audio interval with the dummy stereo device and mono enabled.')
     parser.add_argument('--combat-profile', action='store_true',
                         help='Collect eight seconds of combat timings with the 60 Hz game clock.')
     parser.add_argument('--measure', action='store_true',

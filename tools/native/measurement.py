@@ -111,3 +111,31 @@ def game_residency(group):
     except OSError:
         pass
     return None
+
+
+def combat_audio(setup, window):
+    """Use a complete, non-silent main-port interval inside confirmed combat."""
+    if ('Runtime: audio backend dummy\n' not in setup or 'Runtime: audio device 2 ch,' not in setup
+            or 'Runtime: audio port 0 mono enabled\n' not in setup
+            or not re.search(r'^Runtime: audio port 0 opened \(type 0, 8 ch, .*mixed to stereo\)', setup, re.M)):
+        raise ValueError('Expected mono on the dummy stereo device and an eight-channel main port')
+    stats = re.findall(r'^Audio stats port 0: (\d+) buffers/5s \(expected (\d+)\), max gap ([\d.]+) ms, '
+                       r'min queued (-?\d+) bytes, starved (\d+)$', window, re.M)
+    levels = re.findall(r'^Audio levels port 0: input rms ([\d.]+) peak ([\d.]+), '
+                        r'output rms ([\d.]+) peak ([\d.]+), downmix clipped (\d+)$', window, re.M)
+    # The first logged interval may have begun during the transition.
+    if len(levels) < 2 or len(stats) != len(levels):
+        raise ValueError('Missing complete combat audio window')
+    buffers, expected, gap, queued, starved = stats[-1]
+    source, peak, output, out_peak, clips = levels[-1]
+    # This fixture uses 256-frame blocks at 48 kHz. Allow 10% cadence drift
+    # and a maximum inter-buffer gap of eight periods, rounded to log precision.
+    if (int(expected) != 5 * 48000 // 256 or abs(int(buffers) - int(expected)) > int(expected) / 10
+            or float(gap) > round(8 * 256 * 1000 / 48000, 2)
+            or not 0 < int(queued) < 1 << 30 or int(starved) or int(clips)):
+        raise ValueError(f'Unhealthy combat audio: {stats[-1]}, clipped {clips}')
+    if not (0 < float(source) <= float(peak) and 0 < float(output) <= float(out_peak) <= 1):
+        raise ValueError('Missing or invalid combat signal')
+    return dict(input_rms=float(source), input_peak=float(peak), output_rms=float(output),
+                output_peak=float(out_peak), clipped=int(clips), buffers=int(buffers),
+                expected=int(expected), max_gap_ms=float(gap), min_queue_bytes=int(queued), starved=int(starved))

@@ -21,6 +21,8 @@
 extern "C" {
 void runtime_restart(void); // src/probe.c: starts run.py again, ends this process
 void runtime_restart_with(const char* name); // the same with another command (VW_CHOOSE_GAME_COMMAND)
+void runtime_pad_capture_mouse(void);
+void runtime_pad_mouse_release(uint32_t mask);
 // src/runtime_pad.c: button remapping (Controls tab).
 int runtime_pad_pulse(uint32_t id, int percent, int duration_ms);
 int runtime_pad_button_count(void);
@@ -130,13 +132,17 @@ int pending_target = -1, pending_source = -1, conflict = -1;
 bool pending_keyboard = false;
 
 void SetOpen(bool value) {
-    if (menu_open.exchange(value) == value) {
+    if (menu_open == value) {
         return;
     }
+    if (!value) runtime_pad_capture_mouse();
+    menu_open = value;
     ImGui::GetIO().MouseDrawCursor = value && !pad_navigation;
     binding_button = pending_target = -1;
     if (!value) {
+        ImGui::GetIO().ClearEventsQueue();
         ImGui::GetIO().ClearInputKeys();
+        ImGui::GetIO().ClearInputMouse();
         for (auto& held : directions) held = 0;
         clear_binding = false;
         focus_tab = -1;
@@ -602,7 +608,11 @@ void ControlsTab() {
     ImGui::PopID();
     if (edited && VwSettings::EditPad(profile)) dirty = true;
     ImGui::TextWrapped("%s", pad_navigation ? "A   Remap      X   Clear      View   Cancel binding      B   Back"
-        : "Select a binding, then press its new input. Esc cancels. WASD and arrows also move the sticks.");
+        : "Enter to remap. Delete clears the focused binding. Esc cancels. WASD and arrows also move the sticks.");
+    const ImGuiIO& io = ImGui::GetIO();
+    const bool delete_pressed = ImGui::IsKeyPressed(ImGuiKey_Delete, false) && io.NavVisible &&
+                                !io.WantTextInput && binding_button < 0 && pending_target < 0 &&
+                                !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup);
     const bool pad_only = pad_navigation;
     if (ImGui::BeginTable(pad_only ? "##pad_controls" : "##controls", pad_only ? 2 : 3, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg)) {
         ImGui::TableSetupColumn("PS4 button", ImGuiTableColumnFlags_WidthStretch, 0.8f);
@@ -634,8 +644,8 @@ void ControlsTab() {
                     binding_revision = revision;
                 }
                 if ((ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) ||
-                    (ImGui::IsItemFocused() && clear_binding)) {
-                    runtime_pad_bind(keyboard, i, -1); // right click: clear
+                    (ImGui::IsItemFocused() && (clear_binding || (delete_pressed && binding_button < 0)))) {
+                    runtime_pad_bind(keyboard, i, -1);
                     StoreButtonMap(keyboard, revision);
                 }
                 ImGui::PopID();
@@ -1057,8 +1067,10 @@ void KeyLegend() {
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                      ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
                      ImGuiWindowFlags_NoFocusOnAppearing);
-    ImGui::TextColored(ImVec4(0.85f, 0.72f, 0.45f, 1.0f), "Keyboard keys (F1 closes)");
+    ImGui::TextColored(ImVec4(0.85f, 0.72f, 0.45f, 1.0f), "Keyboard and mouse (F1 closes)");
     ImGui::Separator();
+    // Keep all rows visible at Deck height without shrinking the text.
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(ImGui::GetStyle().CellPadding.x, 2 * base_scale));
     if (ImGui::BeginTable("##keys", 2, ImGuiTableFlags_SizingFixedFit)) {
         static_assert(std::size(kLegendIcons) == 16);
         const int count = std::min(runtime_pad_button_count(), int(std::size(kLegendIcons)));
@@ -1090,7 +1102,11 @@ void KeyLegend() {
         ImGui::TextUnformatted("Arrow keys");
         ImGui::EndTable();
     }
+    ImGui::PopStyleVar();
     ImGui::Separator();
+    ImGui::TextUnformatted("Left click = A / Cross     Right click = B / Circle");
+    ImGui::TextUnformatted("Mouse movement only moves the battle map cursor.");
+    ImGui::TextUnformatted("Use keys or a controller to navigate game menus.");
     ImGui::TextDisabled("Change keys: Insert > Controls");
     ImGui::End();
 }
@@ -1281,6 +1297,10 @@ bool HandleEvent(const SDL_Event& event) {
     if (!initialized) {
         return false;
     }
+    if (event.type == SDL_EVENT_MOUSE_BUTTON_UP &&
+        (event.button.button == SDL_BUTTON_LEFT || event.button.button == SDL_BUTTON_RIGHT)) {
+        runtime_pad_mouse_release(SDL_BUTTON_MASK(event.button.button));
+    }
     if (choice_active && !menu_open) {
         return HandleChoiceEvent(event);
     }
@@ -1322,6 +1342,8 @@ bool HandleEvent(const SDL_Event& event) {
         if (!is_open) {
             return false;
         }
+        // Capture consumes the initial Delete down, so a repeat could look like a fresh press.
+        if (down && event.key.repeat && event.key.key == SDLK_DELETE) return true;
         io.AddKeyEvent(ImGuiMod_Ctrl, (event.key.mod & SDL_KMOD_CTRL) != 0);
         io.AddKeyEvent(ImGuiMod_Shift, (event.key.mod & SDL_KMOD_SHIFT) != 0);
         io.AddKeyEvent(ImGuiMod_Alt, (event.key.mod & SDL_KMOD_ALT) != 0);

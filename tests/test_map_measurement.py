@@ -87,3 +87,25 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(resident_mib([info, info.replace('01:00', '02:00')]), {'vram': 2, 'gtt': 4})
         self.assertIsNone(resident_mib(['drm-client-id: 42']))
         self.assertIsNone(resident_mib([info.replace('KiB', 'bytes')]))
+
+    def test_audio_ignores_partial_and_separate_ports(self):
+        from tools.native.measurement import combat_audio
+        setup = ('Runtime: audio backend dummy\nRuntime: audio device 2 ch, 48000 Hz, 1024 frames\n'
+                 'Runtime: audio port 0 mono enabled\n'
+                 'Runtime: audio port 0 opened (type 0, 8 ch, float, 256 frames, mixed to stereo)\n')
+        window = ('Audio stats port 0: 937 buffers/5s (expected 937), max gap 6.31 ms, min queued 128 bytes, starved 0\n'
+                  'Audio levels port 0: input rms 0.123000 peak 0.600000, output rms 0.230000 peak 0.500000, downmix clipped 0\n')
+        result = combat_audio(setup, window * 2)
+        self.assertEqual(result['clipped'], 0)
+        for before, after in (('starved 0', 'starved 1'), ('clipped 0', 'clipped 1'),
+                              ('128 bytes', '-1 bytes'), ('128 bytes', '1073741824 bytes'),
+                              ('937 buffers', '843 buffers'), ('937 buffers', '1031 buffers'),
+                              ('expected 937', 'expected 0'), ('6.31 ms', '42.68 ms')):
+            with self.subTest(after=after), self.assertRaises(ValueError):
+                combat_audio(setup, window + window.replace(before, after))
+        for bad in (window, window + window.replace('port 0', 'port 8'),
+                    window + window.replace('0.230000', '0.000000')):
+            with self.assertRaises(ValueError):
+                combat_audio(setup, bad)
+        with self.assertRaises(ValueError):
+            combat_audio(setup.replace('dummy', 'timer'), window * 2)

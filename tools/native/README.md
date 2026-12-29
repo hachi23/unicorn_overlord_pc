@@ -8,7 +8,7 @@ pipe and the command never ends.
 
 ## Headless battle replay on Linux
 
-Run this optional check from the repository root after building the native desktop executable. It needs Python 3.10+, Pillow, KWin with the virtual Wayland backend, `dbus-run-session`, Vulkan and your own English CUSA36381 v01.04 installation. The runner launches the real game on a private display at 720p by default with a 30 FPS cap. Audio and mods are disabled. Use a short temporary directory path with space for shaders and prepared game data.
+Run this optional check from the repository root after building the native desktop executable. It needs Python 3.10+, Pillow, KWin with the virtual Wayland backend, `dbus-run-session`, Vulkan and your own English CUSA36381 v01.04 installation. The runner launches the real game on a private display at 720p by default with a 30 FPS cap. Mods are disabled. Audio is off by default. Use a short temporary directory path with space for shaders and prepared game data.
 
 ```bash
 python3 -m tools.native.gameplay "$VW_GAME_DIR" "$FIXTURES" "$RESULTS" --timeout 240
@@ -70,7 +70,28 @@ Capture trusted full presenter frames with `VW_FRAME_DUMP_TRIGGER` and `VW_DUMP_
 
 The test compares UI regions across two consecutive presenter frames at each checkpoint. It also checks the slot mount, native renderer and normal exit. Review `report.json` for elapsed seconds at each milestone, `game.log` for frame statistics and `kwin.log` for compositor errors. A timeout can leave a `failed-*.png` with the last available frame. Captures and logs can contain private information. Never refresh reference images automatically after a failure.
 
-This route covers one encounter. It does not verify an entire campaign, save compatibility across machines, audio, physical display output or sustained performance. The standard Python suite uses synthetic inputs and needs no game files.
+This route covers one encounter. It does not verify an entire campaign, save compatibility across machines, physical audio or display output or sustained performance. The standard Python suite uses synthetic inputs and needs no game files.
+
+### Combat audio
+
+```bash
+python3 -m tools.native.gameplay "$VW_GAME_DIR" "$FIXTURES" "$RESULTS" --resolution native --audio-check
+```
+
+This sets `mono_audio=1` in the isolated configuration, runs SDL with a dummy stereo device and
+checks the eight-channel main port. It records aggregate levels and timing in `report.json`
+under `combat_audio`. It saves no audio samples. The encounter must still be in combat after
+10.5 seconds. The first five-second interval can overlap the transition, so the test checks
+the last complete interval for signal, zero downmix clipping, a positive minimum sampled queue
+and zero observed starvation. At 48 kHz with 256 frames per buffer it allows 10% deviation from
+937 buffers and an eight-period maximum gap (42.67 ms). These are regression bounds for this
+fixture. They cannot establish audible quality, physical device latency or music balance.
+
+A local Linux run on December 29, 2026 passed all 15 checkpoints at 1920×1080 and exited
+normally. The measured combat interval had 950 buffers, a 5.76 ms maximum gap, 2,048 bytes
+minimum queued, zero observed starvation and zero clipped samples. The first interval at
+startup had three empty queue observations. The combat result applies only to the measured
+window. Physical speakers, Steam Deck and Windows still need listening tests.
 
 ## Building and checking
 

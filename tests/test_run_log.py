@@ -14,6 +14,17 @@ spec.loader.exec_module(run)
 
 
 class RunLogTest(unittest.TestCase):
+    def test_mono_preference_respects_overrides_and_restarts(self):
+        for saved, override, expected in [('1', None, '1'), ('0', None, None), ('1', '0', '0'),
+                                           ('0', '1', '1'), ('1', 'invalid', '1')]:
+            with self.subTest(saved=saved, override=override):
+                env = {} if override is None else {'VW_MONO_AUDIO': override}
+                derived = []
+                run.apply_audio_settings(env, {'mono_audio': saved}, derived)
+                self.assertEqual(env.get('VW_MONO_AUDIO'), expected)
+                self.assertEqual(derived, ['VW_MONO_AUDIO'] if expected != override else [])
+
+
     def test_gpu_driver_header_survives_log_rotation(self):
         with tempfile.TemporaryDirectory() as temp:
             log = run.RunLog()

@@ -215,6 +215,12 @@ def game_executable(env, renderer):
     return find_executable(name), 'native'
 
 
+def apply_audio_settings(env, settings, derived):
+    if env.get('VW_MONO_AUDIO') not in ('0', '1') and settings.get('mono_audio') == '1':
+        env['VW_MONO_AUDIO'] = '1'
+        derived.append('VW_MONO_AUDIO')
+
+
 def main():
     args = sys.argv[1:]
     restarted = len(args) >= 2 and args[0] == '--after'  # the in-game "Apply and restart"
@@ -392,9 +398,11 @@ def main():
         if 'VW_VBLANK_HZ' not in env:
             env['VW_VBLANK_HZ'] = '60'
             derived.append('VW_VBLANK_HZ')
+        settings = graphics_options.read_ini(env['VW_CONFIG'])
+        apply_audio_settings(env, settings, derived)
         env['VW_DERIVED'] = ','.join(derived)
         support['launch_options'] = {key: env[key] for key in diagnostics.LAUNCH_KEYS if key in env}
-        support['settings'] = {key: value for key, value in graphics_options.read_ini(env['VW_CONFIG']).items()
+        support['settings'] = {key: value for key, value in settings.items()
                                if key in diagnostics.SETTING_KEYS}
         diagnostics.write_summary(LOG.path, support)
         LOG.write('Launch options: ' + str(support['launch_options']))

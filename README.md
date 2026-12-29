@@ -80,6 +80,7 @@ These features are **outside the v1.9.2 and pre31 downloads**. See the [desktop 
 | Area | Preview work |
 | --- | --- |
 | Startup and performance | Safe launch after repeated failures, isolated settings with mods and patches disabled, and quality, performance, balanced and battery presets |
+| Accessibility | Open **Access** in the desktop launcher for mono audio and text language. The launcher explains which language files you need. In **Insert → Controls**, focus a binding and press **Delete** to clear it. |
 | Saves and tools | Controller-accessible backup, restore, duplicate, delete, slot transfer via `.uosave`, Switch import and recovery, diagnostics and mod management |
 | Mods | Shareable `.uomods` profiles with dependency and conflict checks |
 | Controls | Per-model bindings, separate stick dead zones, response curves, trigger thresholds, battle map mouse speed and vibration in the launcher and overlay. Combat rumble remains open. |
@@ -251,7 +252,13 @@ show what it unlocked.
 
 The game's prompts show controller buttons (Xbox letters when you play with the keyboard only).
 Press **F1** in the game to see which key is which button, with your own bindings; change them
-in the port's menu (Insert) > Controls. The defaults:
+in the port's menu (Insert) > Controls.
+
+In the desktop preview, **F1** also lists mouse controls. Left click sends Cross and right click
+sends Circle. Release a held click after closing the overlay before clicking again. Mouse movement
+controls the battle map cursor. Use the keyboard or controller to navigate menus.
+
+The default bindings are below.
 
 | Key | Button |
 |---|---|

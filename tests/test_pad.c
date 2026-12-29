@@ -1,6 +1,17 @@
 #define _GNU_SOURCE
 #include <assert.h>
 #include <unistd.h>
+#include <SDL3/SDL.h>
+
+/* The dummy video driver has no focused mouse. */
+static SDL_MouseButtonFlags held;
+static SDL_Window *window;
+static SDL_Window *mouse_focus(void) { return window; }
+static SDL_WindowFlags window_flags(SDL_Window *w) { (void)w; return SDL_WINDOW_INPUT_FOCUS; }
+static SDL_MouseButtonFlags mouse_state(float *x,float *y) { (void)x; (void)y; return held; }
+#define SDL_GetMouseFocus mouse_focus
+#define SDL_GetWindowFlags window_flags
+#define SDL_GetMouseState mouse_state
 #include "../src/runtime_pad.c"
 
 static int vibration=1, pulses;
@@ -188,10 +199,45 @@ int main(void) {
     inject(path,"mouse=14,-6");
     runtime_mouse_take(&dx,&dy,&window_w,&window_h);
     assert(dx==7 && dy==-3);
+    mouse_speed=300;
+    inject(path,"mouse=8,-4");
+    runtime_mouse_take(&dx,&dy,&window_w,&window_h);
+    assert(dx==24 && dy==-12);
     mouse_speed=0;
     inject(path,"mouse=18,5");
     runtime_mouse_take(&dx,&dy,&window_w,&window_h);
     assert(dx==0 && dy==0);
+    window=SDL_CreateWindow("pad test",1381,776,SDL_WINDOW_HIDDEN);
+    assert(window);
+    assert(pad_read_state(1,&data)==0 && !data.buttons); /* regain focus */
+    for (int right=0; right<2; ++right) {
+        const SDL_MouseButtonFlags mask=right ? SDL_BUTTON_RMASK : SDL_BUTTON_LMASK;
+        const uint32_t button=right ? BTN_CIRCLE : BTN_CROSS;
+        held=mask;
+        runtime_pad_between_updates(); /* queue a click before opening */
+        capture=1;
+        runtime_pad_capture_mouse(); /* close without any pad poll */
+        capture=0;
+        runtime_pad_between_updates();
+        assert(pad_read_state(1,&data)==0 && !data.buttons);
+        held=0;
+        runtime_pad_mouse_release(mask); /* release and click between polls */
+        held=mask;
+        assert(pad_read_state(1,&data)==0 && data.buttons==button);
+        capture=1;
+        assert(pad_read_state(1,&data)==0 && !data.buttons);
+        capture=0;
+        assert(pad_read_state(1,&data)==0 && !data.buttons);
+        held=0;
+        assert(pad_read_state(1,&data)==0 && !data.buttons);
+        capture=1;
+        runtime_pad_capture_mouse();
+        capture=0;
+        held=mask;
+        assert(pad_read_state(1,&data)==0 && data.buttons==button);
+        held=0;
+        assert(pad_read_state(1,&data)==0 && !data.buttons);
+    }
     mouse_speed=100;
     runtime_mouse_take(&dx,&dy,&window_w,&window_h);
     assert(dx==0 && dy==0);
@@ -199,6 +245,7 @@ int main(void) {
     assert(pad_read_state(1,&data)==0 && data.left_x==188 && data.left_y==128);
     assert(pad_read_state(1,&data)==0 && data.left_x==188);
     assert(pad_read_state(1,&data)==0 && data.left_x==128);
+    SDL_DestroyWindow(window);
     SDL_Quit();
     unlink(path);
     puts("PASS: pad ABI, debug camera chord, left/right clicks, SDL touch coordinates, overlay capture, scripted mouse, stick nudge");
