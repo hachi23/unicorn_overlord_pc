@@ -8,6 +8,17 @@ Select **Image → Safe launch** or use `--safe-mode`. The launcher offers this 
 
 Choose a preset under **Image** and review the individual options before Play. On Steam Deck try the 40 FPS preset at 40 or 80 Hz, 45 FPS at 90 Hz, or Battery at 30 FPS. Open the controller overlay with R3 + L2. Hardware and driver overrides may lock individual options.
 
+## Update recovery
+
+Windows stages program files before replacing them. Linux stages the new AppImage on the same filesystem as the installed image. Allow room for an extra copy of the program. If replacement or process creation fails, the updater attempts to restore the previous files. Once the operating system starts the new process, a later crash or gameplay regression requires a manual downgrade.
+
+If power loss interrupts an update or restoration fails, close the game and launcher. Keep the installation, the recovery folder and a copy of your data directory, including any custom `VW_DATA_DIR`. A pending recovery folder blocks another installation.
+
+- **Windows** — Look beside the launcher for `.update-old`. The file `plan.json` lists incoming entries and which ones existed before the update. The `original` folder holds entries moved out of the installation. The `staged` folder contains incoming files. For a mixed installation, extract a known working release into a **fresh folder** and copy your saved data directory there. Keep the old installation until you confirm that saves load.
+- **Linux** — Show hidden files beside the AppImage. For `Game.AppImage`, the backup is `.Game.AppImage.update-old/original`. Keep the current image separately and copy a complete, verified backup back to its original name with executable permission. If the backup is missing or incomplete, use a known working release instead.
+
+After verifying the recovered installation, move any remaining recovery folder outside the installation before updating again.
+
 ## Shader cache recovery
 
 If graphics problems start after an update, try **Safe launch** first. It bypasses Vulkan pipeline data and warm-up history for that run. It can still use or regenerate converted shaders.

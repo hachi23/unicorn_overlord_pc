@@ -888,6 +888,8 @@ def check_for_update(game_info, data, settings):
     appimage = os.environ.get('APPIMAGE')
     if not WINDOWS and not appimage:
         return
+    if WINDOWS and os.path.lexists(HERE / '.update-old'):
+        return
     shutil_rmtree_quiet(data / 'update')
     version = current_version()
     try:
@@ -915,16 +917,24 @@ def check_for_update(game_info, data, settings):
             subprocess.Popen([str(exe), '--finish-update', str(HERE), '--after', str(os.getpid())],
                              cwd=str(program))
             sys.exit(0)
-        updates.replace_appimage(download, appimage)
-        os.execv(appimage, [appimage, *sys.argv[1:]])
+
+        def launch():
+            return subprocess.Popen([appimage, *sys.argv[1:]],
+                                    env={**os.environ, 'PYINSTALLER_RESET_ENVIRONMENT': '1'})
+
+        process = updates.replace_appimage(download, appimage, launch=launch)
     except (OSError, ValueError) as error:
         from tkinter import messagebox
         root = tk_root()
         try:
-            messagebox.showerror(f"{game_info['name']}: update", f'The update could not be installed: {error}\n\n'
-                                 'The game starts with the current version.', parent=root)
+            hint = ('Keep the backup and inspect the update folder before retrying.'
+                    if isinstance(error, updates.RecoveryRequired) else 'The current version will continue.')
+            messagebox.showerror(f"{game_info['name']}: update", f'{error}\n\n{hint}', parent=root)
         finally:
             root.destroy()
+        return
+    # Keep Steam tracking the original launch until the replacement exits.
+    sys.exit(process.wait())
 
 
 def finish_update(game_info, target):
@@ -932,17 +942,30 @@ def finish_update(game_info, target):
     starts it there."""
     import updates
     target = Path(target)
+    data = target / os.environ.get('VW_DATA_DIR', 'data')
+
+    def launch():
+        subprocess.Popen([str(target / Path(sys.executable).name)], cwd=str(target),
+                         env={**os.environ, 'PYINSTALLER_RESET_ENVIRONMENT': '1'})
+
     try:
-        updates.install(HERE, target)
-    except OSError as error:
+        updates.install(HERE, target, data=data, launch=launch)
+    except (OSError, ValueError) as error:
         from tkinter import messagebox
+        recovery = isinstance(error, updates.RecoveryRequired)
+        hint = ('Keep the update files and inspect .update-old before relaunching.' if recovery else
+                'The previous program files are in place. Close the game and try again.')
         root = tk_root()
         try:
-            messagebox.showerror(f"{game_info['name']}: update", f'The update could not be installed: {error}\n\n'
-                                 'The previous version is still in place.', parent=root)
+            messagebox.showerror(f"{game_info['name']}: update", f'{error}\n\n{hint}', parent=root)
         finally:
             root.destroy()
-    subprocess.Popen([str(target / Path(sys.executable).name)], cwd=str(target))
+        if recovery:
+            return 1
+        try:
+            launch()
+        except OSError:
+            return 1
     return 0
 
 

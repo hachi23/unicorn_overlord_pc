@@ -133,6 +133,168 @@ class FilesTest(unittest.TestCase):
         self.assertTrue((target / 'data').is_dir())
         self.assertFalse((target / '.update-old').exists())
 
+    def test_failed_program_move_preserves_every_original(self):
+        for fail_at in range(1, 8):
+            with self.subTest(move=fail_at):
+                target, new = self.root / f'install{fail_at}', self.root / f'new{fail_at}'
+                self.program(target, 'old')
+                self.program(new, 'new')
+                (new / 'extra.dll').write_text('added')
+                (target / 'notes').write_text('mine')
+                (target / 'data').mkdir()
+                (target / 'data/save').write_text('progress')
+
+                def snapshot():
+                    return {p.relative_to(target): p.read_bytes() for p in target.rglob('*') if p.is_file()}
+
+                before = snapshot()
+                rename = os.rename
+                count = 0
+
+                def locked(src, dst, *args, **kwargs):
+                    nonlocal count
+                    count += 1
+                    if count == fail_at:
+                        raise PermissionError('locked')
+                    return rename(src, dst, *args, **kwargs)
+
+                with mock.patch.object(os, 'rename', locked), self.assertRaises(PermissionError):
+                    updates.install(new, target)
+                self.assertEqual(snapshot(), before)
+
+    def test_protect_data_and_update_workspace(self):
+        target, new = self.root / 'install', self.root / 'new'
+        self.program(target, 'old')
+        self.program(new, 'new')
+        (new / 'DATA').mkdir()
+        (new / 'DATA/save').write_text('incoming')
+        (target / 'data').mkdir()
+        (target / 'data/save').write_text('mine')
+        private = target / '_internal' / 'personal'
+        private.mkdir()
+        (private / 'save').write_text('mine')
+        with self.assertRaises(ValueError):
+            updates.install(new, target, data=private)
+        self.assertEqual((private / 'save').read_text(), 'mine')
+        (new / '.UPDATE-OLD').mkdir()
+        with self.assertRaises(ValueError):
+            updates.install(new, target)
+        (new / '.UPDATE-OLD').rmdir()
+        updates.install(new, target)
+        self.assertEqual((target / 'data/save').read_text(), 'mine')
+
+    def test_failed_relaunch_restores_or_preserves_unresolved_backup(self):
+        target, new = self.root / 'install', self.root / 'new'
+        self.program(target, 'old')
+        self.program(new, 'new')
+        exe = 'Unicorn Overlord.exe'
+
+        def fail():
+            self.assertEqual((target / exe).read_text(), 'new')
+            raise OSError('cannot start')
+
+        with self.assertRaisesRegex(OSError, 'cannot start'):
+            updates.install(new, target, launch=fail)
+        self.assertEqual((target / exe).read_text(), 'old')
+        rename = os.rename
+
+        def locked(src, dst):
+            if Path(src) == target / '.update-old/original' / exe:
+                raise PermissionError('locked')
+            rename(src, dst)
+
+        with mock.patch.object(os, 'rename', locked), self.assertRaises(updates.RecoveryRequired):
+            updates.install(new, target, launch=fail)
+        with self.assertRaises(updates.RecoveryRequired):
+            updates.install(new, target)
+        self.assertEqual((target / '.update-old/original' / exe).read_text(), 'old')
+        self.assertEqual((target / '_internal/runtime/VERSION').read_text(), 'old')
+
+    def test_appimage_relaunch_failure_and_retry(self):
+        running, new = self.root / 'Game.AppImage', self.root / 'download'
+        running.write_text('old')
+        running.chmod(0o755)
+        new.write_text('new')
+
+        def fail():
+            self.assertEqual(running.read_text(), 'new')
+            raise OSError('invalid executable')
+
+        with self.assertRaisesRegex(OSError, 'invalid executable'):
+            updates.replace_appimage(new, running, launch=fail)
+        self.assertEqual(running.read_text(), 'old')
+        self.assertEqual(set(self.root.iterdir()), {running, new})
+        with mock.patch.object(os, 'link', side_effect=OSError('unsupported')):
+            updates.replace_appimage(new, running, launch=lambda: self.assertEqual(running.read_text(), 'new'))
+        self.assertEqual(running.read_text(), 'new')
+        self.assertEqual(set(self.root.iterdir()), {running, new})
+
+    def test_interrupted_installs_retain_originals_and_block_retries(self):
+        import subprocess
+        import sys
+        for step in range(1, 7):
+            with self.subTest(step=step):
+                target, new = self.root / f'game{step}', self.root / f'new{step}'
+                self.program(target, 'old')
+                self.program(new, 'new')
+                (target / 'data').mkdir()
+                (target / 'data/save').write_text('progress')
+                child = """
+import os, sys, updates
+rename = os.rename
+remaining = int(sys.argv[3])
+def interrupt(src, dst):
+    global remaining
+    rename(src, dst)
+    remaining -= 1
+    if not remaining:
+        os._exit(17)
+os.rename = interrupt
+updates.install(sys.argv[1], sys.argv[2])
+"""
+                result = subprocess.run([sys.executable, '-c', child, new, target, str(step)],
+                                        cwd=paths.ROOT / 'scripts', timeout=15)
+                self.assertEqual(result.returncode, 17)
+                with self.assertRaises(updates.RecoveryRequired):
+                    updates.install(new, target)
+                work = target / '.update-old'
+                self.assertTrue((work / 'plan.json').is_file())
+                for name in ('Unicorn Overlord.exe', '_internal/runtime/VERSION'):
+                    original = work / 'original' / name
+                    self.assertEqual((original if original.exists() else target / name).read_text(), 'old')
+                self.assertEqual((target / 'data/save').read_text(), 'progress')
+
+    @unittest.skipUnless(os.name == 'posix', 'AppImage process handoff')
+    def test_real_appimage_handoff(self):
+        import subprocess
+        running, new = self.root / 'Game.AppImage', self.root / 'download'
+        running.write_text('#!/bin/sh\nexit 12\n')
+        running.chmod(0o755)
+        new.write_bytes(b'invalid executable')
+        with self.assertRaises(OSError):
+            updates.replace_appimage(new, running, launch=lambda: subprocess.Popen([running]))
+        self.assertEqual(subprocess.run([running], timeout=5).returncode, 12)
+        new.write_text('#!/bin/sh\nexit 13\n')
+        child = updates.replace_appimage(new, running, launch=lambda: subprocess.Popen([running]))
+        self.assertEqual(child.wait(timeout=5), 13)
+
+    def test_appimage_preserves_backup_when_restoration_fails(self):
+        running, new = self.root / 'Game.AppImage', self.root / 'download'
+        running.write_text('old')
+        new.write_text('new')
+        replace = os.replace
+
+        def locked(source, dest):
+            if Path(source).name == 'original':
+                raise PermissionError('locked')
+            replace(source, dest)
+
+        with mock.patch.object(os, 'replace', locked), self.assertRaises(updates.RecoveryRequired):
+            updates.replace_appimage(new, running, launch=mock.Mock(side_effect=OSError('failed launch')))
+        with self.assertRaises(updates.RecoveryRequired):
+            updates.replace_appimage(new, running)
+        self.assertEqual((self.root / '.Game.AppImage.update-old/original').read_text(), 'old')
+
     def test_appimage(self):
         running, new = self.root / 'Game.AppImage', self.root / 'Game.AppImage.new'
         running.write_text('old')

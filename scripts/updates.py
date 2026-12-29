@@ -9,10 +9,10 @@ yes, and every download is checked against SHA256SUMS before it replaces anythin
 
 Applying an update:
   Windows: the ZIP is unpacked into data/update/<tag>/ and its program is started with
-           --finish-update <install folder> --after <pid>. It waits for this program to end, moves
-           the old program files aside, copies its own in (data/ is not touched), puts the old ones
-           back if a copy fails, and starts the updated program.
-  Linux:   the new AppImage is written beside the running one and renamed over it.
+           --finish-update <install folder> --after <pid>. It stages the program on the target volume,
+           backs up replaced entries and reverses completed moves on failure.
+  Linux:   a staged AppImage replaces the running image by rename, keeping the old file until
+           the new process starts. Both platforms preserve unresolved backups for manual recovery.
 Builds that are not a release (the rolling "latest" build, a source tree) report their version as
 `git describe` gives it; `vX.Y.Z-N-g<hash>` is newer than vX.Y.Z, anything else is older than
 every release.
@@ -163,47 +163,97 @@ def unpack(archive, folder):
     raise ValueError('the update has no program folder')
 
 
-def install(new, target):
-    """Replaces the program files in `target` with those of `new` (everything but data/). The
-    old files are moved to <target>/.update-old first and moved back if a copy fails; they are
-    removed once every file is in place."""
+class RecoveryRequired(OSError):
+    """An update workspace must be inspected before another installation."""
+
+
+def install(new, target, *, data=None, launch=None):
+    """Stage a Windows update on the target volume before moving installed files."""
     new, target = Path(new), Path(target)
-    old = target / '.update-old'
-    if old.exists():
-        shutil.rmtree(old)
-    old.mkdir()
-    names = [p.name for p in new.iterdir() if p.name not in PROGRAM_FILES_KEPT]
-    moved = []
+    work = target / '.update-old'
+    stage, backup = work / 'staged', work / 'original'
+    names = sorted(p.name for p in new.iterdir() if p.name.casefold() not in PROGRAM_FILES_KEPT)
+    protected = {(target / 'data').resolve()}
+    if data is not None:
+        protected.add(Path(data).resolve())
+    if work.name in {name.casefold() for name in names}:
+        raise ValueError('Update contains a reserved directory')
+    for path in [work, *(target / name for name in names)]:
+        if path.is_symlink() or (hasattr(path, 'is_junction') and path.is_junction()):
+            raise ValueError(f'Cannot update linked path: {path}')
+        resolved = path.resolve()
+        if any(folder.is_relative_to(resolved) or resolved.is_relative_to(folder) for folder in protected):
+            raise ValueError(f'Update overlaps user data: {path}')
     try:
-        for name in names:
-            if (target / name).exists():
-                shutil.move(str(target / name), str(old / name))
-                moved.append(name)
+        work.mkdir()
+    except FileExistsError as error:
+        raise RecoveryRequired(f'Previous update files remain at {work}') from error
+    moves = []
+    try:
+        stage.mkdir()
+        backup.mkdir()
         for name in names:
             source = new / name
             if source.is_dir():
-                shutil.copytree(source, target / name)
+                shutil.copytree(source, stage / name)
             else:
-                shutil.copy2(source, target / name)
-    except OSError:
-        for name in names:
-            path = target / name
-            if path.is_dir():
-                shutil.rmtree(path, ignore_errors=True)
-            elif path.exists():
-                path.unlink()
-        for name in moved:
-            shutil.move(str(old / name), str(target / name))
-        shutil.rmtree(old, ignore_errors=True)
+                shutil.copy2(source, stage / name)
+        originals = [name for name in names if os.path.lexists(target / name)]
+        (work / 'plan.json').write_text(json.dumps({'incoming': names, 'originals': originals}), encoding='utf-8')
+        for source, dest, entries in ((target, backup, originals), (stage, target, names)):
+            for name in entries:
+                os.rename(source / name, dest / name)
+                moves.append((dest / name, source / name))
+        if launch:
+            launch()
+    except Exception as error:
+        failures = []
+        for source, dest in reversed(moves):
+            try:
+                if os.path.lexists(dest):
+                    raise FileExistsError(dest)
+                os.rename(source, dest)
+            except OSError as failure:
+                failures.append(str(failure))
+        if failures:
+            raise RecoveryRequired(f'{error}. Recovery incomplete at {work}: {failures[0]}') from error
+        shutil.rmtree(work, ignore_errors=True)
         raise
-    shutil.rmtree(old, ignore_errors=True)
+    shutil.rmtree(work, ignore_errors=True)
 
 
-def replace_appimage(new, appimage):
-    """Puts a downloaded AppImage in place of the running one (a rename: the running copy keeps
-    its open file)."""
-    os.chmod(new, 0o755)
-    os.replace(new, appimage)
+def replace_appimage(new, appimage, *, launch=None):
+    """Keep the old image until the replacement process can be created."""
+    image = Path(appimage).resolve(strict=True)
+    work = image.with_name(f'.{image.name}.update-old')
+    staged, backup = work / 'incoming', work / 'original'
+    try:
+        work.mkdir(mode=0o700)
+    except FileExistsError as error:
+        raise RecoveryRequired(f'Previous update files remain at {work}') from error
+    try:
+        shutil.copyfile(new, staged)
+        staged.chmod(0o755)
+        try:
+            os.link(image, backup)
+        except OSError:
+            shutil.copy2(image, backup)
+        os.replace(staged, image)
+        try:
+            process = launch() if launch else None
+        except Exception as error:
+            try:
+                os.replace(backup, image)
+            except OSError as failure:
+                raise RecoveryRequired(f'{error}. Restore {backup} to {image}: {failure}') from error
+            raise
+    except RecoveryRequired:
+        raise
+    except Exception:
+        shutil.rmtree(work, ignore_errors=True)
+        raise
+    shutil.rmtree(work, ignore_errors=True)
+    return process
 
 
 def setting_enabled(vw_ini):

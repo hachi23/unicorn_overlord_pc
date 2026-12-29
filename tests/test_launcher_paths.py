@@ -28,6 +28,64 @@ class PortableSettings(unittest.TestCase):
         here.start()
         self.addCleanup(here.stop)
 
+    def test_windows_update_cannot_relaunch_unresolved_install(self):
+        target = self.program.parent / 'installed'
+        backup = target / '.update-old/original'
+        backup.mkdir(parents=True)
+        (backup / 'game.exe').write_text('old')
+        self.program.mkdir()
+        (self.program / 'game.exe').write_text('new')
+        with mock.patch.object(vw_launcher.subprocess, 'Popen') as start, \
+                mock.patch.object(vw_launcher, 'tk_root'), \
+                mock.patch.dict(sys.modules, {'tkinter': mock.MagicMock()}):
+            self.assertEqual(vw_launcher.finish_update(vw_launcher.GAMES['unicorn'], target), 1)
+            start.assert_not_called()
+        self.assertEqual((backup / 'game.exe').read_text(), 'old')
+
+    def test_windows_relaunch_failure_retries_only_after_restoration(self):
+        target = self.program.parent / 'installed'
+        target.mkdir()
+        self.program.mkdir()
+        name = Path(sys.executable).name
+        (target / name).write_text('old')
+        (self.program / name).write_text('new')
+        seen = []
+
+        def start(command, **kwargs):
+            seen.append(Path(command[0]).read_text())
+            if len(seen) == 1:
+                raise OSError('failed to start')
+
+        with mock.patch.object(vw_launcher.subprocess, 'Popen', start), \
+                mock.patch.object(vw_launcher, 'tk_root'), \
+                mock.patch.dict(sys.modules, {'tkinter': mock.MagicMock()}):
+            self.assertEqual(vw_launcher.finish_update(vw_launcher.GAMES['unicorn'], target), 0)
+        self.assertEqual(seen, ['new', 'old'])
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux AppImage update')
+    def test_appimage_update_transfers_child_status_across_volumes(self):
+        import updates
+        shared = Path('/dev/shm')
+        self.program.mkdir()
+        if not os.access(shared, os.W_OK) or shared.stat().st_dev == self.program.stat().st_dev:
+            self.skipTest('Needs a second writable filesystem')
+        app = self.program / 'Game.AppImage'
+        app.write_text('old')
+
+        def download(game, release, target):
+            target.write_text('#!/bin/sh\nexit 23\n')
+            return True
+
+        with tempfile.TemporaryDirectory(dir=shared) as source, \
+                mock.patch.dict(os.environ, APPIMAGE=str(app), VW_UPDATES='1'), \
+                mock.patch.multiple(vw_launcher, ask_update=lambda *args: 'update', download_update=download), \
+                mock.patch.multiple(updates, fetch_releases=lambda: [],
+                                    pick_release=lambda *args: {'url': 'local/new.AppImage'}):
+            with self.assertRaises(SystemExit) as result:
+                vw_launcher.check_for_update(vw_launcher.GAMES['unicorn'], Path(source) / 'data', {})
+        self.assertEqual(result.exception.code, 23)
+        self.assertEqual(list(self.program.iterdir()), [app])
+
     def written(self):
         return json.loads((self.data / 'launcher.json').read_text(encoding='utf-8'))
 
