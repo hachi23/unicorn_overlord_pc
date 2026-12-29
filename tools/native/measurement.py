@@ -93,15 +93,27 @@ def resident_mib(entries):
     return None
 
 
-def game_residency(group):
+def game_residency(group, proc=None):
     import os
     from pathlib import Path
 
-    proc = Path('/proc')
+    if proc is None:
+        proc = Path('/proc')
     try:
-        children = (proc / f'{group}/task/{group}/children').read_text().split()
-        games = [proc / pid for pid in [str(group), *children] if os.getpgid(int(pid)) == group
-                 and (proc / pid / 'comm').read_text().strip() == 'vwport']
+        # Bubblewrap and the launcher sit between the session leader and vwport.
+        pending = [str(group)]
+        games = []
+        while pending:
+            pid = pending.pop()
+            try:
+                if os.getpgid(int(pid)) != group:
+                    continue
+                if (proc / pid / 'comm').read_text().strip() == 'vwport':
+                    games.append(proc / pid)
+                else:
+                    pending.extend((proc / f'{pid}/task/{pid}/children').read_text().split())
+            except (FileNotFoundError, ProcessLookupError):
+                continue
         if len(games) == 1:
             rss = re.search(r'^VmRSS:\s+(\d+) kB', (games[0] / 'status').read_text(), re.M)
             data = resident_mib(f.read_text(errors='replace') for f in (games[0] / 'fdinfo').iterdir())

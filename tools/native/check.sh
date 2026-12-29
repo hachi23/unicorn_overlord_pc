@@ -15,30 +15,43 @@ export PATH=$(echo "$PATH" | tr ':' '\n' | grep -v retcomm | paste -sd:)
 unset CC CXX CMAKE_SYSROOT LDFLAGS
 step() { printf '\n== %s\n' "$*"; }
 
-step "build"
-bash tools/native/build.sh
+cpp_tests() {
+    local directory=$1 t
+    local tests=(png-decode perf-overlay graphics-settings gpu-platform trophy-art)
+    cmake --build "$directory" --target "${tests[@]/%/-test}" --parallel 2
+    for t in "${tests[@]}"; do
+        (cd "$directory" && timeout 60 "./$t-test")
+        echo "$t: ok"
+    done
+}
 
-step "C tests"
-bash build.sh --test
-
-step "C++ tests"
-tests=(png-decode perf-overlay graphics-settings gpu-platform)
-cmake --build out/static --target "${tests[@]/%/-test}" --parallel "$(nproc)" >/dev/null
-for t in "${tests[@]}"; do (cd out/static && timeout 60 "./$t-test" >/dev/null) && echo "$t: ok"; done
-
-step "Python tests"
-python3 -m unittest discover -s tests -q
-
-eboot=${1:-${VW_GAME_DIR:+$VW_GAME_DIR/eboot.bin}}
+case ${1:-} in
+    --local-cpp) cpp_tests out/gpu; exit 0 ;;
+    --shaders) eboot=${2:?expected eboot.bin}; [[ -f "$eboot" ]] || exit 1 ;;
+    *)
+        step "build"
+        bash tools/native/build.sh
+        step "C tests"
+        bash build.sh --test
+        step "C++ tests"
+        cpp_tests out/static
+        step "Python tests"
+        python3 -m unittest discover -s tests -q
+        eboot=${1:-${VW_GAME_DIR:+$VW_GAME_DIR/eboot.bin}}
+        ;;
+esac
 if [[ -n ${eboot:-} && -f $eboot ]]; then
     step "game shaders ($eboot)"
     command -v spirv-val >/dev/null || { echo "spirv-val not found (SPIRV-Tools)"; exit 1; }
     tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
     cc -std=c11 -O2 -Isrc tools/native/ns_dump.c src/native_shader.c src/native_shader_spirv.c -o "$tmp/ns_dump"
-    "$tmp/ns_dump" "$eboot" --spirv "$tmp/spv" | tail -1
+    summary=$("$tmp/ns_dump" "$eboot" --spirv "$tmp/spv" | tail -1)
+    echo "$summary"
+    files=("$tmp"/spv/*.spv)
+    [[ $summary == "Native: ${#files[@]} shaders translated, 0 failed" && -f ${files[0]} ]] || exit 1
     bad=0
-    for f in "$tmp"/spv/*.spv; do spirv-val --target-env vulkan1.3 "$f" >/dev/null 2>&1 || { echo "invalid: $(basename "$f")"; bad=$((bad + 1)); }; done
-    echo "$(ls "$tmp"/spv | wc -l) shaders, $bad invalid"
+    for f in "${files[@]}"; do spirv-val --target-env vulkan1.3 "$f" >/dev/null 2>&1 || { echo "invalid: $(basename "$f")"; bad=$((bad + 1)); }; done
+    echo "${#files[@]} shaders, $bad invalid"
     (( bad == 0 ))
 else
     step "game shaders: skipped (pass an eboot.bin or set VW_GAME_DIR)"

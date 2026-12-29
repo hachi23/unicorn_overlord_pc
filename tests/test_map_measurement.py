@@ -79,6 +79,26 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(resources(line)[0]['textures_mib'], 2)
         self.assertEqual(resources(line)[0]['peak_targets_mib'], 3)
 
+    def test_nested_launcher_residency_stays_inside_its_process_group(self):
+        from tools.native.measurement import game_residency
+        from pathlib import Path
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as folder:
+            proc = Path(folder)
+            for pid, name, children in [('1', 'bwrap', '2 5'), ('2', 'bwrap', '3'),
+                                        ('3', 'python3', '4'), ('4', 'vwport', ''), ('5', 'vwport', '')]:
+                task = proc / pid / 'task' / pid
+                task.mkdir(parents=True)
+                (task / 'children').write_text(children)
+                (proc / pid / 'comm').write_text(name)
+            (proc / '4/status').write_text('VmRSS: 4096 kB')
+            (proc / '4/fdinfo').mkdir()
+            (proc / '4/fdinfo/6').write_text('drm-pdev: 01:00.0\ndrm-client-id: 42\n'
+                                               'drm-resident-vram: 1024 KiB\ndrm-resident-gtt: 0\n')
+            with patch('os.getpgid', side_effect=lambda pid: 1 if pid < 5 else 5):
+                self.assertEqual(game_residency(1, proc), dict(process_rss=4, vram=1, gtt=0))
+
     def test_client_residency_ignores_duplicate_handles_and_missing_counters(self):
         from tools.native.measurement import resident_mib
         info = ('drm-pdev: 0000:01:00.0\ndrm-client-id: 42\n'

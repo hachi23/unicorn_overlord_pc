@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Run the port on a private KWin Wayland display with disposable saves."""
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from io import BytesIO
 import os
 from pathlib import Path
@@ -22,13 +22,13 @@ RESOLUTIONS = {
 }
 
 
-def _stop(process):
+def _stop(process, grace=1):
     # A launcher can exit before its children. Signal the group even then.
     try:
         with suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGTERM)
         with suppress(subprocess.TimeoutExpired):
-            process.wait(timeout=1)
+            process.wait(timeout=grace)
     finally:
         with suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGKILL)
@@ -59,7 +59,7 @@ class Game:
     def __init__(self, game: Path, user: Path | None, artifacts: Path, timeout: float,
                  resolution: str = '720p', aspect: str = '16:9', measure: bool = False,
                  combat_profile: bool = False, safe_wide: bool = False, blur: str | None = None,
-                 audio_check: bool = False):
+                 audio_check: bool = False, imports_only: bool = False):
         if resolution not in RESOLUTIONS:
             raise ValueError(f'Unknown render resolution: {resolution}')
         if aspect not in ASPECT_RATIOS:
@@ -70,6 +70,7 @@ class Game:
             raise ValueError('Unknown blur mode')
         self.safe_wide = safe_wide
         self.audio_check = audio_check
+        self.imports_only = imports_only
         self.blur = blur
         self.aspect = aspect
         self.resolution = resolution
@@ -142,7 +143,14 @@ class Game:
             if self.combat_profile:
                 env['VW_NATIVE_TIMINGS'] = '1'
             script = Path(__file__).resolve().parents[2] / 'run.py'
-            self.process = launch([sys.executable, str(script)], env, 'game.log')
+            env['VW_PROBE'] = str(script.parent / 'out/vwport')
+            # A private display alone does not prevent input or rumble on host devices.
+            command = ['bwrap', '--die-with-parent', '--ro-bind', '/', '/', '--dev', '/dev',
+                       '--dev-bind', '/dev/dri', '/dev/dri', '--unshare-pid', '--proc', '/proc',
+                       '--bind', str(root), str(root), sys.executable, str(script)]
+            if self.imports_only:
+                command.append('--check-imports')
+            self.process = launch(command, env, 'game.log')
             self.cleanup = stack.pop_all()
         return self
 
@@ -161,14 +169,19 @@ class Game:
         temp.write_text(buttons)
         temp.replace(self.pad)
 
-    def press(self, buttons: str, seconds: float = .15):
+    @contextmanager
+    def hold(self, buttons: str):
         self.remaining()
         try:
             self._set_pad(buttons)
-            time.sleep(min(seconds, self.remaining()))
+            yield
         finally:
             self._set_pad('')
         self.remaining()
+
+    def press(self, buttons: str, seconds: float = .15):
+        with self.hold(buttons):
+            time.sleep(min(seconds, self.remaining()))
 
     def _frame_timer(self, timeout):
         deadline = self.deadline

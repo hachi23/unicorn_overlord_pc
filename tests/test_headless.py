@@ -42,6 +42,11 @@ from pathlib import Path
 (Path(os.environ["XDG_RUNTIME_DIR"]) / "uo-display").touch()
 time.sleep(30)"""
             else:
+                self.assertEqual(command[0], 'bwrap')
+                self.assertIn('--dev', command)
+                self.assertNotIn('/dev/input', command)
+                self.assertEqual(Path(env['VW_PROBE']), Path(__file__).resolve().parents[1] / 'out/vwport')
+                command = command[command.index(sys.executable):]
                 self.assertEqual(command[0], sys.executable)
                 self.assertEqual(Path(command[1]), Path(__file__).resolve().parents[1] / 'run.py')
                 self.env = env
@@ -237,6 +242,13 @@ print('Window closed by user')"""
             with headless.Game(self.root, self.root, self.artifacts, 3):
                 self.fail()
         self.assertFalse(self.children)
+
+    def test_fast_forward_released_on_failed_checkpoint(self):
+        with self.runner() as game:
+            with self.assertRaises(TimeoutError), game.hold('r2'):
+                self.assertEqual(game.pad.read_text(), 'r2')
+                raise TimeoutError('no victory')
+            self.assertEqual(game.pad.read_text(), '')
 
     def test_atomic_press_and_interrupted_release(self):
         with self.runner() as g, g.pad.open() as before:

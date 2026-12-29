@@ -258,7 +258,11 @@ def selection_cycles(count, press, observe, remaining):
 
 
 def battle(game, fixtures, artifacts, timeout, resolution='720p', aspect='16:9', measure=False, combat_profile=False,
-           safe_wide=False, selection_cycles_count=0, audio_check=False):
+           safe_wide=False, selection_cycles_count=0, audio_check=False, fast_forward=False, timed_control=False):
+    if timed_control and (fast_forward or audio_check or combat_profile):
+        raise ValueError("Timed control requires uninterrupted combat")
+    if fast_forward and (audio_check or combat_profile):
+        raise ValueError('fast-forward is too short for normal combat sampling')
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError('Timeout must be finite and positive')
     if selection_cycles_count < 0 or selection_cycles_count * 10 >= timeout:
@@ -274,7 +278,7 @@ def battle(game, fixtures, artifacts, timeout, resolution='720p', aspect='16:9',
     expected = render_size(resolution, aspect)
     with Game(game, fixtures, artifacts, timeout, resolution=resolution, aspect=aspect,
               measure=measure, combat_profile=combat_profile or selection_cycles_count > 0, safe_wide=safe_wide,
-              audio_check=audio_check) as session:
+              audio_check=audio_check or fast_forward or timed_control) as session:
         report = {'completed': False, 'checkpoints': {}, 'resolution': resolution,
                   'reference_overrides': overrides, 'presenter_sizes': {},
                   'aspect': aspect, 'safe_wide': safe_wide, 'expected_size': expected, 'native_captures': {}}
@@ -408,7 +412,15 @@ def battle(game, fixtures, artifacts, timeout, resolution='720p', aspect='16:9',
             if combat_profile:
                 observe_resources('combat-after-profile')
                 profile['scene_confirmed'] = True
-            expect('win', 90)
+            if fast_forward:
+                offset = len(session.log())
+                with session.hold('r2'):
+                    expect('win', 90)
+                if 'Runtime: pad file: buttons 0x200 ' not in session.log()[offset:]:
+                    raise RuntimeError('R2 input was not observed during combat')
+                report['fast_forward'] = True
+            else:
+                expect('win', 90)
             press('cross')
             expect('return', 25)
             press('options')
@@ -445,6 +457,10 @@ if __name__ == '__main__':
                         help='Repeat unit selection and cancellation at 60 Hz. Allow ten seconds per cycle.')
     parser.add_argument('--safe-wide', action='store_true',
                         help='Test borderless 21:9 Fit on a 32:9 desktop. Requires --aspect 21:9.')
+    parser.add_argument('--timed-control', action='store_true',
+                        help='Run uninterrupted combat with the same audio settings as --fast-forward.')
+    parser.add_argument('--fast-forward', action='store_true',
+                        help='Hold R2 from combat to victory with the same dummy audio setup as --audio-check.')
     parser.add_argument('--audio-check', action='store_true',
                         help='Check a full combat audio interval with the dummy stereo device and mono enabled.')
     parser.add_argument('--combat-profile', action='store_true',

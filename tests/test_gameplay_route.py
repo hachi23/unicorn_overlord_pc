@@ -5,6 +5,12 @@ import unittest
 
 @unittest.skipUnless(importlib.util.find_spec('PIL'), 'Gameplay checks require Pillow')
 class GameplayTest(unittest.TestCase):
+    def test_fast_forward_cannot_satisfy_normal_combat_sampling(self):
+        from tools.native.gameplay import battle
+        for setting in ('audio_check', 'combat_profile'):
+            with self.assertRaisesRegex(ValueError, 'fast-forward'):
+                battle(None, None, None, 240, fast_forward=True, **{setting: True})
+
     def test_region_must_match_even_when_background_is_identical(self):
         from PIL import Image
         from tools.native.gameplay import matches

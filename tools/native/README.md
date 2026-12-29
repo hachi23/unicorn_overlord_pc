@@ -6,9 +6,39 @@ Linux, run from anywhere in the repository. The older shell scripts that start t
 first (`pkill -x vwport`). Don't pipe their output into another command: the game inherits the
 pipe and the command never ends.
 
+## Unattended verification on Linux
+
+Run from the repository root with a fresh results directory outside the checkout.
+Use the English game and fixture layout described below.
+
+```bash
+/usr/bin/python3 -m tools.native.verify "$RESULTS" --game "$VW_GAME_DIR" --fixtures "$FIXTURES"
+```
+
+- The default `full` profile runs Python discovery, the native build and tests, five C++
+  tests, shader and import validation, three battle replays and the launcher smoke test. It rebuilds
+  the local development binary before Python discovery. It never calls the legacy static installer or publishes packages.
+- `--profile quick` runs Python, native and C++ checks without game files.
+- `--profile extended` adds 32:9 Safe, map and combat profiling, and 180 selection cycles.
+  Budget at least 40 minutes on the test machine.
+
+Read `summary.json` for progress, status, log names, timings and unverified areas. Require
+both `complete` and `passed` for the selected profile. Missing required inputs and failed
+checks give a nonzero exit. Keep results private because logs and screenshots may include
+game content or personal paths. Reruns need a fresh directory.
+
+The launcher check uses a temporary home, private D-Bus, virtual KWin, Xwayland and Bubblewrap.
+An SDL3 virtual controller navigates the real Tk window, changes audio and language settings,
+saves them and checks persistence on reopen. The test also verifies that cancel preserves
+the file after editing. All ten language settings are saved and reopened. A separate X11
+disconnect check exercises the handler on the same private display. These checks need Tk,
+SDL3 and X11 development headers, pkg-config, C and C++23 compilers and permission to
+run Bubblewrap with a private device tree. Run it alone with
+`/usr/bin/python3 -m tools.native.launcher_smoke "$RESULTS"` using an absolute path.
+
 ## Headless battle replay on Linux
 
-Run this optional check from the repository root after building the native desktop executable. It needs Python 3.10+, Pillow, KWin with the virtual Wayland backend, `dbus-run-session`, Vulkan and your own English CUSA36381 v01.04 installation. The runner launches the real game on a private display at 720p by default with a 30 FPS cap. Mods are disabled. Audio is off by default. Use a short temporary directory path with space for shaders and prepared game data.
+Run this optional check from the repository root after building the native desktop executable. It needs Python 3.10+, Pillow, Bubblewrap, GPU access through `/dev/dri`, KWin with the virtual Wayland backend, `dbus-run-session`, Vulkan and your own English CUSA36381 v01.04 installation. The runner pins `out/vwport`, hides physical input devices and launches the real game on a private display at 720p by default with a 30 FPS cap. Mods are disabled. Audio is off by default. Use a short temporary directory path with space for shaders and prepared game data.
 
 ```bash
 python3 -m tools.native.gameplay "$VW_GAME_DIR" "$FIXTURES" "$RESULTS" --timeout 240
@@ -105,6 +135,12 @@ at startup. All passed 15 checkpoints and exited normally. The last control run 
 Physical speakers, Steam Deck and Windows still need listening tests.
 
 ### Fast-forward comparison
+
+The default suite runs `--audio-check` separately from a matched `--timed-control` and
+`--fast-forward` pair. It requires observed R2 input and at least a 20% reduction in elapsed
+combat time for this fixture. This leaves headroom below the roughly 43% reduction measured
+locally while rejecting small timing differences. A failure calls for reviewing the saved
+checkpoints and timing logs. It does not diagnose music processing.
 
 With the same save and dummy stereo settings, measure from confirmed combat to the win
 screen. Hold the test button from the combat checkpoint until the win checkpoint, then

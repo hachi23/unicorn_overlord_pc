@@ -11,9 +11,9 @@ Desktop development starts from v1.9.2. Android pre32 builds on experimental pre
 | 4. Steam Deck | Controller-operated saves, presets, launcher and overlay feedback, automatic button, stick and trigger profiles by SDL model | Suspend, battery comparisons, combat rumble and Steam Input device testing |
 | 5. Rendering | Vulkan caches and recovery, FSR, Anime4K, high refresh, [resolution and aspect checks](NATIVE_PERFORMANCE.md#battle-output-checks), 32:9 Safe, [combat timings](NATIVE_PERFORMANCE.md#combat-and-resource-transitions), camera comparison and [30-minute selection test](NATIVE_PERFORMANCE.md#repeated-selection-over-30-minutes) | Physical ultrawide sign-off, unrestricted 32:9 edge gaps and cross-map travel coverage |
 | 6. Audio and accessibility | Desktop Access tab, opt-in mono, language file hints, keyboard binding removal, mouse capture fixes and [combat audio checks](../../tools/native/README.md#combat-audio) | Fast-forward music isolation, physical audio devices, controller navigation and in-game language coverage |
-| 7. Modding | Profiles, dependency warnings and path conflict review | Version constraints, deeper merge analysis, tooling and Android parity |
-| 8. Launcher | Recovery, saves and graphics in the launch panel | Integrate standalone utilities, diagnostics and update rollback |
-| 9. Full-game verification | Build checks and [headless battle replay](../../tools/native/README.md#headless-battle-replay-on-linux) | Complete campaign, DLC, endgame, clean upgrades and real hardware sign-off before v2.0 |
+| 7. Modding | Profiles, [minimum dependency versions](../MODDING_GUIDE.md), order warnings and path conflict review | Deeper merge analysis, tooling and Android parity |
+| 8. Launcher | Recovery, saves, graphics and controller-driven language persistence tests in the launch panel | Integrate standalone utilities, diagnostics and update rollback |
+| 9. Full-game verification | [Unattended Linux checks](../../tools/native/README.md#unattended-verification-on-linux) for imports, shaders, controller navigation and normal and accelerated battle replays | Complete campaign, DLC, endgame, clean upgrades and real hardware sign-off before v2.0 |
 | 10. Future targets | Research only | Revisit experimental platforms after the core releases are stable |
 
 See the [preview guide](../PREVIEW.md), [known issues](../KNOWN_ISSUES.md) and [release procedure](../RELEASING.md).
