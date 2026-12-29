@@ -277,6 +277,8 @@ The default bindings are below.
 | Insert | the port's menu |
 | F1 | the key list |
 
+Hold **R2 / RT** (**F** by default) during combat to fast-forward battle animations.
+
 ### Mouse
 
 On the battle map the mouse moves the game's cursor (the glove); the system pointer is hidden

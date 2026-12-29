@@ -78,7 +78,13 @@ This route covers one encounter. It does not verify an entire campaign, save com
 python3 -m tools.native.gameplay "$VW_GAME_DIR" "$FIXTURES" "$RESULTS" --resolution native --audio-check
 ```
 
-This sets `mono_audio=1` in the isolated configuration, runs SDL with a dummy stereo device and
+The report separates startup queue health from combat signal quality. The first five-second
+main-port interval appears under `startup_audio`. It may be silent. Missing or inconsistent
+counters fail the check. An empty queue sets `healthy` to false and prints a warning because
+the simulated device shares the host scheduler. Check the log before attributing a dropout
+to the game. The combat interval still requires a positive queue and a nonzero signal.
+
+The command sets `mono_audio=1` in the isolated configuration, runs SDL with a dummy stereo device and
 checks the eight-channel main port. It records aggregate levels and timing in `report.json`
 under `combat_audio`. It saves no audio samples. The encounter must still be in combat after
 10.5 seconds. The first five-second interval can overlap the transition, so the test checks
@@ -87,11 +93,35 @@ and zero observed starvation. At 48 kHz with 256 frames per buffer it allows 10%
 937 buffers and an eight-period maximum gap (42.67 ms). These are regression bounds for this
 fixture. They cannot establish audible quality, physical device latency or music balance.
 
-A local Linux run on December 29, 2026 passed all 15 checkpoints at 1920×1080 and exited
-normally. The measured combat interval had 950 buffers, a 5.76 ms maximum gap, 2,048 bytes
-minimum queued, zero observed starvation and zero clipped samples. The first interval at
-startup had three empty queue observations. The combat result applies only to the measured
-window. Physical speakers, Steam Deck and Windows still need listening tests.
+The December 29, 2026 Linux baseline recorded three empty queue samples during a silent
+startup interval. The stream now starts after the first game buffer and a short silence
+pad have been submitted. The first submission starts the clock. Queue sampling begins
+on the next submission. On the 1,024-frame dummy device the pad grew from 256 to 1,280
+frames, adding 21.3 ms of startup buffering. This is a one-time cost per port.
+
+Six subsequent 1080p runs each had a minimum of 2,048 queued bytes and zero empty samples
+at startup. All passed 15 checkpoints and exited normally. The last control run measured
+950 buffers in combat, a 5.69 ms maximum gap, zero observed starvation and zero clipped samples.
+Physical speakers, Steam Deck and Windows still need listening tests.
+
+### Fast-forward comparison
+
+With the same save and dummy stereo settings, measure from confirmed combat to the win
+screen. Hold the test button from the combat checkpoint until the win checkpoint, then
+release it. Check the pad log for the button mask. Use the same scene checks for every run.
+
+| Input | Run 1 | Run 2 |
+| --- | ---: | ---: |
+| No button | 16.21 s | 16.19 s |
+| R1 (`0x800`) | 16.24 s | 16.01 s |
+| R2 (`0x200`) | 9.38 s | 9.14 s |
+
+R2 accelerated this encounter. The times include transitions and checkpoint detection.
+The fixed 10.5-second combat check exceeds the accelerated encounter, so these timing
+comparisons used a separate local harness. Only one R2 run contained a complete five-second
+interval after excluding the transition. The main port carried the combined mix, leaving
+music-specific attenuation in [#133](https://github.com/hachi23/unicorn_overlord_pc/issues/133)
+unresolved.
 
 ## Building and checking
 

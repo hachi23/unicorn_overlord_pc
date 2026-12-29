@@ -46,13 +46,24 @@ int main(void) {
     assert(handle>=0);
     assert(ports[handle & 0xff].downmix);
 
+    SDL_AudioStream *stream=ports[handle & 0xff].stream;
+    assert(SDL_AudioStreamDevicePaused(stream));
+    assert(audio_output(handle,NULL)==0 && SDL_AudioStreamDevicePaused(stream));
     static float buffer[256*8];
+    const float single[8]={.125f,-.125f};
+    fill(buffer,single);
+    assert(audio_output(handle,buffer)==256*8);
+    assert(!SDL_AudioStreamDevicePaused(stream));
+    assert(ports[handle & 0xff].stat_starved==0);
+    /* Require the device to consume this sound before any second submission. */
+    for (int i=0;i<100 && SDL_GetAudioStreamQueued(stream)>0;++i) usleep(5000);
+    assert(SDL_GetAudioStreamQueued(stream)==0);
     static const float quiet[8]={0.5f,-0.25f,0.2f,0.9f,0.1f,0,0,0.1f};
     static const float loud[8]={0.9f,0,0.9f,0,0,0,0,0};
     fill(buffer,quiet);
     for (int i=0;i<40;++i) assert(audio_output(handle,buffer)==256*8);
-    assert(ports[handle & 0xff].input.count==40*256*8);
-    assert(ports[handle & 0xff].output.count==40*256*2);
+    assert(ports[handle & 0xff].input.count==41*256*8);
+    assert(ports[handle & 0xff].output.count==41*256*2);
     assert(ports[handle & 0xff].clipped==0);
     fill(buffer,loud);
     for (int i=0;i<40;++i) assert(audio_output(handle,buffer)==256*8);
@@ -77,6 +88,8 @@ int main(void) {
     assert(secondary->mono && !main_port->mono);
     int16_t zeros[256*2]={0};
     OutputParam batch[]={{handle,silence},{other,zeros}};
+    assert(SDL_AudioStreamDevicePaused(secondary->stream));
+    assert(!SDL_AudioStreamDevicePaused(stream));
     secondary->adjust_ns=-100000;
     for (int i=0;i<4;++i) assert(audio_outputs(batch,2)==512);
     assert(secondary->next_deadline_ns==0);
@@ -111,6 +124,7 @@ int main(void) {
         assert(audio_volume(handle,1,gains)==ERR_NOT_OPENED);
         assert(audio_output(handle,NULL)==ERR_NOT_OPENED);
         assert(audio_open(0,0,0,256,48000,i%2)==handle);
+        assert(SDL_AudioStreamDevicePaused(main_port->stream));
         assert(audio_state(handle,NULL)==ERR_INVALID_POINTER);
         assert(audio_last_time(handle,NULL)==ERR_INVALID_POINTER);
         assert(audio_volume(handle,1,NULL)==ERR_INVALID_POINTER);
@@ -130,10 +144,11 @@ int main(void) {
     FILE *f=fopen(path,"rb");
     assert(f);
     float frame[2];
-    int saw_quiet=0, saw_loud=0, saw_s16=0, saw_float=0;
+    int saw_single=0, saw_quiet=0, saw_loud=0, saw_s16=0, saw_float=0;
     while (fread(frame,sizeof(float),2,f)==2) {
         /* L = FL + 0.707 (C + SL + BL), R = FR + 0.707 (C + SR + BR), LFE dropped. */
-        if (near(frame[0],0.5f+0.7071f*0.3f) && near(frame[1],-0.25f+0.7071f*0.3f)) ++saw_quiet;
+        if (near(frame[0],.125f) && near(frame[1],-.125f)) ++saw_single;
+        else if (near(frame[0],0.5f+0.7071f*0.3f) && near(frame[1],-0.25f+0.7071f*0.3f)) ++saw_quiet;
         else if (near(frame[0],1.0f) && near(frame[1],0.7071f*0.9f)) ++saw_loud; /* L clamped */
         else if (near(frame[0],-.25f) && near(frame[1],-.25f)) ++saw_s16;
         else if (near(frame[0],.25f) && near(frame[1],.25f)) ++saw_float;
@@ -142,6 +157,7 @@ int main(void) {
     fclose(f);
     unlink(path);
     printf("audio test: %d mixed frames, %d clamped frames\n",saw_quiet,saw_loud);
+    assert(saw_single==256);
     assert(saw_quiet>=256*30 && saw_loud>=256*30);
     assert(saw_s16>=256*20 && saw_float>=256*20);
     puts("audio test passed");

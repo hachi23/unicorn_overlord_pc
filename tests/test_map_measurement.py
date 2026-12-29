@@ -88,6 +88,21 @@ class MeasurementTests(unittest.TestCase):
         self.assertIsNone(resident_mib(['drm-client-id: 42']))
         self.assertIsNone(resident_mib([info.replace('KiB', 'bytes')]))
 
+    def test_startup_audio_uses_first_main_interval_even_when_empty(self):
+        from tools.native.measurement import startup_audio
+        good = ('Audio stats port 0: 950 buffers/5s (expected 937), max gap 5.80 ms, '
+                'min queued 2048 bytes, starved 0\n')
+        empty = good.replace('2048 bytes, starved 0', '0 bytes, starved 3')
+        result = startup_audio(good.replace('port 0', 'port 8') + empty + good)
+        self.assertEqual(result['starved'], 3)
+        self.assertEqual(result['min_queue_bytes'], 0)
+        self.assertFalse(result['healthy'])
+        self.assertTrue(startup_audio(good)['healthy'])
+        for invalid in ('', 'Audio stats port 0: invalid\n' + good, good.replace('2048', '-1'),
+                        good.replace('950', '0'), good.replace('starved 0', 'starved 2')):
+            with self.assertRaises(ValueError):
+                startup_audio(invalid)
+
     def test_audio_ignores_partial_and_separate_ports(self):
         from tools.native.measurement import combat_audio
         setup = ('Runtime: audio backend dummy\nRuntime: audio device 2 ch, 48000 Hz, 1024 frames\n'

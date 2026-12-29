@@ -15,7 +15,7 @@ from scripts.prepare import sfo
 from scripts.graphics_options import ASPECT_RATIOS, render_size
 from tools.native.framing import center_box, extension_evidence
 from tools.native.headless import Game, RESOLUTIONS
-from tools.native.measurement import RESOURCE, collect, combat_audio, combat_stats, game_residency, resources
+from tools.native.measurement import RESOURCE, collect, combat_audio, combat_stats, game_residency, resources, startup_audio
 
 
 def capture_diagnostics(log):
@@ -382,6 +382,10 @@ def battle(game, fixtures, artifacts, timeout, resolution='720p', aspect='16:9',
                 record()
                 setup = session.log()
                 audio_start = time.monotonic()
+                report['startup_audio'] = startup_audio(setup)
+                if not report['startup_audio']['healthy']:
+                    print('Warning: empty startup audio queue', report['startup_audio'], flush=True)
+                record()
             if combat_profile:
                 report['waiting_for'] = 'combat-profile'
                 record()

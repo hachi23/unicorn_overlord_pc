@@ -69,6 +69,7 @@ typedef struct {
     int downmix;                    /* 8ch port on a stereo/mono device: mixed to stereo here */
     int32_t volume[8];
     SDL_AudioStream *stream;
+    int prime_frames; /* nonzero until the first submission resumes the stream */
     uint64_t next_deadline_ns; /* next return of sceAudioOutOutput */
     int64_t adjust_ns; int window_min, window_count; /* queue level control */
     uint64_t last_output_us;
@@ -184,18 +185,25 @@ static ABI int32_t audio_open(int32_t user, int32_t type, int32_t index, uint32_
                clip; the game mixes nearly everything into FL/FR, so on a stereo device (WASAPI
                opens the endpoint's mix format) it played far too quietly. VW_AUDIO_DOWNMIX=0
                leaves the conversion to SDL. */
+            p->prime_frames=p->frames;
             SDL_AudioSpec device; int device_frames=0;
             const char *mode=getenv("VW_AUDIO_DOWNMIX");
             const char *mono=getenv("VW_MONO_AUDIO");
             if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(p->stream),&device,&device_frames)) {
                 printf("Runtime: audio device %d ch, %d Hz, %d frames\n",device.channels,device.freq,device_frames);
+                /* Allow one device pull plus a 256-frame scheduling margin.
+                   Limit added silence to 32 ms or the existing one-buffer floor. */
+                if (device.freq>0 && device_frames>0) {
+                    int64_t prime=((int64_t)device_frames*48000+device.freq-1)/device.freq+256;
+                    if (prime>1536) prime=1536;
+                    if (prime>p->frames) p->prime_frames=(int)prime;
+                }
                 p->downmix=p->channels==8 && device.channels<6 && !(mode && mode[0]=='0');
                 p->mono=mono && !strcmp(mono,"1") && device.channels>0 && device.channels<=2 &&
                         (p->channels==2 || p->downmix);
             }
             if (p->downmix) spec.channels=2;
-            if ((p->downmix && !SDL_SetAudioStreamFormat(p->stream,&spec,NULL)) ||
-                !SDL_ResumeAudioStreamDevice(p->stream)) stream_failed(p);
+            if (p->downmix && !SDL_SetAudioStreamFormat(p->stream,&spec,NULL)) stream_failed(p);
         } else stream_failed(p);
     }
     if (p->mono) printf("Runtime: audio port %d mono enabled\n",id);
@@ -280,7 +288,7 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
             if (!p->stat_start_ns) { p->stat_start_ns=now; p->stat_min_queued=-1; }
             else if (now-p->stat_last_ns>p->stat_max_gap_ns) p->stat_max_gap_ns=now-p->stat_last_ns;
             p->stat_last_ns=now; ++p->stat_buffers;
-            if (p->stream) {
+            if (p->stream && !p->prime_frames) {
                 if (p->stat_min_queued<0 || queued<p->stat_min_queued) p->stat_min_queued=queued;
                 if (queued==0) ++p->stat_starved;
             }
@@ -302,12 +310,16 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
                is a sawtooth: its minimum over ~32 buffers is what gets controlled. */
             if (queued<(int)out_bytes) {
                 static const unsigned char silence[2048*8*4];
-                if (!SDL_PutAudioStreamData(p->stream,silence,(int)out_bytes)) stream_failed(p);
+                int pad=p->prime_frames ? p->prime_frames*((int)out_bytes/p->frames) : (int)out_bytes;
+                if (!SDL_PutAudioStreamData(p->stream,silence,pad)) stream_failed(p);
                 queued=low;
             }
             if (p->stream && !SDL_PutAudioStreamData(p->stream,converted,(int)out_bytes)) stream_failed(p);
         }
-        if (p->stream) {
+        if (p->stream && p->prime_frames) {
+            if (!SDL_ResumeAudioStreamDevice(p->stream)) stream_failed(p);
+            p->prime_frames=0;
+        } else if (p->stream) {
             if (!p->window_count || queued<p->window_min) p->window_min=queued;
             if (++p->window_count==32) {
                 p->adjust_ns=p->window_min>low+2*(int)out_bytes ? (int64_t)(period/32) : p->window_min<low ? -(int64_t)(period/32) : 0;

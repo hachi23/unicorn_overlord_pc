@@ -113,14 +113,33 @@ def game_residency(group):
     return None
 
 
+AUDIO_STATS = re.compile(
+    r'^Audio stats port 0: (\d+) buffers/5s \(expected (\d+)\), max gap ([\d.]+) ms, '
+    r'min queued (-?\d+) bytes, starved (\d+)$', re.M)
+
+
+def startup_audio(log):
+    """Report the first main-port interval, which may contain only silence."""
+    line = next((row for row in log.splitlines() if row.startswith('Audio stats port 0:')), '')
+    match = AUDIO_STATS.fullmatch(line)
+    if not match:
+        raise ValueError('Missing or malformed startup audio window')
+    buffers, expected, gap, queued, starved = match.groups()
+    buffers, expected, queued, starved = map(int, (buffers, expected, queued, starved))
+    if (buffers < 2 or expected != 5 * 48000 // 256 or not 0 <= queued < 1 << 30
+            or starved >= buffers or (queued == 0) != (starved > 0)):
+        raise ValueError(f'Invalid startup audio counters: {line}')
+    return dict(buffers=buffers, expected=expected, max_gap_ms=float(gap),
+                min_queue_bytes=queued, starved=starved, healthy=starved == 0)
+
+
 def combat_audio(setup, window):
     """Use a complete, non-silent main-port interval inside confirmed combat."""
     if ('Runtime: audio backend dummy\n' not in setup or 'Runtime: audio device 2 ch,' not in setup
             or 'Runtime: audio port 0 mono enabled\n' not in setup
             or not re.search(r'^Runtime: audio port 0 opened \(type 0, 8 ch, .*mixed to stereo\)', setup, re.M)):
         raise ValueError('Expected mono on the dummy stereo device and an eight-channel main port')
-    stats = re.findall(r'^Audio stats port 0: (\d+) buffers/5s \(expected (\d+)\), max gap ([\d.]+) ms, '
-                       r'min queued (-?\d+) bytes, starved (\d+)$', window, re.M)
+    stats = AUDIO_STATS.findall(window)
     levels = re.findall(r'^Audio levels port 0: input rms ([\d.]+) peak ([\d.]+), '
                         r'output rms ([\d.]+) peak ([\d.]+), downmix clipped (\d+)$', window, re.M)
     # The first logged interval may have begun during the transition.
