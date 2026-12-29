@@ -79,7 +79,7 @@ These features are **outside the v1.9.2 and pre31 downloads**. See the [desktop 
 
 | Area | Preview work |
 | --- | --- |
-| Startup and performance | Safe launch after repeated failures, isolated settings with mods and patches disabled, and quality, performance, balanced and battery presets |
+| Startup and performance | Skip the startup check with `--skip-update-check` or disable future checks under **Tools → Check for updates**. Safe launch after repeated failures, isolated settings with mods and patches disabled, and quality, performance, balanced and battery presets |
 | Accessibility | Open **Access** in the desktop launcher for mono audio and text language. The launcher explains which language files you need. In **Insert → Controls**, focus a binding and press **Delete** to clear it. |
 | Saves and tools | Controller-accessible backup, restore, duplicate, delete, slot transfer via `.uosave`, Switch import and recovery, diagnostics and mod management |
 | Mods | Shareable `.uomods` profiles with dependency and conflict checks |

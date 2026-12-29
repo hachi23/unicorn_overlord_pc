@@ -99,6 +99,7 @@ HINT = {
     'mono_audio': 'Mix left and right channels so you hear both through either ear on stereo output.',
     'mods': 'Manage installed mods and profiles.',
     'switch': 'Choose the original Switch save folder to start an import.',
+    'check_updates': 'Press Play to save for future launches. Off skips the online update check.',
     'diagnostics': 'Review the latest log before exporting a diagnostics archive.',
     'folder': 'Open the active desktop save folder.',
     'cache': 'Review generated shaders and Vulkan pipelines. Clearing them forces a rebuild.',
@@ -151,6 +152,8 @@ def overrides(env):
     mono = env.get('VW_MONO_AUDIO')
     if mono in OFF_ON:
         locked['mono_audio'] = ('VW_MONO_AUDIO', OFF_ON[mono])
+    if env.get('VW_UPDATES') == '0':
+        locked['check_updates'] = ('VW_UPDATES', 'Off')
     if env.get('UO_ECO') == '1':
         locked.setdefault('render_resolution', ('UO_ECO', '60%'))
     return locked
@@ -182,6 +185,8 @@ def save(path, values, original, renderer, access_changes=()):
     for key, choices in ACCESS_OPTIONS.items():
         if key not in access_changes or values.get(key) not in choices:
             changes.pop(key, None)
+    if values.get('check_updates') == original.get('check_updates'):
+        changes.pop('check_updates', None)
     if 'deck_eco' in ini:
         changes.update(render_resolution=values['render_resolution'], deck_eco=None)
     if not renderer:
@@ -339,11 +344,13 @@ class Panel:
             ('feedback', 'Launcher vibration', {'0': 'Off', '10': 'Light', '25': 'Medium', '50': 'Strong'}),
             ('cache', 'Shader cache', {'0': 'Review / clear' if shader_cache.can_clear() else 'Review only'}),
             ('test_pad', 'Controller test', {'0': 'Vibrate'}),
+            ('check_updates', 'Check for updates', OFF_ON),
         ]
         self.pages.append(tools)
         self.tabs.append('Access')
         self.pages.append(ACCESS)
         self.values.update({k: '0' for k, _, _ in tools})
+        self.values['check_updates'] = self.original['check_updates'] = '0' if ini.get('check_updates') == '0' else '1'
         self.feedback_path = self.data / 'launcher-input.ini'
         self.values['feedback'] = graphics.read_ini(self.feedback_path).get('launcher_vibration', '0')
         if self.values['feedback'] not in ('0', '10', '25', '50'):
@@ -472,7 +479,7 @@ class Panel:
             return
         if k not in ('execute', 'cache'):
             self.confirming = False
-        if self.tabs[self.page] == 'Tools' and k != 'feedback':
+        if self.tabs[self.page] == 'Tools' and k not in ('feedback', 'check_updates'):
             self.tool_action(k)
         elif k in ACCESS_OPTIONS:
             keys = list(opts)
@@ -790,14 +797,16 @@ class Panel:
         box(399, 101, 901, 102, gold)
         rows = self.pages[self.page]
         vals = self.values
+        spacing = min(42, 300 // len(rows))
+        half = spacing // 2 - 1
         for i, (k, label, choices) in enumerate(rows):
-            y = 128 + i * 42
+            y = 128 + i * spacing
             hot = self.focus == i
             box(
                 400,
-                y - 20,
+                y - half,
                 900,
-                y + 20,
+                y + half,
                 '#594324' if hot else ('#211d18' if i % 2 == 0 else '#191612'),
                 bright if hot else '',
             )
@@ -817,14 +826,14 @@ class Panel:
             text(413, y, label, 17, muted if k in self.locked else ivory)
             text(771, y, value, 17, bright, 'center')
             if k in self.locked:
-                target(400, y - 20, 900, y + 20, lambda i=i: self.change(i, 1))
+                target(400, y - half, 900, y + half, lambda i=i: self.change(i, 1))
             elif len(choices) > 1:
                 text(656, y, '‹', 25, bright, 'center')
                 text(882, y, '›', 25, bright, 'center')
-                target(400, y - 20, 695, y + 20, lambda i=i: self.change(i, -1))
-                target(695, y - 20, 900, y + 20, lambda i=i: self.change(i, 1))
+                target(400, y - half, 695, y + half, lambda i=i: self.change(i, -1))
+                target(695, y - half, 900, y + half, lambda i=i: self.change(i, 1))
             else:
-                target(400, y - 20, 900, y + 20, lambda i=i: self.change(i, 1))
+                target(400, y - half, 900, y + half, lambda i=i: self.change(i, 1))
         if self.tabs[self.page] == 'Steam':
             text(415, 310, 'Library artwork', 19, bright, family='Noto Serif', weight='bold')
             text(

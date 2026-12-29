@@ -309,6 +309,8 @@ updates.install(sys.argv[1], sys.argv[2])
             self.assertTrue(updates.setting_enabled(ini))  # no file: on
             ini.write_text('show_fps=0\ncheck_updates=0\n')
             self.assertFalse(updates.setting_enabled(ini))
+            ini.write_text('check_updates=1\n  check_updates = 0\n')
+            self.assertFalse(updates.setting_enabled(ini))
             ini.write_text('check_updates=1\n')
             self.assertTrue(updates.setting_enabled(ini))
         with mock.patch.dict(os.environ, {'VW_UPDATES': '0'}):

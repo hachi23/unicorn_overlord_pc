@@ -48,6 +48,40 @@ class LaunchOptionsTest(unittest.TestCase):
     def rendered(self, p):
         return [call.kwargs['text'] for call in p.canvas.create_text.call_args_list]
 
+    def test_update_toggle_persists_only_on_play(self):
+        def tools(env=None):
+            p = self.access_panel(env)
+            p.key('Prior')
+            p.key('Up')
+            p.key('Up')
+            self.assertEqual(p.pages[p.page][p.focus][0], 'check_updates')
+            return p
+
+        p = tools()
+        self.assertEqual(p.values['check_updates'], '1')
+        p.key('Left')
+        p.cancel()
+        self.assertFalse(self.ini.exists())
+        p = tools()
+        p.key('Right')
+        p.values['safe'] = '1'
+        p.play()
+        self.assertFalse(self.ini.exists())
+        self.ini.write_text('preserve=42\n')
+        p = tools()
+        p.key('Return')
+        p.play()
+        self.assertEqual(graphics.read_ini(self.ini)['preserve'], '42')
+        self.assertEqual(tools().values['check_updates'], '0')
+        p = tools()
+        p.key('Right')
+        p.play()
+        p = tools({'VW_UPDATES': '0'})
+        self.assertEqual(p.locked['check_updates'], ('VW_UPDATES', 'Off'))
+        p.key('Left')
+        p.play()
+        self.assertEqual(graphics.read_ini(self.ini)['check_updates'], '1')
+
     def test_diagnostics_focus_and_export(self):
         p = self.access_panel()
         p.command = ['launcher']

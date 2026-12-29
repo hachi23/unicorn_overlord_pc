@@ -258,12 +258,5 @@ def replace_appimage(new, appimage, *, launch=None):
 
 def setting_enabled(vw_ini):
     """check_updates= in vw.ini (default on); VW_UPDATES=0 turns the check off."""
-    if os.environ.get('VW_UPDATES', '1') == '0':
-        return False
-    try:
-        for line in Path(vw_ini).read_text(encoding='utf-8').splitlines():
-            if line.startswith('check_updates='):
-                return line.split('=', 1)[1].strip() != '0'
-    except OSError:
-        pass
-    return True
+    from graphics_options import read_ini
+    return os.environ.get('VW_UPDATES') != '0' and read_ini(vw_ini).get('check_updates') != '0'

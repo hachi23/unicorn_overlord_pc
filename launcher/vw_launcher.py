@@ -20,7 +20,8 @@ installation:
     data/               vw.ini, launcher.json, game/ (the installed dump), user/ (saves, caches),
                         out/ (generated), logs/
 
-Arguments: --play uses saved settings without opening launch options. --choose-game asks for the game folder again; --after PID first waits for that
+Arguments: --skip-update-check bypasses the network check for this launch only.
+--play uses saved settings without opening launch options. --choose-game asks for the game folder again; --after PID first waits for that
 process to end (the in-game "Change game folder" restart); --export-diagnostics only saves a
 diagnostics ZIP of the newest run (works while the game is still running); --export-text
 [FOLDER] writes the game's text as a translation mod to edit (docs/MODS.md); --mods opens the GUI
@@ -1259,7 +1260,8 @@ def main(key):
             settings.update(text_language='auto')
         settings['english_mode'] = 1
         save_settings(data, settings)
-    check_for_update(game_info, data, settings)
+    if '--skip-update-check' not in args:
+        check_for_update(game_info, data, settings)
     # The panel writes the same settings that run.py reads before starting the game.
     safe = '--safe-mode' in args
     failure_count = data / 'out' / 'failed-launches'

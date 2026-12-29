@@ -86,6 +86,28 @@ class PortableSettings(unittest.TestCase):
         self.assertEqual(result.exception.code, 23)
         self.assertEqual(list(self.program.iterdir()), [app])
 
+    def test_skip_update_check_is_one_launch_only(self):
+        import updates
+        self.data.mkdir(parents=True)
+        settings = {'english_mode': 1, 'game_dir': str(self.data / 'game'), 'skipped_update': 'v1.2.3'}
+        ini = self.data / 'vw.ini'
+        ini.write_text('check_updates=1\n')
+        with mock.patch.dict(os.environ, VW_UPDATES='1', APPIMAGE=str(self.program / 'game.AppImage')), \
+                mock.patch.object(vw_launcher, 'data_dir', return_value=self.data), \
+                mock.patch.object(vw_launcher, 'load_settings', return_value=settings), \
+                mock.patch.object(vw_launcher, 'check_game', return_value=(True, '')), \
+                mock.patch.object(vw_launcher, 'end_leftover_game'), \
+                mock.patch.object(vw_launcher, 'run_role', return_value=0), \
+                mock.patch.object(updates, 'fetch_releases', return_value=[]) as fetch:
+            for args, calls in [(['--play', '--skip-update-check'], 0), (['--play'], 1)]:
+                with mock.patch.object(sys, 'argv', ['launcher', *args]), self.assertRaises(SystemExit) as result:
+                    vw_launcher.main('unicorn')
+                self.assertEqual(result.exception.code, 0)
+                self.assertEqual(fetch.call_count, calls)
+                self.assertNotIn('--skip-update-check', os.environ['VW_START_COMMAND'])
+        self.assertEqual(ini.read_text(), 'check_updates=1\n')
+        self.assertEqual(settings['skipped_update'], 'v1.2.3')
+
     def written(self):
         return json.loads((self.data / 'launcher.json').read_text(encoding='utf-8'))
 

@@ -93,6 +93,9 @@ def exercise(root, panel, shim, current, target, *, first=False, cancel=False):
                 press(12, 'Down Diagnostics', lambda: panel.focus == 2 and 'Log size: 5 B' in panel.message)
                 require('System summary: Available' in panel.message, 'Missing diagnostics summary')
                 press(1, 'B leave Diagnostics', lambda: panel.focus == -1 and not panel.message)
+                press(11, 'Up to update checks', lambda: panel.focus == 7)
+                require(panel.values['check_updates'] == '1', 'Update checks should default on')
+                press(13, 'Disable updates', lambda: panel.values['check_updates'] == '0')
         if first:
             press(14, 'Right mono', lambda: panel.values['mono_audio'] == '1')
         press(12, 'Down language', lambda: panel.focus == 1)
@@ -261,7 +264,7 @@ def worker():
             saved = ini.read_bytes()
             values = dict(line.split('=', 1) for line in saved.decode().splitlines()
                           if '=' in line and not line.startswith('#'))
-            require(dict(mono_audio='1', text_language=target, smoke_keep='42').items()
+            require(dict(mono_audio='1', text_language=target, smoke_keep='42', check_updates='0').items()
                     <= values.items(), f'Expected {target}, got {values}')
         panel = Panel(root, 'Smoke', home / 'game', data, [])
         exercise(root, panel, shim, languages[-1], languages[1], cancel=True)
