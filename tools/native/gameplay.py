@@ -12,6 +12,8 @@ import time
 from PIL import Image, ImageChops, ImageStat
 
 from scripts.prepare import sfo
+from scripts.graphics_options import ASPECT_RATIOS, render_size
+from tools.native.framing import center_box, extension_evidence
 from tools.native.headless import Game, RESOLUTIONS
 
 
@@ -64,7 +66,7 @@ REGIONS = {
     'ordered': (208, 10, 303, 34),
     'preview': (194, 215, 308, 258),
     'combat': (3, 6, 58, 70),
-    'win': (215, 208, 292, 240),
+    'win': (223, 214, 287, 235),
     'return': (208, 10, 303, 34),
     'system': (8, 76, 111, 161),
     'exit': (13, 150, 110, 167),
@@ -101,17 +103,19 @@ def checkpoint(game, artifacts, name, reference, timeout, label=None, paused=Non
     try:
         while time.monotonic() < end:
             frame = game.frame(timeout=end - time.monotonic())
-            if matches_scene(name, frame, reference, paused):
+            box = center_box(*frame.size)
+            view = frame if box == (0, 0, *frame.size) else frame.crop(box)
+            if matches_scene(name, view, reference, paused):
                 consecutive += 1
                 if consecutive == 2 and time.monotonic() < end:
                     frame.save(artifacts / f'{label}.png')
                     print(f'Passed {label}', flush=True)
-                    return
+                    return frame.size
             else:
                 consecutive = 0
                 # Stop skipping once the logo appears, even while the prompt blinks.
                 if name == 'start' and time.monotonic() >= skip_at:
-                    if not matches(frame, reference, (108, 26, 400, 105), 25):
+                    if not matches(view, reference, (108, 26, 400, 105), 25):
                         game.press('cross')
                     skip_at = time.monotonic() + 3
             time.sleep(min(.25, game.remaining(), max(0, end - time.monotonic())))
@@ -123,12 +127,36 @@ def checkpoint(game, artifacts, name, reference, timeout, label=None, paused=Non
     raise TimeoutError(f'Did not reach {name}')
 
 
-def load_references(fixtures):
+def map_reference(base, directory, aspect, name):
+    """Only replace the map landmark with a reviewed aspect-specific crop."""
+    regions = {'move': REGIONS['move'], 'paused': (325, 126, 385, 156), 'return': (208, 97, 336, 162)}
+    if aspect == '16:9' or name not in regions:
+        return base
+    path = directory / aspect.replace(':', 'x') / f'{name}.png'
+    if not path.exists():
+        return base
+    w, h = render_size('720p', aspect)
+    with Image.open(path) as source:
+        if abs(source.width - source.height * w / h) > 3:
+            raise ValueError(f'Incorrect reference aspect for {path}')
+        center = source.crop(center_box(*source.size)).convert('RGB')
+    scaled = center.resize(base.size, Image.Resampling.BILINEAR)
+    result = base.copy()
+    box = regions[name]
+    result.paste(scaled.crop(box), box)
+    return result
+
+
+def load_references(fixtures, aspect='16:9', overrides=None):
     refs = {}
     seen = set()
     for name in REGIONS:
         with Image.open(fixtures / 'references' / f'{name}.png') as source:
             image = source.convert('RGB').resize((512, 288), Image.Resampling.BILINEAR)
+        base = image
+        image = map_reference(base, fixtures / 'references', aspect, name)
+        if overrides is not None and image is not base:
+            overrides.append(name)
         signature = image.tobytes()
         if signature in seen:
             raise ValueError(f'Duplicate reference frame at {name}')
@@ -161,13 +189,20 @@ def native_checkpoint(session, artifacts, name, label, reference, expected, atte
         except ValueError as exc:
             entry['result'] = str(exc)
             raise
-        scaled = image.resize((512, 288), Image.Resampling.BILINEAR)
+        entry['center_box'] = center_box(*image.size)
+        scaled = image.crop(entry['center_box']).resize((512, 288), Image.Resampling.BILINEAR)
         diff = ImageChops.difference(scaled, reference)
         entry['mean_rgb_error'] = [round(x, 2) for x in ImageStat.Stat(diff).mean]
         entry['landmark_error'] = [round(x, 2) for x in ImageStat.Stat(diff.crop(REGIONS[name])).mean]
         if name == 'paused':
             entry['target_error'] = [round(x, 2) for x in ImageStat.Stat(diff.crop((325, 126, 385, 156))).mean]
         matched = matches_scene(name, scaled, reference)
+        if matched and name == 'paused':
+            entry['extensions'] = extension_evidence(image)
+            for side, metrics in entry['extensions'].items():
+                if not metrics['detailed']:
+                    entry['result'] = f'Undetailed {side} extension'
+                    raise ValueError(entry['result'])
         if time.monotonic() >= deadline:
             entry['result'] = 'deadline'
             raise TimeoutError(f'Native frame deadline at {label}')
@@ -192,18 +227,22 @@ def record_outcome(session, report, record):
         record()
 
 
-def battle(game, fixtures, artifacts, timeout, resolution='720p'):
+def battle(game, fixtures, artifacts, timeout, resolution='720p', aspect='16:9'):
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError('Timeout must be finite and positive')
-    refs = load_references(fixtures)
+    overrides = []
+    refs = load_references(fixtures, aspect, overrides)
     metadata = sfo((game / 'sce_sys/param.sfo').read_bytes())
     if (metadata.get('TITLE_ID'), metadata.get('APP_VER')) != ('CUSA36381', '01.04'):
         raise ValueError('This route requires CUSA36381 v01.04')
     started = time.monotonic()
-    expected = RESOLUTIONS[resolution]
-    with Game(game, fixtures, artifacts, timeout, resolution=resolution) as session:
+    if aspect not in ASPECT_RATIOS:
+        raise ValueError(f'Unsupported aspect ratio {aspect}')
+    expected = render_size(resolution, aspect)
+    with Game(game, fixtures, artifacts, timeout, resolution=resolution, aspect=aspect) as session:
         report = {'completed': False, 'checkpoints': {}, 'resolution': resolution,
-                  'native_captures': {}}
+                  'reference_overrides': overrides, 'presenter_sizes': {},
+                  'aspect': aspect, 'expected_size': expected, 'native_captures': {}}
 
         def record():
             report['duration_seconds'] = round(time.monotonic() - started, 2)
@@ -213,7 +252,8 @@ def battle(game, fixtures, artifacts, timeout, resolution='720p'):
             label = label or name
             report['waiting_for'] = label
             record()
-            checkpoint(session, artifacts, name, refs[name], seconds, label, refs['paused'])
+            report['presenter_sizes'][label] = checkpoint(
+                session, artifacts, name, refs[name], seconds, label, refs['paused'])
             report['checkpoints'][label] = round(time.monotonic() - started, 2)
 
             if label in ('paused', 'stage-after-win'):
@@ -288,6 +328,7 @@ if __name__ == '__main__':
     parser.add_argument('artifacts', type=Path)
     parser.add_argument('--resolution', choices=RESOLUTIONS, default='720p',
                         help='Render preset. Use native for 1920x1080.')
+    parser.add_argument('--aspect', choices=ASPECT_RATIOS, default='16:9')
     parser.add_argument('--timeout', type=float, default=240)
     args = parser.parse_args()
     battle(**vars(args))

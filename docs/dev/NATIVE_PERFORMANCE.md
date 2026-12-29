@@ -329,4 +329,18 @@ Each run yielded three resource samples, one every 600 frames. These are observe
 
 The pause banner animates. The first native captures missed its reference, so the test retains rejected images and checks fresh frames with the original threshold. A timed movement order can land about 12 pixels away from the reference at 512×288. The route allows that horizontal displacement only for the destination beacon. A battle forecast, combat and victory must still follow.
 
-1440p remains experimental. These checks leave moving-camera blur, other GPUs, alternate aspect ratios and sustained performance open.
+1440p remains experimental. These checks leave moving-camera blur, other GPUs and sustained performance open.
+
+### Aspect ratio checks
+
+The [aspect replay](../../tools/native/README.md#aspect-ratio-checks) uses the same battle and 720p preset. The virtual display widens for ultrawide runs to preserve HUD detail. The 16:10 projection shifts the enemy, Move prompt and post-battle formation, so the replay uses separately reviewed local crops for those landmarks. The victory check compares the WIN lettering to avoid animated scenery around it.
+
+All three runs passed 15 checkpoints, matched both native captures against VideoOut and exited through the stage menu. The original save files remained unchanged.
+
+| Aspect | Presenter | Native before and after combat |
+| --- | --- | --- |
+| 16:10 | 1036×647 | 1280×800 |
+| 21:9 | 1535×648 | 1706×720 |
+| 32:9 | 2304×648 | 2560×720 |
+
+Inspect the full frames even when the automated checks pass. At 32:9 the map has dark diagonal bands in both upper corners and parts of the combat background are black near the edges. Both sides still contain enough detailed scenery to pass the extension check. Physical ultrawide displays remain unverified.

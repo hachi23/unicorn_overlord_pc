@@ -11,6 +11,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from scripts.graphics_options import ASPECT_RATIOS
 from tools.native import headless
 
 
@@ -35,6 +36,7 @@ class HeadlessTests(unittest.TestCase):
             self.assertNotIn('VK_ICD_FILENAMES', env)
             if command[0] == 'dbus-run-session':
                 self.assertIn('kwin_wayland', command)
+                self.display_width = int(command[command.index('--width') + 1])
                 program = """import os, time
 from pathlib import Path
 (Path(os.environ["XDG_RUNTIME_DIR"]) / "uo-display").touch()
@@ -107,6 +109,18 @@ print('Window closed by user')"""
         self.assertIn('combo', (self.artifacts / 'game.log').read_text())
         self.assertTrue((self.artifacts / 'kwin.log').exists())
         self.assertTrue(all(p.poll() is not None for p in self.children))
+
+    def test_aspect_ratios(self):
+        for aspect in ASPECT_RATIOS:
+            options = {} if aspect == '16:9' else dict(aspect=aspect)
+            with self.subTest(aspect=aspect), headless.Game(
+                    self.root, None, self.root / aspect, 3, 'native', **options):
+                lines = (Path(self.env['VW_DATA_DIR']) / 'vw.ini').read_text().splitlines()
+                self.assertIn(f'aspect_ratio={aspect}', lines)
+                self.assertEqual(self.display_width, {'21:9': 1706, '32:9': 2560}.get(aspect, 1280))
+                self.assertIn('render_resolution=native', lines)
+        with self.assertRaises(ValueError):
+            headless.Game(self.root, None, self.artifacts, 3, aspect='4:3')
 
     def test_render_resolutions(self):
         self.assertEqual(headless.RESOLUTIONS, {

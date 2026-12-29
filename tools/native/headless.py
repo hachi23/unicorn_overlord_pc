@@ -12,6 +12,8 @@ import sys
 import tempfile
 import time
 
+from scripts.graphics_options import ASPECT_RATIOS, render_size
+
 
 RESOLUTIONS = {
     '720p': (1280, 720),
@@ -55,9 +57,12 @@ def _copy_saves(user, destination):
 
 class Game:
     def __init__(self, game: Path, user: Path | None, artifacts: Path, timeout: float,
-                 resolution: str = '720p'):
+                 resolution: str = '720p', aspect: str = '16:9'):
         if resolution not in RESOLUTIONS:
             raise ValueError(f'Unknown render resolution: {resolution}')
+        if aspect not in ASPECT_RATIOS:
+            raise ValueError(f'Unknown aspect ratio: {aspect}')
+        self.aspect = aspect
         self.resolution = resolution
         self.game = game.resolve()
         self.user = user
@@ -82,7 +87,8 @@ class Game:
             user = data / 'user'
             _copy_saves(self.user, user)
             (data / 'vw.ini').write_text(
-                f'display_mode=windowed\nrender_resolution={self.resolution}\nvsync=0\nfps_limit=30\n')
+                f'display_mode=windowed\nrender_resolution={self.resolution}\n'
+                f'aspect_ratio={self.aspect}\nvsync=0\nfps_limit=30\n')
             self.pad = root / 'pad'
             self.pad.touch()
             self.trigger = root / 'trigger'
@@ -101,9 +107,10 @@ class Game:
                 return process
 
             display = 'uo-display'
+            width, _ = render_size('720p', self.aspect)
             self.kwin = launch([
                 'dbus-run-session', '--', 'kwin_wayland', '--virtual', '--no-lockscreen',
-                '--width', '1280', '--height', '720', '--socket', display,
+                '--width', str(width), '--height', '720', '--socket', display,
             ], base, 'kwin.log')
             while not (runtime / display).is_socket():
                 self._check_kwin()

@@ -30,6 +30,16 @@ At the initial pause and the first stage menu after victory, the test checks the
 
 The report lists elapsed seconds, mean absolute RGB differences in 8-bit channel values and sampled renderer memory counters. Only the landmark comparisons determine scene acceptance. Whole-frame differences include animation and are diagnostic. The counts are snapshots every 600 frames, so a reported maximum may miss short peaks. Check `telemetry_present` before interpreting measurements. A passing run confirms the two output sizes and the tested route. It cannot rule out dynamic blur, upscaling or defects away from the tested landmarks. Capture stalls affect timing. Use the separate timing procedure below for performance work.
 
+### Aspect ratio checks
+
+Add `--aspect 16:10`, `--aspect 21:9` or `--aspect 32:9` to the replay command. The default is `16:9`. At 720p the additional modes request 1280×800, 1706×720 and 2560×720 respectively. The port interprets 21:9 as 64:27 and rounds to an even width.
+
+Presenter and native screenshots keep the entire image. The test compares the centered 16:9 region with the baseline and reports its native pixel coordinates in `center_box`. At the first pause, `extensions` reports the additional rows or columns on each side separately. A solid bar, a repeated edge or an exact two- to four-pixel stripe pattern fails the check. Inspect the full captures for distorted scenery, missing effects and misplaced UI. Pixel variation alone cannot establish that the extra area is correct.
+
+Keep the shared reference images at 16:9. When a verified aspect shifts a unit or its Move prompt, place a separately reviewed full frame under `references/16x10/` as `paused.png`, `move.png` or `return.png` in the local fixtures. Use `21x9` or `32x9` for those modes. Only the unit or Move prompt region is taken from this frame. Other menus and the pause banner still use the common baseline. Check that the same save, camera, selected unit and outcome are visible before adding an image.
+
+The virtual display stays 720 pixels tall and widens for ultrawide runs so the central HUD remains legible. Check `presenter_sizes` and `reference_overrides` in `report.json` for the actual window sizes and the local references used.
+
 ### Reproducing this route
 
 Use a local copy of the early battle autosave with the objective **Defeat Hodrick**. The game must continue from slot 0, paused on Alain's unit, with the first enemy immediately to the right. The route assumes that two short pushes to the right on the left stick target that enemy and that the encounter ends in victory. Different saves need separate routes.

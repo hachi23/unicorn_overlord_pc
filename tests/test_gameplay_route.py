@@ -172,3 +172,86 @@ class GameplayTest(unittest.TestCase):
                 return True
             with patch('tools.native.gameplay.matches_scene', late_match), self.assertRaises(TimeoutError):
                 native_checkpoint(game, Path(tmp), 'stage', 'stage-after-win', image, image.size, [])
+
+    def test_wide_stage_preserves_uncropped_capture_and_compares_center(self):
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import Mock
+        from PIL import Image
+        from tools.native.gameplay import native_checkpoint
+
+        stage = Image.new('RGB', (512, 288), 'navy')
+        stage.paste('gold', (14, 80, 90, 100))
+        wide = Image.new('RGB', (1024, 288), 'gray')
+        wide.paste(stage, (256, 0))
+        game = Mock()
+        game.remaining.return_value = 30
+        game.native_frame.return_value = wide
+        game.log.return_value = 'VideoOut: 3 display buffers 1024x288, format 80002200'
+        attempts = []
+        with tempfile.TemporaryDirectory() as tmp:
+            size = native_checkpoint(game, Path(tmp), 'stage', 'stage-after-win', stage, wide.size, attempts)
+            self.assertEqual(size, wide.size)
+            self.assertEqual(attempts[0]['center_box'], (256, 0, 768, 288))
+            with Image.open(Path(tmp) / attempts[0]['file']) as saved:
+                self.assertEqual(saved.size, wide.size)
+
+    def test_paused_blank_extension_fails_even_if_center_matches(self):
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import Mock
+        from PIL import Image
+        from tools.native.gameplay import native_checkpoint
+
+        paused = Image.new('RGB', (512, 288), 'navy')
+        paused.paste('gold', (220, 14, 280, 26))
+        paused.paste('red', (340, 128, 357, 150))
+        tall = Image.new('RGB', (512, 320), 'black')
+        tall.paste(paused, (0, 16))
+        game = Mock()
+        game.remaining.return_value = 30
+        game.log.return_value = 'VideoOut: 3 display buffers 512x320, format 80002200'
+        game.native_frame.return_value = tall
+        attempts = []
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(ValueError, 'extension'):
+            native_checkpoint(game, Path(tmp), 'paused', 'paused', paused, tall.size, attempts)
+        self.assertFalse(attempts[0]['extensions']['top']['detailed'])
+
+    def test_tall_map_reference_changes_unit_only(self):
+        from pathlib import Path
+        import tempfile
+        from PIL import Image
+        from tools.native.gameplay import map_reference
+
+        base = Image.new('RGB', (512, 288), 'navy')
+        tall = Image.new('RGB', (512, 320), 'black')
+        tall.paste('orange', (330, 144, 346, 166))
+        with tempfile.TemporaryDirectory() as tmp:
+            refs = Path(tmp)
+            (refs / '16x10').mkdir()
+            tall.save(refs / '16x10' / 'paused.png')
+            actual = map_reference(base, refs, '16:10', 'paused')
+            tall.paste('white', (290, 140, 300, 150))
+            tall.save(refs / '16x10' / 'move.png')
+            move = map_reference(base, refs, '16:10', 'move')
+            self.assertEqual(move.getpixel((294, 129)), (255, 255, 255))
+            self.assertEqual(actual.getpixel((333, 128)), (255, 165, 0))
+            self.assertEqual(actual.getpixel((235, 16)), (0, 0, 128))
+            self.assertEqual(map_reference(base, refs, '16:9', 'paused'), base)
+            self.assertEqual(map_reference(base, refs, '16:10', 'stage'), base)
+            base.save(refs / '16x10' / 'paused.png')
+            with self.assertRaisesRegex(ValueError, 'aspect'):
+                map_reference(base, refs, '16:10', 'paused')
+
+    def test_win_requires_lettering_but_ignores_surrounding_scenery(self):
+        from PIL import Image
+        from tools.native.gameplay import matches_scene
+
+        reference = Image.new('RGB', (512, 288), 'black')
+        frame = Image.new('RGB', reference.size, 'white')
+        label = Image.new('RGB', (64, 21), 'black')
+        label.paste('gold', (10, 2, 54, 19))
+        reference.paste(label, (223, 214))
+        self.assertFalse(matches_scene('win', frame, reference))
+        frame.paste(label, (223, 214))
+        self.assertTrue(matches_scene('win', frame, reference))

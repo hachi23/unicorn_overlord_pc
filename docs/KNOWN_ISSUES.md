@@ -88,10 +88,10 @@ Measured on the test system above, 1080p, with the renderer of v1.6.0 (`VW_VSYNC
   dialogue with a Brazilian Portuguese Switch translation. Long menu texts can run past their
   box, and the start-up warning does. French, German, Italian and Spanish Switch files are
   untested. Please report with the **Translation report** issue template.
-- **Ultrawide (21:9, 32:9) is experimental.** It was made on a 16:9 screen and checked there
-  with black bars; nobody has tried it on an ultrawide monitor yet. Menus and text stay 16:9 in
-  the middle. Please report how it looks with the **Ultrawide report** issue template (README,
-  Ultrawide).
+- **Ultrawide (21:9, 32:9) is experimental.** On a virtual 32:9 display, the Defeat Hodrick
+  map showed dark diagonal bands in the upper corners and combat showed black areas near
+  the edges. Try 21:9 if you see this. Menus and text stay centered at 16:9. Please include
+  your monitor resolution and a full screenshot in the **Ultrawide report** issue template.
 - A render resolution change applies after a restart: the Insert menu has **Apply and
   restart**; in the game's Options screen it takes effect the next time the game starts.
 - Every render resolution other than 1080p uses the game's own PS4 Pro mode at that size.
