@@ -20,12 +20,20 @@ MAX_ROWS = 1_000_000
 MAX_CELLS = 12_000_000
 
 
-def decrypt(table):
+def _check_cancel(cancelled):
+    if cancelled and cancelled():
+        from concurrent.futures import CancelledError
+        raise CancelledError
+
+
+def decrypt(table, *, cancelled=None):
     """A table as stored: plain, or XOR-masked (the PS4 archives)."""
     if table[:4] == b'@UTF':
         return table
     out, mask = bytearray(table), 0x655f
     for i in range(len(out)):
+        if cancelled and i % 65536 == 0:
+            _check_cancel(cancelled)
         out[i] ^= mask & 0xff
         mask = (mask * 0x4115) & 0xffffffff
     return bytes(out)
@@ -35,7 +43,7 @@ def read_table(table, *, single_row=False, cancelled=None):
     """The rows of an @UTF table, as dicts."""
     if not 32 <= len(table) <= MAX_TABLE_BYTES:
         raise ValueError('invalid CRI table length')
-    table = decrypt(table)
+    table = decrypt(table, cancelled=cancelled)
     if table[:4] != b'@UTF':
         raise ValueError('not a CRI table')
     size, rows_at, strings_at, data_at, _, ncols, row_length, nrows = struct.unpack('>IIIIIHHI', table[4:32])
@@ -99,9 +107,8 @@ def read_table(table, *, single_row=False, cancelled=None):
         raise ValueError('short CRI row')
     rows = []
     for r in range(nrows):
-        if cancelled and r % 256 == 0 and cancelled():
-            from concurrent.futures import CancelledError
-            raise CancelledError
+        if r % 256 == 0:
+            _check_cancel(cancelled)
         at, row = rows_at + r * row_length, {}
         for name, kind, field in columns:
             row[name] = field if kind is None else value(kind, at + field)
@@ -160,7 +167,7 @@ class Archive:
                 return table
 
             packet = section(0, b'CPK ', size)
-            header = read_table(packet, single_row=True)[0]
+            header = read_table(packet, single_row=True, cancelled=cancelled)[0]
             offset, extent = header.get('TocOffset'), header.get('TocSize')
             if not offset:
                 raise ValueError(f'{self.path.name}: no file names (an ID-only CPK)')
@@ -175,7 +182,9 @@ class Archive:
         base = min(offset, content or offset)
         self.files = {}
         remaining = MAX_TABLE_BYTES
-        for row in read_table(toc, cancelled=cancelled):
+        for index, row in enumerate(read_table(toc, cancelled=cancelled)):
+            if index % 256 == 0:
+                _check_cancel(cancelled)
             folder, file = row.get('DirName', ''), row.get('FileName')
             fields = row.get('FileOffset'), row.get('FileSize'), row.get('ExtractSize')
             if (not isinstance(folder, str) or not isinstance(file, str)

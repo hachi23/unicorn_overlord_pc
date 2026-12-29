@@ -49,6 +49,11 @@ class MetadataTest(unittest.TestCase):
             cpk.read_table(table, cancelled=lambda: True)
         self.assertEqual(len(cpk.read_table(table)), 3000)
 
+    def test_cancel_while_reading_masked_metadata(self):
+        from concurrent.futures import CancelledError
+        with self.assertRaises(CancelledError):
+            cpk.read_table(bytes(131072), cancelled=lambda: True)
+
     def test_table_bounds(self):
         table = cpk.write_table('T', [('x', 4)], [{'x': 1}])
         for bad in (table[:20], table[:-1], changed(table, 8, '>I', 23),
