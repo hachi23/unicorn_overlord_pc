@@ -12,6 +12,7 @@ void runtime_restart_with(const char *name) { (void)name; abort(); }
 #include <pthread.h>
 #include <stdatomic.h>
 #include <time.h>
+#include <sys/time.h>
 #ifndef _WIN32
 #include <errno.h>
 #include <sys/mman.h>
@@ -209,12 +210,25 @@ static void wall_time(void) {
     GetTime get=GET(GetTime,"n88vx3C5nW8#libkernel");
     struct { int64_t value[2]; uint64_t canary; } t={{0,0},0xabcdef};
     struct { int32_t value[2]; uint32_t canary; } z={{0,0},0x123456};
-    time_t before=time(NULL);
-    assert(get(t.value,z.value)==0);
-    time_t after=time(NULL);
-    assert(t.value[0]>=before && t.value[0]<=after);
-    assert(t.value[1]>=0 && t.value[1]<1000000);
-    assert(t.canary==0xabcdef && z.canary==0x123456);
+    /* time() can still report the previous second at a gettimeofday boundary. */
+    for (int attempt=0;;++attempt) {
+        struct timeval before, after;
+        assert(gettimeofday(&before,NULL)==0);
+        assert(get(t.value,z.value)==0);
+        assert(gettimeofday(&after,NULL)==0);
+        assert(t.value[1]>=0 && t.value[1]<1000000);
+        assert(t.canary==0xabcdef && z.canary==0x123456);
+        if (after.tv_sec<before.tv_sec ||
+            (after.tv_sec==before.tv_sec && after.tv_usec<before.tv_usec)) {
+            assert(attempt==0 && "host clock moved backwards twice");
+            continue;
+        }
+        assert(t.value[0]>before.tv_sec ||
+               (t.value[0]==before.tv_sec && t.value[1]>=before.tv_usec));
+        assert(t.value[0]<after.tv_sec ||
+               (t.value[0]==after.tv_sec && t.value[1]<=after.tv_usec));
+        break;
+    }
     assert(get(NULL,NULL)==0 && get(NULL,z.value)==0);
     assert(!runtime_resolve("n88vx3C5nW8#libc",0));
 }
