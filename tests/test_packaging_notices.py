@@ -18,6 +18,21 @@ with patch.dict(sys.modules, {'notices': notices}):
     package_spec.loader.exec_module(package)
 
 
+class LauncherPackageTests(unittest.TestCase):
+    def test_windows_package_includes_pinned_controller_library(self):
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            dll = out / 'deps/launcher/SDL3.dll'
+            dll.parent.mkdir(parents=True)
+            dll.write_bytes(b'pinned')
+            with patch.object(package, 'OUT', out), patch.object(package, 'WINDOWS', True), \
+                    patch.object(package, 'add_executable', side_effect=lambda _, folder, symbols: folder.mkdir()), \
+                    patch.dict(package.os.environ, {'VW_SHADPS4_OUT': ''}), \
+                    patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, stdout='')):
+                folder = package.collect_binaries()
+            self.assertEqual((folder / 'SDL3.dll').read_bytes(), b'pinned')
+
+
 class NoticeTests(unittest.TestCase):
     def test_tcl_windows_fallback_and_unknown_series(self):
         with tempfile.TemporaryDirectory() as temp:

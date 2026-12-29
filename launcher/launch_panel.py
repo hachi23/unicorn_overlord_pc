@@ -197,7 +197,7 @@ class Pad:
         self.last = set()
         self.scan = self.repeat = 0
         name = 'SDL3.dll' if os.name == 'nt' else 'libSDL3.so.0'
-        if getattr(sys, 'frozen', False) and os.name != 'nt':
+        if getattr(sys, 'frozen', False):
             name = str(Path(sys._MEIPASS) / 'runtime' / 'bin' / name)
         self.lib = ct.CDLL(name)
         ptr, num, flag = ct.c_void_p, ct.c_int, ct.c_bool

@@ -109,6 +109,17 @@ def freeze(python, key, game, binaries):
     return OUT / 'pyi-dist' / game['title']  # the folder: the program and _internal/
 
 
+def copy_windows_dependencies(probe, folder):
+    # ldd lists DLLs with their MSYS2 paths; system DLLs are not copied.
+    listing = subprocess.run(['ldd', str(probe)], capture_output=True, text=True, check=True).stdout
+    for line in listing.splitlines():
+        parts = line.split('=>')
+        if len(parts) == 2 and '/clang64/bin/' in parts[1]:
+            dll = parts[1].split('(')[0].strip()
+            shutil.copy2(subprocess.run(['cygpath', '-w', dll], capture_output=True, text=True,
+                                        check=True).stdout.strip(), folder)
+
+
 def add_executable(built, folder, symbols):
     """Copies vwport (Windows: with the CLANG64 DLLs it still loads, if any) from a build's out/
     into folder, stripped, its debug symbols kept in symbols/."""
@@ -116,14 +127,7 @@ def add_executable(built, folder, symbols):
     if WINDOWS:
         probe = built / 'vwport.exe'
         shutil.copy2(probe, folder)
-        # ldd lists DLLs with their MSYS2 paths; system DLLs are not copied.
-        listing = subprocess.run(['ldd', str(probe)], capture_output=True, text=True, check=True).stdout
-        for line in listing.splitlines():
-            parts = line.split('=>')
-            if len(parts) == 2 and '/clang64/bin/' in parts[1]:
-                dll = parts[1].split('(')[0].strip()
-                shutil.copy2(subprocess.run(['cygpath', '-w', dll], capture_output=True, text=True,
-                                            check=True).stdout.strip(), folder)
+        copy_windows_dependencies(probe, folder)
     else:
         shutil.copy2(built / 'static' / 'vwport', folder)
     binary = folder / ('vwport.exe' if WINDOWS else 'vwport')
@@ -147,8 +151,10 @@ def collect_binaries():
     if symbols.exists():
         shutil.rmtree(symbols)
     add_executable(OUT, folder, symbols)
-    if not WINDOWS:
-        shutil.copy2(OUT / 'deps/launcher/libSDL3.so.0', folder)
+    pad = OUT / 'deps/launcher' / ('SDL3.dll' if WINDOWS else 'libSDL3.so.0')
+    shutil.copy2(pad, folder)
+    if WINDOWS:
+        copy_windows_dependencies(pad, folder)
     shadps4 = os.environ.get('VW_SHADPS4_OUT')
     if shadps4:
         add_executable(Path(shadps4), folder / 'shadps4', symbols / 'shadps4')
