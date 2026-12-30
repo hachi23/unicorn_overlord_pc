@@ -184,6 +184,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.left_stick_curve = std::clamp(i, -100, 100);
     } else if (key == "right_stick_curve") {
         v.right_stick_curve = std::clamp(i, -100, 100);
+    } else if (key == "fast_forward_toggle") {
+        v.fast_forward_toggle = i != 0;
     } else if (key == "vibration_enabled") {
         v.vibration_enabled = i != 0;
     } else if (key == "map_mouse_speed") {
@@ -306,6 +308,7 @@ void Load() {
         const char* value = std::getenv(key);
         return value && !std::strcmp(value, "1");
     };
+    v.fast_forward_toggle = false;
     v.deck = enabled("VW_DECK");
     if (v.deck) {
         v.render_resolution = VwGraphics::ParseResolution("720p");
@@ -334,6 +337,7 @@ void Load() {
     }
     // Environment overrides (scripts, A/B tests).
     const std::pair<const char*, const char*> env_keys[] = {
+        {"VW_FAST_FORWARD_TOGGLE", "fast_forward_toggle"},
         {"VW_FSR1", "fsr1"}, {"VW_ANIME4K", "anime4k"}, {"VW_RCAS", "rcas"},
         {"VW_STICK_DEAD_ZONE", "stick_dead_zone"}, {"VW_VSYNC", "vsync"},
         {"VW_ASPECT_RATIO", "aspect_ratio"},
@@ -418,6 +422,7 @@ void Save() {
                      .data(),
                  int(v.restart_unconfirmed.load()), v.stick_dead_zone.load());
     std::fprintf(file, "vibration_enabled=%d\nmenu_feedback=%d\n", int(v.vibration_enabled.load()), v.menu_feedback.load());
+    std::fprintf(file, "fast_forward_toggle=%d\n", int(v.fast_forward_toggle.load()));
     std::fprintf(file, "map_mouse_speed=%d\n", v.map_mouse_speed.load());
     std::fprintf(file, "right_stick_dead_zone=%d\nleft_stick_curve=%d\nright_stick_curve=%d\ntrigger_threshold=%d\n",
                  v.right_stick_dead_zone.load(), v.left_stick_curve.load(), v.right_stick_curve.load(),
@@ -564,6 +569,10 @@ void SyncBattleTimer() {
 
 extern "C" int vwgpu_map_mouse_speed(void) {
     return VwSettings::Get().map_mouse_speed.load();
+}
+
+extern "C" int vwgpu_fast_forward_toggle(void) {
+    return VwSettings::Get().fast_forward_toggle.load();
 }
 
 extern "C" int vwgpu_vibration_enabled(void) {

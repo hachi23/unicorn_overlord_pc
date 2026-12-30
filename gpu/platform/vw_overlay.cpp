@@ -537,6 +537,10 @@ void ControlsTab() {
         }
     }
     const auto revision = vwgpu_pad_revision();
+    if (!binding_keyboard && binding_revision != revision) binding_button = -1;
+    Checkbox("Toggle fast-forward (R2)", VwSettings::Get().fast_forward_toggle);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Press R2 once to hold it, then again to release it. Applies to all R2 bindings.");
     auto& tuning = profile.tuning;
     bool edited = false;
     ImGui::PushID(profile.guid.c_str());

@@ -25,6 +25,7 @@ static std::string Read(const char* path) {
 }
 
 int main() {
+    _putenv_s("VW_FAST_FORWARD_TOGGLE", "");
     assert(G::ParseDisplayMode("borderless") == G::Borderless && G::ParseDisplayMode("bogus") == G::Windowed);
     assert(G::ParseResolution("720p") == 1 && G::ParseResolution("900p") == 2);
     assert(G::ParseResolution("1800p") == 3 && G::ParseResolution("4K") == 4 && G::ParseResolution("8K") == 0);
@@ -239,16 +240,26 @@ int main() {
     v.right_stick_dead_zone = 7;
     v.left_stick_curve = -45;
     v.right_stick_curve = 80;
+    assert(!v.fast_forward_toggle);
+    VwSettings::Save();
+    v.fast_forward_toggle = true;
+    VwSettings::Load();
+    assert(!v.fast_forward_toggle);
+    _putenv_s("VW_FAST_FORWARD_TOGGLE", "1");
+    VwSettings::Load();
+    assert(v.fast_forward_toggle);
+    _putenv_s("VW_FAST_FORWARD_TOGGLE", "");
     v.map_mouse_speed = 175;
     v.trigger_threshold = 60;
     VwSettings::Save();
     v.right_stick_dead_zone = -1;
     v.left_stick_curve = 0;
     v.right_stick_curve = 0;
+    v.fast_forward_toggle = false;
     v.map_mouse_speed = 100;
     v.trigger_threshold = 12;
     VwSettings::Load();
-    assert(vwgpu_map_mouse_speed() == 175);
+    assert(v.fast_forward_toggle && vwgpu_map_mouse_speed() == 175);
     const auto saved_pad = vwgpu_pad_tuning();
     assert(saved_pad.left_zone == 19 && saved_pad.right_zone == 7);
     assert(saved_pad.left_curve == -45 && saved_pad.right_curve == 80 && saved_pad.trigger_threshold == 60);

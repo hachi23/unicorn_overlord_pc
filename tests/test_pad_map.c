@@ -3,6 +3,7 @@
 #include <assert.h>
 #include "../src/runtime_pad.c"
 
+int vwgpu_fast_forward_toggle(void) { return 0; }
 int vwgpu_map_mouse_speed(void) { return 100; }
 int vwgpu_vibration_enabled(void) { return 1; }
 int vwgpu_overlay_captures_input(void) { return 0; }

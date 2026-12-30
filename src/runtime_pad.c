@@ -61,6 +61,26 @@ static SDL_Gamepad *gamepad;
 static size_t reads;
 static uint8_t connected_count;
 
+extern int vwgpu_fast_forward_toggle(void);
+static bool r2_latched, r2_down;
+
+static void reset_fast_forward(void) {
+    r2_latched=false;
+    r2_down=true; /* Require release across a capture or profile transition. */
+}
+
+static void apply_fast_forward(PadData *d) {
+    const bool down=(d->buttons & BTN_R2)!=0;
+    if (!vwgpu_fast_forward_toggle()) {
+        r2_latched=false;
+    } else {
+        if (down && !r2_down) r2_latched=!r2_latched;
+        d->buttons=(d->buttons & ~BTN_R2) | (r2_latched ? BTN_R2 : 0);
+        d->r2=r2_latched ? 255 : 0;
+    }
+    r2_down=down;
+}
+
 static uint64_t now_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return (uint64_t)t.tv_sec*1000000u+(uint64_t)t.tv_nsec/1000u; }
 /* A stick through a round dead zone of zone percent (vw.ini stick_dead_zone): many sticks rest
  * off centre (issue #28), and the game took that for a held direction. Past the zone the travel
@@ -92,6 +112,7 @@ static SDL_Gamepad *current_gamepad(void) {
     if (!sdl_ready) sdl_ready = SDL_WasInit(SDL_INIT_GAMEPAD) ? 1 : SDL_InitSubSystem(SDL_INIT_GAMEPAD) ? 1 : -1;
     if (sdl_ready<0) return NULL;
     if (gamepad && !SDL_GamepadConnected(gamepad)) {
+        reset_fast_forward();
         SDL_CloseGamepad(gamepad);
         gamepad=NULL;
         vwgpu_select_pad(NULL,NULL);
@@ -223,6 +244,7 @@ static void load_button_maps(void) {
         if (vwgpu_setting_text("key_map",saved,sizeof(saved))) apply_button_map(&key_map,saved,true);
         apply_button_map(&key_map,getenv("VW_KEY_MAP"),true);
     } else {
+        reset_fast_forward();
         pending_buttons=previous_buttons=0;
     }
     revision=selected;
@@ -368,6 +390,7 @@ static SDL_MouseButtonFlags captured_mouse;
 void runtime_pad_capture_mouse(void) {
     pthread_mutex_lock(&lock);
     pending_buttons=0;
+    reset_fast_forward();
     captured_mouse=SDL_GetMouseState(NULL,NULL);
     pthread_mutex_unlock(&lock);
 }
@@ -393,7 +416,7 @@ static uint32_t mouse_buttons(void) {
     return b;
 }
 static uint64_t last_stick_input_us; /* suppress Steam Input desktop mouse bleed while a real stick moves */
-static void sample_host(PadData *d) {
+static bool sample_host(PadData *d) {
     memset(d,0,sizeof(*d));
     d->left_x=d->left_y=d->right_x=d->right_y=128;
     d->orientation[3]=1.0f;
@@ -401,9 +424,10 @@ static void sample_host(PadData *d) {
     d->timestamp=now_us();
     SDL_Gamepad *g=current_gamepad();
     if (vwgpu_overlay_captures_input()) {
-    pending_buttons=0;
+        pending_buttons=0;
+        reset_fast_forward();
         if (SDL_WasInit(SDL_INIT_VIDEO)) captured_mouse=SDL_GetMouseState(NULL,NULL);
-        return;
+        return false;
     }
     const bool *k=SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetKeyboardState(NULL) : NULL;
     load_button_maps();
@@ -441,7 +465,7 @@ static void sample_host(PadData *d) {
     }
     /* The keyboard works with or without a gamepad: its buttons add to the pad's, and a stick
      * follows the keys only while one of them is held. */
-    if (!k) return;
+    if (!k) return true;
     for (size_t i=0;i<key_map.count;++i) if (k[key_map.entries[i].source]) d->buttons|=key_map.entries[i].ps;
     if (k[SDL_SCANCODE_TAB]) touch_click(d,0);
     if ((d->buttons & BTN_TOUCHPAD) && !d->touch_count) touch_click(d,0); /* a remapped touchpad key */
@@ -452,6 +476,7 @@ static void sample_host(PadData *d) {
     key_axis(&d->left_y,k[SDL_SCANCODE_W],k[SDL_SCANCODE_S]);
     key_axis(&d->right_x,k[SDL_SCANCODE_LEFT],k[SDL_SCANCODE_RIGHT]);
     key_axis(&d->right_y,k[SDL_SCANCODE_UP],k[SDL_SCANCODE_DOWN]);
+    return true;
 }
 
 /* VW_PAD_FILE=<file>: scripted input for automated runs. The file holds whitespace-separated
@@ -612,18 +637,27 @@ static int hold_after_capture;
  * not consume replay samples, stick nudges, or advance guest repeat timers. */
 void runtime_pad_between_updates(void) {
     pthread_mutex_lock(&lock);
-    if (opened && !hold_after_capture && !vwgpu_overlay_captures_input()) {
-        PadData host;
-        sample_host(&host);
+    PadData host;
+    if (opened && !hold_after_capture && sample_host(&host)) {
+        apply_fast_forward(&host);
         pending_buttons |= host.buttons & ~previous_buttons & ~(BTN_TOUCHPAD | BTN_L2 | BTN_R2);
-    } else pending_buttons = 0;
+    } else {
+        pending_buttons = 0;
+        if (opened) reset_fast_forward();
+    }
     pthread_mutex_unlock(&lock);
 }
 
 static void sample(PadData *d) {
-    sample_host(d);
+    const bool active=sample_host(d);
     update_button_icons();
-    if (vwgpu_overlay_captures_input()) { pending_buttons=0; hold_after_capture=1; return; }
+    if (!active) {
+        hold_after_capture=1;
+        return;
+    }
+    /* Only mapped host input drives the latch. Record its output before replay or injection. */
+    if (hold_after_capture) reset_fast_forward();
+    apply_fast_forward(d);
     previous_buttons = d->buttons;
     d->buttons |= pending_buttons;
     pending_buttons = 0;
@@ -664,7 +698,8 @@ static ABI int32_t pad_open(int32_t user, int32_t type, int32_t index, const voi
 static ABI int32_t pad_close(int32_t handle) {
     if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
     pthread_mutex_lock(&lock);
-    opened=0;
+    opened=hold_after_capture=0;
+    reset_fast_forward();
     pending_buttons=previous_buttons=0;
     pthread_mutex_unlock(&lock);
     return 0;

@@ -157,6 +157,46 @@ int main(void) {
         else assert(near(frame[0],0) && near(frame[1],0));
     }
     fclose(f);
+    /* Skipping mono on quad output must keep the normal 7.1 downmix. */
+    assert(SDL_InitSubSystem(SDL_INIT_AUDIO));
+    const SDL_AudioSpec quad={SDL_AUDIO_F32,4,48000};
+    device=SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,&quad);
+    assert(device);
+    surround=audio_open(0,0,0,256,48000,5);
+    assert(surround>=0);
+    Port *quad_port=&ports[surround & 0xff];
+    assert(quad_port->stream && !quad_port->mono && quad_port->downmix);
+    assert(audio_close(surround)==0);
+    SDL_CloseAudioDevice(device);
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    /* Reopen the disk endpoint in 7.1 with mono still requested. */
+    assert(SDL_InitSubSystem(SDL_INIT_AUDIO));
+    const SDL_AudioSpec eight={SDL_AUDIO_F32,8,48000};
+    device=SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,&eight);
+    assert(device);
+    surround=audio_open(0,0,0,256,48000,5);
+    assert(surround>=0);
+    Port *port=&ports[surround & 0xff];
+    assert(port->stream && !port->mono && !port->downmix);
+    const float distinct[8]={.5f,-.25f,.125f,0,.1f,.2f,.3f,.4f};
+    fill(buffer,distinct);
+    for (int i=0;i<12;++i) assert(audio_output(surround,buffer)==256*8);
+    usleep(150000);
+    assert(audio_close(surround)==0);
+    SDL_CloseAudioDevice(device);
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    f=fopen(path,"rb");
+    assert(f);
+    float output[8];
+    int preserved=0;
+    while (fread(output,sizeof(float),8,f)==8) {
+        if (near(output[0],0)) continue;
+        assert(near(output[0],.5f) && near(output[1],-.25f) && near(output[2],.125f));
+        assert(near(output[4],.3f) && near(output[5],.4f) && near(output[6],.1f) && near(output[7],.2f));
+        ++preserved;
+    }
+    fclose(f);
+    assert(preserved>=256);
     unlink(path);
     printf("audio test: %d mixed frames, %d clamped frames\n",saw_quiet,saw_loud);
     assert(saw_single==256);

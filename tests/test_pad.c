@@ -12,7 +12,13 @@ static SDL_MouseButtonFlags mouse_state(float *x,float *y) { (void)x; (void)y; r
 #define SDL_GetMouseFocus mouse_focus
 #define SDL_GetWindowFlags window_flags
 #define SDL_GetMouseState mouse_state
+static bool keys[SDL_SCANCODE_COUNT];
+static const bool *keyboard_state(int *count) { (void)count; return keys; }
+#define SDL_GetKeyboardState keyboard_state
 #include "../src/runtime_pad.c"
+
+static int toggle;
+int vwgpu_fast_forward_toggle(void) { return toggle; }
 
 static int vibration=1, pulses;
 static Uint16 motor_low, motor_high;
@@ -51,7 +57,98 @@ static void inject(const char *path, const char *tokens) {
     usleep(25000);
 }
 
+static void expect_r2(bool pressed) {
+    PadData data;
+    SDL_UpdateJoysticks();
+    SDL_UpdateGamepads();
+    assert(pad_read_state(1,&data)==0);
+    assert(!!(data.buttons & BTN_R2)==pressed);
+    assert(data.r2==(pressed ? 255 : 0));
+}
+
+static void test_toggle(SDL_Joystick *joystick, const char *path, const char *recording) {
+    runtime_pad_bind(1,7,SDL_SCANCODE_G);
+    keys[SDL_SCANCODE_G]=true;
+    expect_r2(true);
+    keys[SDL_SCANCODE_G]=false;
+    expect_r2(false);
+    toggle=1;
+    keys[SDL_SCANCODE_F]=true;
+    expect_r2(false);
+    keys[SDL_SCANCODE_F]=false;
+    keys[SDL_SCANCODE_G]=true;
+    runtime_pad_between_updates();
+    expect_r2(true);
+    expect_r2(true);
+    keys[SDL_SCANCODE_G]=false;
+    expect_r2(true);
+    runtime_pad_bind(0,7,SDL_GAMEPAD_BUTTON_MISC1);
+    assert(SDL_SetJoystickVirtualButton(joystick,SDL_GAMEPAD_BUTTON_MISC1,true));
+    expect_r2(false);
+    expect_r2(false);
+    assert(SDL_SetJoystickVirtualButton(joystick,SDL_GAMEPAD_BUTTON_MISC1,false));
+    expect_r2(false);
+    assert(SDL_SetJoystickVirtualAxis(joystick,SDL_GAMEPAD_AXIS_RIGHT_TRIGGER,32767));
+    expect_r2(true);
+    capture=1;
+    expect_r2(false);
+    capture=0;
+    expect_r2(false);
+    assert(SDL_SetJoystickVirtualAxis(joystick,SDL_GAMEPAD_AXIS_RIGHT_TRIGGER,-32768));
+    expect_r2(false);
+
+    for (int transition=0;transition<4;++transition) {
+        keys[SDL_SCANCODE_G]=true;
+        expect_r2(true);
+        keys[SDL_SCANCODE_G]=false;
+        expect_r2(true);
+        switch (transition) {
+        case 0: ++revision; break;
+        case 1: runtime_pad_capture_mouse(); break;
+        case 2: assert(pad_close(1)==0 && pad_open(1,0,0,NULL)==1); break;
+        case 3: toggle=0; break;
+        }
+        expect_r2(false);
+        toggle=1;
+        expect_r2(false);
+    }
+    inject(path,"r2");
+    expect_r2(true);
+    inject(path,"");
+    expect_r2(false);
+
+    keys[SDL_SCANCODE_G]=true;
+    expect_r2(true);
+    keys[SDL_SCANCODE_G]=false;
+    keys[SDL_SCANCODE_F9]=true;
+    expect_r2(true);
+    keys[SDL_SCANCODE_F9]=false;
+    expect_r2(true);
+    keys[SDL_SCANCODE_F9]=true;
+    expect_r2(true);
+    keys[SDL_SCANCODE_F9]=false;
+    toggle=0;
+    expect_r2(false);
+    toggle=1;
+    setenv("VW_PAD_REPLAY",recording,1);
+    inject(path,"replay");
+    expect_r2(true);
+    assert(replay_count==1 && replay[0].r2==255 && (replay[0].buttons & BTN_R2));
+    replay_start-=600000;
+    expect_r2(false);
+    inject(path,"");
+    keys[SDL_SCANCODE_G]=true;
+    expect_r2(true);
+    keys[SDL_SCANCODE_G]=false;
+    expect_r2(true); /* Disconnect must clear this latch. */
+}
+
 int main(void) {
+    char recording[]="/tmp/vw-pad-record-XXXXXX";
+    int record_fd=mkstemp(recording);
+    assert(record_fd>=0);
+    close(record_fd);
+    setenv("VW_PAD_RECORD",recording,1);
     char path[]="/tmp/vw-pad-test-XXXXXX";
     int fd=mkstemp(path);
     assert(fd>=0);
@@ -179,12 +276,15 @@ int main(void) {
     assert(x==159);
     stick(16384,0,0,100,&x,&y);
     assert(x==223);
+    test_toggle(joystick,path,recording);
     SDL_CloseJoystick(joystick);
     char original_guid[33];
     memcpy(original_guid,selected_guid,sizeof(original_guid));
     assert(SDL_DetachVirtualJoystick(id));
     assert(!runtime_pad_matches(id));
     assert(!current_gamepad() && !selected_guid[0]);
+    expect_r2(false);
+    toggle=0;
     assert(!runtime_pad_pulse(id,25,32));
     id=SDL_AttachVirtualJoystick(&desc);
     assert(id!=0 && current_gamepad() && !strcmp(original_guid,selected_guid));
@@ -254,5 +354,6 @@ int main(void) {
     SDL_DestroyWindow(window);
     SDL_Quit();
     unlink(path);
-    puts("PASS: pad ABI, debug camera chord, left/right clicks, SDL touch coordinates, overlay capture, scripted mouse, stick nudge");
+    unlink(recording);
+    puts("PASS: pad ABI, R2 toggle, recording and replay, debug camera chord, left/right clicks, SDL touch coordinates, overlay capture, scripted mouse, stick nudge");
 }

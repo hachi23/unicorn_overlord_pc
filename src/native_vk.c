@@ -139,11 +139,13 @@ static void vk_failed(VkResult result, const char *call, const char *file, int l
     fprintf(stderr, "Native: %s failed (%d) at %s:%d\n", call, (int)result, file, line);
     abort();
 }
-static void wait_fence(VkDevice dev, const VkFence *fence, const char *file, int line) {
-    const VkResult result = vw_wait_fence(dev, fence, file, line);
+static uint64_t submitted_frame, completed_frame;
+static void wait_fence(VkDevice dev, const VkFence *fence, int slot, const char *file, int line) {
+    const VwFenceContext context = {submitted_frame, completed_frame, slot};
+    const VkResult result = vw_wait_fence_context(dev, fence, file, line, &context);
     if (result != VK_SUCCESS) vk_failed(result, "vkWaitForFences", file, line);
 }
-#define WAIT_FENCE(fence) wait_fence(device, &(fence), __FILE__, __LINE__)
+#define WAIT_FENCE(fence, slot) wait_fence(device, &(fence), slot, __FILE__, __LINE__)
 #define CHECK(call) do { VkResult check_ = (call); if (check_ != VK_SUCCESS) vk_failed(check_, #call, __FILE__, __LINE__); } while (0)
 
 /* index: the image's place in the bindless texture array (set 1, binding 0). */
@@ -375,7 +377,7 @@ static VkDeviceSize texture_soft_budget;
 static uint64_t texture_trim_backoff_until, texture_trim_created_mark;
 static Image dummy_texture;
 static VkSampler dummy_sampler;     /* sampler index 0 */
-static uint64_t frame_number, completed_frame, skipped_draws, drawn_draws, replay_ns, wait_ns, texture_reloads, texture_evictions;
+static uint64_t frame_number, skipped_draws, drawn_draws, replay_ns, wait_ns, texture_reloads, texture_evictions;
 /* Set when this frame logged something new: the frame is then dumped as text (up to 32 times). */
 static int report, reports;
 static uint64_t clock_ns(void) {
@@ -855,7 +857,7 @@ _Static_assert(FRAMES == 2, "pressure recovery drains the single previous frame"
 static VkDeviceSize collect_previous_frame(void) {
     if (frame_number <= 1 || completed_frame >= frame_number - 1) return 0;
     Frame *previous = &frames[(frame_number - 1) % FRAMES];
-    WAIT_FENCE(previous->fence);
+    WAIT_FENCE(previous->fence, (int)(previous - frames));
     completed_frame = frame_number - 1;
     VkDeviceSize bytes = targets_collect(previous);
     bytes += staging_collect(previous);
@@ -2159,7 +2161,7 @@ static void once_end(void) {
     CHECK(vkEndCommandBuffer(once_cmd));
     const VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &once_cmd};
     queue_submit(&submit, once_fence);
-    WAIT_FENCE(once_fence);
+    WAIT_FENCE(once_fence, -1);
     CHECK(vkResetFences(device, 1, &once_fence));
 }
 static void shot(const Target *target) {
@@ -2274,7 +2276,7 @@ static void render_frame(NativeList *lists) {
     /* Wait until the GPU is done with this frame slot's previous use, then reuse it. */
     frame = &frames[frame_number % FRAMES];
     const uint64_t wait_start = clock_ns();
-    WAIT_FENCE(frame->fence);
+    WAIT_FENCE(frame->fence, (int)(frame - frames));
     if (frame_number > FRAMES && frame_number - FRAMES > completed_frame)
         completed_frame = frame_number - FRAMES;
     const uint64_t replay_start = clock_ns();
@@ -2335,6 +2337,7 @@ static void render_frame(NativeList *lists) {
     const VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
     const uint64_t submit_start = phase_log ? clock_ns() : 0;
     queue_submit(&submit, frame->fence);
+    submitted_frame = frame_number;
     const uint64_t publish_start = phase_log ? clock_ns() : 0;
     present_publish();
     const uint64_t submitted = clock_ns();
@@ -2390,7 +2393,7 @@ static void render_frame(NativeList *lists) {
             remove(trigger);
             const char *which = getenv("VW_NATIVE_SHOT_TARGET");
             const Target *target = which && *which ? target_of(strtoull(which, NULL, 16)) : state.display;
-            if (target) { WAIT_FENCE(frame->fence); shot(target); }
+            if (target) { WAIT_FENCE(frame->fence, (int)(frame - frames)); shot(target); }
             else printf("Native: no image to write (frame %" PRIu64 ")\n", frame_number);
             fflush(stdout);
         }

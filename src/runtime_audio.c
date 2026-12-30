@@ -198,8 +198,12 @@ static ABI int32_t audio_open(int32_t user, int32_t type, int32_t index, uint32_
                     if (prime>1536) prime=1536;
                     if (prime>p->frames) p->prime_frames=(int)prime;
                 }
-                p->mono=mono && !strcmp(mono,"1") && device.channels>0 && device.channels<=2 &&
-                        (p->channels==2 || p->channels==8);
+                const int requested=mono && !strcmp(mono,"1");
+                if (requested && device.channels>2) {
+                    printf("Runtime: VW_MONO_AUDIO=1 skipped for %d-channel output to preserve surround audio\n",device.channels);
+                } else {
+                    p->mono=requested && device.channels>0 && (p->channels==2 || p->channels==8);
+                }
                 p->downmix=p->channels==8 && device.channels<6 && (p->mono || !(mode && mode[0]=='0'));
             }
             if (p->downmix) spec.channels=2;
