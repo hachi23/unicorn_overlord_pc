@@ -1,4 +1,7 @@
 """Check frame timing with overlapping SurfaceFlinger history snapshots."""
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -31,7 +34,7 @@ class FrameTimesTest(unittest.TestCase):
         self.assertEqual(frame_times.intervals(sample), [16.0])
 
     @patch.object(frame_times.time, "sleep")
-    @patch.object(frame_times.time, "monotonic", side_effect=[0, 0, 0.5, 1])
+    @patch.object(frame_times.time, "monotonic", side_effect=[0, 0.5, 0.5, 1, 1])
     @patch.object(frame_times, "history")
     def test_overlapping_samples(self, read, clock, sleep):
         read.side_effect = [
@@ -63,3 +66,106 @@ class FrameTimesTest(unittest.TestCase):
         self.assertEqual(result["low_1pct_fps"], 25)
         self.assertEqual(result["p99_ms"], 10)
         self.assertEqual(result["worst_ms"], 50)
+
+
+class Clock:
+    now = 0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, delta):
+        self.now += delta
+
+
+class CaptureTest(unittest.TestCase):
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "report.json"
+        self.args = ["--report", str(self.path), "--seconds", "20"]
+        self.clock = Clock()
+        clock = patch.object(frame_times, "time", self.clock)
+        clock.start()
+        self.addCleanup(clock.stop)
+        shell = patch.object(frame_times, "shell")
+        self.shell = shell.start()
+        self.addCleanup(shell.stop)
+
+    def test_invalid_destinations_never_contact_adb(self):
+        self.path.write_text("original")
+        for path in (self.path, self.path.parent, self.path.parent / "missing" / "out"):
+            with self.assertRaisesRegex(SystemExit, "Cannot reserve"):
+                frame_times.main(["--report", str(path)])
+        self.shell.assert_not_called()
+        self.assertEqual(self.path.read_text(), "original")
+
+    def test_failed_capture_cleans_reservation(self):
+        def fail(command):
+            self.assertTrue(self.path.exists())
+            raise OSError("ADB failed")
+        self.shell.side_effect = fail
+        with self.assertRaisesRegex(OSError, "ADB failed"):
+            frame_times.main(self.args)
+        self.assertFalse(self.path.exists())
+
+    def test_replaced_reservation_survives_failure(self):
+        def replace(command):
+            self.path.unlink()
+            self.path.write_text("replacement")
+            return ""
+        self.shell.side_effect = replace
+        with self.assertRaisesRegex(SystemExit, "No initial frame"):
+            frame_times.main(self.args)
+        self.assertEqual(self.path.read_text(), "replacement")
+
+    def test_incomplete_frame_span(self):
+        def frozen_history(command):
+            count = min(20, int(self.clock.now * 2))
+            return history(*(1 + i * 500_000_000 for i in range(count + 1)))
+
+        self.shell.side_effect = frozen_history
+        with self.assertRaisesRegex(SystemExit, "Incomplete capture"):
+            frame_times.main(self.args)
+        self.assertFalse(self.path.exists())
+
+    @patch("builtins.print")
+    def test_stall_skips_missed_ticks_and_keeps_phase(self, output):
+        stats, polls = [], []
+        last = 1
+
+        def adb(command):
+            nonlocal last
+            if "thermalservice" in command:
+                stats.append(self.clock.now)
+                if len(stats) == 2:
+                    self.clock.now += 7.25
+                return "focused"
+            polls.append(self.clock.now)
+            stamp = 1 + int(self.clock.now * 1e9)
+            result = history(last, stamp)
+            last = stamp
+            self.clock.now += 0.125
+            return result
+
+        self.shell.side_effect = adb
+        frame_times.main(self.args + ["--device-stats"])
+        self.assertEqual(stats, [0, 5.125, 15.125, 20.125])
+        self.assertEqual(polls[9:12], [4.625, 12.375, 12.625])
+        report = json.loads(self.path.read_text())
+        self.assertEqual(report["requested_seconds"], 20)
+        self.assertEqual(report["elapsed_seconds"], 20.125)
+        self.assertEqual(report["frame_span_seconds"], 20.125)
+
+    def test_partial_write_cleanup(self):
+        self.shell.return_value = history(1, 16_000_001)
+        with patch.object(frame_times.json, "dump", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                frame_times.main(self.args[:2])
+        self.assertFalse(self.path.exists())
+
+    def test_focus_loss_cleans_report(self):
+        self.shell.return_value = "unfocused"
+        with self.assertRaisesRegex(SystemExit, "lost focus"):
+            frame_times.main(self.args + ["--device-stats"])
+        self.assertFalse(self.path.exists())

@@ -4,8 +4,10 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-"${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror tests/test_thermal_limit.cpp -o "$tmp/thermal"
-"$tmp/thermal"
+for suite in thermal_limit display_refresh; do
+    "${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror "tests/test_$suite.cpp" -o "$tmp/$suite"
+    "$tmp/$suite"
+done
 src=android/app/src/main/java/com/vwport/unicornoverlord
 javac -d "$tmp" "$src"/{BuildStore,DataMod,InstallStore,MissionMod}.java tests/android/{DataMod,InstallStore,MissionMod}Test.java
 for suite in DataMod InstallStore MissionMod; do

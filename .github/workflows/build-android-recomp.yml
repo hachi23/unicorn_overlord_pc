@@ -13,12 +13,16 @@ on:
       - ".github/workflows/build-android-recomp.yml"
   workflow_dispatch:
 
+# Compiler artifacts only. android.yml owns launcher and host verification.
+permissions:
+  contents: read
+
 jobs:
   build-android-recomp:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
-      - name: Checkout Unicorn Overlord (feat/arm64-android)
+      - name: Checkout selected revision
         uses: actions/checkout@v4
 
       - name: Install build dependencies
@@ -64,7 +68,7 @@ jobs:
             --target=aarch64-linux-android30 -shared -nostdlib \
             -Wl,-soname,libmain.so -x c /dev/null -o out/android/bundle/libbbcpu-stub.so
 
-      - name: Verify ELF PT_LOAD alignment and bionic-only DT_NEEDED
+      - name: Inspect ELF PT_LOAD alignment and DT_NEEDED
         working-directory: ../uo-recomp
         run: |
           cp out/android/libbbrecomp.so "$GITHUB_WORKSPACE/out-libuorecomp.so"
@@ -75,6 +79,7 @@ jobs:
       - name: Upload libuorecomp.so & bundle artifact
         uses: actions/upload-artifact@v4
         with:
+          if-no-files-found: error
           name: uo-recomp-android-arm64
           path: |
             out-libuorecomp.so

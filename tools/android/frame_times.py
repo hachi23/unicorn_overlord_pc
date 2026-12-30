@@ -2,8 +2,10 @@
 """Report recent presented frame intervals for the running Android game via adb."""
 import argparse
 import bisect
+from contextlib import contextmanager
 import json
 import math
+import os
 from pathlib import Path
 import statistics
 import subprocess
@@ -141,7 +143,11 @@ def report(times, samples):
     return result
 
 
-def capture(seconds, samples=None):
+def next_tick(start, now, period):
+    return start + (math.floor((now - start) / period) + 1) * period
+
+
+def capture(seconds, samples=None, timing=None):
     if samples is not None:
         first = device_stats()
         if 'unfocused' in first:
@@ -152,26 +158,58 @@ def capture(seconds, samples=None):
         raise SystemExit("No initial frame for UnicornActivity")
     last = previous[-1]
     times = []
-    deadline = time.monotonic() + seconds
-    next_sample = deadline - seconds + 5
-    while (remaining := deadline - time.monotonic()) > 0:
-        time.sleep(min(0.5, remaining))
-        if samples is not None and (deadline - remaining >= next_sample or remaining <= 0.5):
+    start = time.monotonic()
+    deadline = start + seconds
+    next_sample = start + 5
+    now = start
+    while now < deadline:
+        wake = min(deadline, next_tick(start, now, 0.5))
+        time.sleep(max(0, wake - now))
+        now = time.monotonic()
+        if samples is not None and (now >= next_sample or now >= deadline):
             sample = device_stats()
             if 'unfocused' in sample:
                 raise SystemExit("Game lost focus or focus unavailable during capture")
             samples.append(sample)
-            next_sample += 5
+            next_sample = next_tick(start, time.monotonic(), 5)
         current = presentation_times(history())
         if last not in current:
             raise SystemExit("Lost presentation history during capture")
         for stamp in current[current.index(last) + 1:]:
             times.append((stamp - last) / 1e6)
             last = stamp
+        now = time.monotonic()
+    if timing is not None:
+        timing.update(requested_seconds=seconds, elapsed_seconds=now - start,
+                      frame_span_seconds=sum(times) / 1000)
     return times
 
 
-if __name__ == "__main__":
+@contextmanager
+def reserve(path):
+    if path is None:
+        yield None
+        return
+    try:
+        out = path.open("x", encoding="utf-8")
+    except OSError as error:
+        raise SystemExit(f"Cannot reserve report {path}: {error}") from error
+    identity = os.fstat(out.fileno())
+    try:
+        with out:
+            yield out
+            if not os.path.samestat(identity, path.lstat()):
+                raise SystemExit(f"Reserved report replaced during capture: {path}")
+    except BaseException:
+        try:
+            if os.path.samestat(identity, path.lstat()):
+                path.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seconds", type=float, default=0,
                         help="Capture consecutive frames for this duration instead of reading recent history")
@@ -180,21 +218,30 @@ if __name__ == "__main__":
     parser.add_argument("--report", type=Path, help="Write a new JSON report with per-minute frame statistics")
     parser.add_argument("--histogram", action="store_true",
                         help="Count presentation intervals in 60 Hz timing buckets")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     seconds = args.seconds
     if args.device_stats and not seconds:
         parser.error("--device-stats requires --seconds")
     samples = [] if args.device_stats else None
     if not math.isfinite(seconds) or seconds < 0:
         parser.error("--seconds must be finite and nonnegative")
-    times = capture(seconds, samples) if seconds else intervals(history())
-    if samples:
-        print(*list(summarize_stats(samples)), sep="\n")
-    if not times:
-        raise SystemExit("No presentation history available for UnicornActivity")
-    metrics = report(times, samples)
-    if args.report:
-        with args.report.open("x", encoding="utf-8") as out:
+    with reserve(args.report) as out:
+        timing = {}
+        times = capture(seconds, samples, timing) if seconds else intervals(history())
+        if not times:
+            raise SystemExit("No presentation history available for UnicornActivity")
+        if seconds:
+            # Allow at most one polling period of presentation lag.
+            tolerance = min(0.5, seconds * 0.05)
+            if timing["elapsed_seconds"] < seconds or timing["frame_span_seconds"] < seconds - tolerance:
+                raise SystemExit(f"Incomplete capture: requested {seconds:g}s, "
+                                 f"elapsed {timing['elapsed_seconds']:.3f}s, "
+                                 f"frames {timing['frame_span_seconds']:.3f}s")
+        metrics = report(times, samples)
+        metrics.update(timing)
+        if samples:
+            print(*metrics['device_summary'], sep="\n")
+        if out:
             json.dump(metrics, out, indent=2)
             out.write("\n")
     p95 = metrics['p95_ms']
@@ -205,3 +252,7 @@ if __name__ == "__main__":
     if args.histogram:
         a, b, c, d = frame_histogram(times)
         print(f"Intervals in ms  <=16.8 {a}  (16.8,33.4] {b}  (33.4,50.1] {c}  >50.1 {d}")
+
+
+if __name__ == "__main__":
+    main()
