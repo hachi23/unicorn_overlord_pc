@@ -1,7 +1,43 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "../gpu/platform/thermal_limit.h"
+#include <initializer_list>
 #include <cassert>
 int main() {
+    for (unsigned hz : {60u, 80u, 90u, 120u}) {
+        for (bool oscillate : {false, true}) {
+            VwThermal::Limiter limit;
+            limit.sample(3, 0, hz);
+            for (int s = 0; s <= 120; ++s) {
+                int status = oscillate ? (s % 2 ? 1 : 2) : (s < 20 ? 2 : s < 40 ? 1 : 0);
+                if (hz == 60 || s >= 60) status = 0;
+                limit.sample(status, s + 1, hz);
+                const unsigned step = hz == 60 ? 0 : hz == 90 ? 45 : 40;
+                assert(limit.cap == (s < 60 ? 30 : s < 120 ? step : 0));
+                assert(limit.apply(24) == 24);
+            }
+        }
+    }
+    for (int interruption : {0, 1, 2, 3, 4, 5}) {
+        VwThermal::Limiter limit;
+        limit.sample(3, 0);
+        for (int s = 5; s <= 60; s += 5) limit.sample(2, s);
+        int start = 65;
+        unsigned hz = 120;
+        switch (interruption) {
+        case 0: limit.sample(3, 61); break;
+        case 1: limit.sample(-1, 61); break;
+        case 2: start = 59; break;
+        case 3: start = 71; break;
+        case 4: hz = 90; break;
+        case 5: hz = 80; break;
+        }
+        for (int s = 0; s < 60; ++s) {
+            limit.sample(1, start + s, hz);
+            assert(limit.cap == 30);
+        }
+        limit.sample(0, start + 60, hz);
+        assert(limit.cap == (hz == 90 ? 45u : 40u));
+    }
     VwThermal::Limiter lcd, oled;
     lcd.sample(2, 0, 60);
     oled.sample(2, 0, 90);

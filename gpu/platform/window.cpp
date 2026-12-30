@@ -7,11 +7,19 @@
 #include <cstring>
 #include <SDL3/SDL.h>
 #include "sdl_window.h"
+#include "display_refresh.h"
 #include "vw_overlay.h"
 #include "vw_graphics.h"
 #include "vw_settings.h"
 
 namespace Frontend {
+
+static void UpdateDisplayRefresh(SDL_Window* window) {
+    SDL_DisplayID display = SDL_GetDisplayForWindow(window);
+    if (!display) display = SDL_GetPrimaryDisplay();
+    const auto* mode = display ? SDL_GetCurrentDisplayMode(display) : nullptr;
+    VwDisplay::update(mode ? mode->refresh_rate : 0);
+}
 
 // The Window size setting on this display at the game's aspect ratio, fitted to the display's
 // usable area with a margin for the title bar and frame.
@@ -88,7 +96,6 @@ void WindowSDL::ApplyDisplayMode(int mode) {
     display_mode = mode;
 #ifdef __ANDROID__
     SDL_SetWindowFullscreen(window, true);
-    return;
 #else
     if (mode == VwGraphics::Windowed) {
         SDL_SetWindowFullscreen(window, false);
@@ -103,6 +110,7 @@ void WindowSDL::ApplyDisplayMode(int mode) {
     SDL_SyncWindow(window);
     std::printf("Window: %s\n", VwGraphics::DisplayModeNames[mode]);
 #endif
+    UpdateDisplayRefresh(window);
 }
 
 WindowSDL::~WindowSDL() {
@@ -177,6 +185,12 @@ bool WindowSDL::PollEvents() {
     }
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
+        if ((event.type >= SDL_EVENT_DISPLAY_FIRST && event.type <= SDL_EVENT_DISPLAY_LAST) ||
+            event.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED ||
+            event.type == SDL_EVENT_WINDOW_RESTORED || event.type == SDL_EVENT_WINDOW_FOCUS_GAINED ||
+            event.type == SDL_EVENT_DID_ENTER_FOREGROUND) {
+            UpdateDisplayRefresh(window);
+        }
         if (text_active && (event.type == SDL_EVENT_TEXT_INPUT || event.type == SDL_EVENT_KEY_DOWN)) {
             std::scoped_lock lock{text_mutex};
             if (event.type == SDL_EVENT_TEXT_INPUT) {

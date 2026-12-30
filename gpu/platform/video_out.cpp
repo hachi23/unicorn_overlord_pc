@@ -18,7 +18,7 @@
 #include <deque>
 #include <thread>
 #include <vector>
-#include <SDL3/SDL.h>
+#include "display_refresh.h"
 #include "../vwgpu.h"
 #include "platform.h"
 #include "vw_overlay.h"
@@ -100,10 +100,6 @@ u32 Number(const char* name, long fallback) {
     const char* v = std::getenv(name);
     return v && *v ? u32(std::strtol(v, nullptr, 10)) : u32(fallback);
 }
-u32 DisplayHz() {
-    const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetPrimaryDisplay());
-    return std::max<u32>(mode && mode->refresh_rate > 0 ? u32(mode->refresh_rate + 0.5f) : 60, 60);
-}
 
 DisplayFormat FormatOf(u32 pixel_format) {
     switch (pixel_format) {
@@ -175,16 +171,15 @@ void FlipThread() {
     // a change applies at once) lowers it; VW_FPS_LIMIT overrides both.
     const char* limit_env = std::getenv("VW_FPS_LIMIT");
     const bool limit_fixed = limit_env && *limit_env;
-    const u32 preset_limit = limit_fixed               ? Number("VW_FPS_LIMIT", 0)
-                             : Number("VW_VBLANK_HZ", 60) ? 0u
-                                                          : std::min<u32>(DisplayHz(), 120);
+    const u32 fixed_limit = Number("VW_FPS_LIMIT", 0);
+    const bool uncapped = !Number("VW_VBLANK_HZ", 60);
 #ifdef __ANDROID__
     struct ThermalMonitor {
         AThermalManager* manager = nullptr;
         VwThermal::Limiter limiter;
         int64_t next = 0;
         ~ThermalMonitor() { if (manager) AThermal_releaseManager(manager); }
-        u32 adjust(u32 fps) {
+        u32 adjust(u32 fps, u32 hz) {
             if (!VwSettings::Get().adaptive_thermal.load(std::memory_order_relaxed)) {
                 limiter = {};
                 next = 0;
@@ -192,11 +187,11 @@ void FlipThread() {
             }
             const auto now = std::chrono::duration_cast<std::chrono::seconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
-            if (now >= next) {
+            if (now >= next || limiter.refresh != hz) {
                 next = now + 5;
                 if (!manager) manager = AThermal_acquireManager();
                 const int status = manager ? AThermal_getCurrentThermalStatus(manager) : -1;
-                limiter.sample(status, now, DisplayHz());
+                limiter.sample(status, now, hz);
                 std::printf("Thermal: status %d, adaptive cap %u, effective limit %u\n",
                             status, limiter.cap, limiter.apply(fps));
             }
@@ -205,11 +200,13 @@ void FlipThread() {
     } thermal;
 #endif
     const auto current_limit = [&] {
-        if (limit_fixed) return preset_limit;
+        if (limit_fixed) return fixed_limit;
+        const u32 hz = VwDisplay::hz();
+        const u32 preset_limit = VwDisplay::preset_limit(uncapped, hz);
         const u32 menu = u32(std::max(VwSettings::Get().fps_limit.load(std::memory_order_relaxed), 0));
         const u32 selected = menu && (!preset_limit || menu < preset_limit) ? menu : preset_limit;
 #ifdef __ANDROID__
-        return thermal.adjust(selected);
+        return thermal.adjust(selected, hz);
 #else
         return selected;
 #endif
