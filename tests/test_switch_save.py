@@ -29,7 +29,7 @@ def switch_save(slot_byte=1):
 
 
 def global_data():
-    g = bytearray(0x1818 + 100 * 0x48)
+    g = bytearray(1_671_256)
     g[4:8] = b'UCSG'
     return g
 

@@ -16,7 +16,7 @@ class SaveBackupTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.user = Path(self.temp.name)
-        self.save = self.user / 'savedata' / '1' / 'CUSA36381' / 'AUTOSAVE' / 'data.bin'
+        self.save = self.user / 'savedata' / '1' / 'CUSA36381' / 'SAVEDATA0' / 'UCSAVEFILE.DATA'
         self.clock = datetime.datetime(2026, 10, 9, 18, 0, 0)
 
     def tearDown(self):
@@ -25,6 +25,35 @@ class SaveBackupTest(unittest.TestCase):
     def tick(self):
         self.clock += datetime.timedelta(minutes=1)
         return self.clock
+
+    def test_reject_debris_and_links_before_safety_copy(self):
+        from unittest.mock import patch
+        write(self.save, 'current')
+        source = save_backup.backups_dir(self.user) / '20261009-180000'
+        write(source / 'junk.txt', 'debris')
+        with patch.object(save_backup, '_copy') as copy:
+            with self.assertRaises(ValueError):
+                save_backup.restore(self.user, source.name)
+            link = source / self.save.relative_to(self.user / 'savedata')
+            link.parent.mkdir(parents=True)
+            link.symlink_to(self.save)
+            with self.assertRaises(ValueError):
+                save_backup.restore(self.user, source.name)
+            copy.assert_not_called()
+        (self.save.parent / 'link').symlink_to(self.user)
+        with self.assertRaises(ValueError):
+            save_backup.backup(self.user)
+        self.assertEqual(self.save.read_text(), 'current')
+
+    def test_staging_parents(self):
+        from unittest.mock import patch
+        write(self.save, 'before')
+        with patch.object(tempfile, 'mkdtemp', wraps=tempfile.mkdtemp) as stage:
+            old = save_backup.backup(self.user)
+            write(self.save, 'after')
+            save_backup.restore(self.user, old.name)
+        self.assertEqual([c.kwargs.get('dir', c.args[-1] if c.args else None) for c in stage.call_args_list],
+                         [save_backup.backups_dir(self.user)] * 2 + [self.user])
 
     def test_copies_savedata(self):
         write(self.save, 'v1')

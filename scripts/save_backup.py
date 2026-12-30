@@ -23,6 +23,8 @@ def backups_dir(user_dir):
 def list_backups(user_dir):
     """Backup names, newest first."""
     root = backups_dir(user_dir)
+    if root.is_symlink():
+        raise ValueError('Unsafe backup directory.')
     if not root.is_dir():
         return []
     snapshots = []
@@ -33,8 +35,24 @@ def list_backups(user_dir):
     return [name for _, _, name in sorted(snapshots, reverse=True)]
 
 
+def check_tree(root):
+    if root.is_symlink() or any(p.is_symlink() for p in root.rglob('*')):
+        raise ValueError('Save folders cannot contain symbolic links.')
+
+
 def _has_saves(savedata):
-    return savedata.is_dir() and any(p.is_file() for p in savedata.rglob('*'))
+    check_tree(savedata)
+    if (savedata / '1/.CUSA36381-import').exists():
+        raise ValueError('Recover the interrupted save import first.')
+    return any(p.is_file() and p.stat().st_size > 0
+               for pattern in ('*/CUSA36381/GLOBALDATA/UCGLOBALDATA.DAT',
+                               '*/CUSA36381/SAVEDATA*/UCSAVEFILE.DATA')
+               for p in savedata.glob(pattern))
+
+
+def _stage(source, incoming):
+    shutil.copytree(source, incoming, symlinks=True)
+    check_tree(incoming)
 
 
 def _prune(user_dir, keep=KEEP):
@@ -59,14 +77,16 @@ def _copy(user_dir, now):
     while target.exists() or target.is_symlink():
         n += 1
         target = root / f'{base}-{n}'
-    with tempfile.TemporaryDirectory(prefix='.backup-', dir=user_dir) as staging:
+    with tempfile.TemporaryDirectory(prefix='.backup-', dir=root) as staging:
         incoming = Path(staging) / 'incoming'
-        shutil.copytree(savedata, incoming)
+        _stage(savedata, incoming)
         incoming.replace(target)
     return target
 
 
 def _same_files(a, b):
+    check_tree(a)
+    check_tree(b)
     files = sorted(p.relative_to(a) for p in a.rglob('*') if p.is_file())
     return files == sorted(p.relative_to(b) for p in b.rglob('*') if p.is_file()) and \
         all(filecmp.cmp(a / f, b / f, shallow=False) for f in files)
@@ -91,14 +111,14 @@ def restore(user_dir, name, now=None):
     source = backups_dir(user_dir) / name
     savedata = Path(user_dir) / 'savedata'
     # Pruning waits until the copy is done: the restored backup may be the oldest one.
-    safety = _copy(user_dir, now)
     if not _has_saves(source):
         raise ValueError('Empty backup. Current saves have been preserved.')
+    safety = _copy(user_dir, now)
     staging = Path(tempfile.mkdtemp(prefix='restore-', dir=user_dir))
     previous = staging / 'previous'
     installed = False
     try:
-        shutil.copytree(source, staging / 'incoming')
+        _stage(source, staging / 'incoming')
         if savedata.exists():
             savedata.rename(previous)
         try:

@@ -30,7 +30,7 @@ class StageImport(unittest.TestCase):
                 stage = bytearray(make_save(8))
                 stage[0x2c] = 3
                 (source / 'UCSAVEFILE08.DAT').write_bytes(stage)
-                previous = switch_save.import_save(user, 8, bytes(switch_save.PS4_SIZE))
+                previous = switch_save.import_save(user, 8, switch_save.convert(make_save(8)))
                 before = index.read_bytes()
                 with patch.dict(os.environ, VW_USER_DIR=str(user)), patch.object(vw_launcher, 'tk_root'), \
                         patch('tkinter.messagebox.askyesnocancel', return_value=choice), \
@@ -38,7 +38,7 @@ class StageImport(unittest.TestCase):
                         patch('tkinter.messagebox.showinfo'):
                     self.assertEqual(vw_launcher.import_switch_saves(data, source), 0)
                 self.assertEqual((title / 'SAVEDATA7').exists(), 7 in expected)
-                self.assertEqual(previous.read_bytes()[4:8] == b'UCSD', 8 in expected)
+                self.assertEqual(previous.read_bytes()[0x2c] == 3, 8 in expected)
                 if 8 not in expected:
                     offset = switch_save.TABLE + 8 * switch_save.RECORD
                     self.assertEqual(index.read_bytes()[offset:], before[offset:])

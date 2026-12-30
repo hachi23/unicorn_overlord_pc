@@ -114,7 +114,12 @@ class GatheringSpots(unittest.TestCase):
             data[0x2eea90:0x2eea9d] = b'Script/ST_OW_'
             original = ss.import_save(user, 8, data)
             before = index.read_bytes()
-            for slot in (0, 8, 100):
+            index.write_bytes(before[:-1])
+            with self.assertRaises(ValueError):
+                ss.recover_stage(user, 8, 9)
+            self.assertFalse((user / 'savedata_backups').exists())
+            index.write_bytes(before)
+            for slot in (False, True, 0, 8, 100):
                 with self.assertRaises(ValueError):
                     ss.recover_stage(user, 8, slot)
             with patch.object(Path, 'replace', side_effect=OSError('write failed')):

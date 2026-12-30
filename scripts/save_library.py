@@ -10,20 +10,29 @@ import zipfile
 
 import save_backup
 import switch_save as ss
+from save_transaction import GLOBAL_SIZE, validate
 
 SAVE = 'UCSAVEFILE.DATA'
 GLOBAL = 'UCGLOBALDATA.DAT'
 FORMAT = 'uosave-1'
-GLOBAL_SIZE = 1671256
+MAX_ARCHIVE_BYTES = 2 * ss.PS4_SIZE
 
 
-def validate(data):
-    if len(data) != ss.PS4_SIZE or struct.unpack_from('<4sII', data, 4) != (ss.MAGIC, ss.VERSION, ss.PS4_SIZE):
-        raise ValueError('Incompatible or incomplete desktop save.')
+def _read_entry(archive, name, limit):
+    info = archive.getinfo(name)
+    if info.flag_bits & 1 or info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        raise ValueError('Encrypted or unsupported save archive.')
+    if info.file_size > limit:
+        raise ValueError('Oversized save entry.')
+    with archive.open(info) as stream:
+        data = stream.read(limit + 1)
+    if len(data) != info.file_size or len(data) > limit:
+        raise ValueError('Unexpected save data size.')
+    return data
 
 
 def slot_file(user, slot):
-    if not 0 <= slot < ss.SLOTS:
+    if type(slot) is not int or not 0 <= slot < ss.SLOTS:
         raise ValueError('Invalid source slot.')
     return ss.title_dir(user) / f'SAVEDATA{slot}' / SAVE
 
@@ -69,12 +78,14 @@ def export_slot(user, slot, path):
 
 def read_archive(path):
     sizes = {SAVE: ss.PS4_SIZE, 'progress.bin': 4096}
+    if Path(path).stat().st_size > MAX_ARCHIVE_BYTES:
+        raise ValueError('Oversized save archive.')
     with zipfile.ZipFile(path) as archive:
         if sorted(archive.namelist()) != sorted([*sizes, 'manifest.json']):
             raise ValueError('Unexpected save archive contents.')
         if archive.getinfo('manifest.json').file_size > 4096:
             raise ValueError('Invalid save manifest.')
-        meta = json.loads(archive.read('manifest.json'))
+        meta = json.loads(_read_entry(archive, 'manifest.json', 4096))
         if (not isinstance(meta, dict) or meta.get('format') != FORMAT or meta.get('title') != 'CUSA36381'
                 or not isinstance(meta.get('sha256'), dict)):
             raise ValueError('Incompatible save archive.')
@@ -82,7 +93,7 @@ def read_archive(path):
         for name, size in sizes.items():
             if archive.getinfo(name).file_size != size:
                 raise ValueError('Unexpected save data size.')
-            content = archive.read(name)
+            content = _read_entry(archive, name, size)
             if hashlib.sha256(content).hexdigest() != meta['sha256'].get(name):
                 raise ValueError('Save checksum mismatch.')
             entries[name] = content
@@ -92,7 +103,7 @@ def read_archive(path):
 
 def copy_to_empty(user, destination, data, progress=None):
     validate(data)
-    if not 1 <= destination < ss.SLOTS:
+    if type(destination) is not int or not 1 <= destination < ss.SLOTS:
         raise ValueError('Choose a manual slot from 1 to 99.')
     target = slot_file(user, destination)
     index = ss.title_dir(user) / 'GLOBALDATA' / GLOBAL
@@ -136,7 +147,7 @@ def copy_to_empty(user, destination, data, progress=None):
 
 def remove_slot(user, slot):
     """Remove a manual slot after snapshotting the whole save set."""
-    if not 1 <= slot < ss.SLOTS:
+    if type(slot) is not int or not 1 <= slot < ss.SLOTS:
         raise ValueError('Only manual slots can be deleted.')
     target = slot_file(user, slot)
     if target.is_symlink() or target.parent.is_symlink() or set(target.parent.iterdir()) != {target}:
@@ -147,7 +158,7 @@ def remove_slot(user, slot):
     original = index.read_bytes()
     offset = ss.TABLE + slot * ss.RECORD
     if (len(original) != GLOBAL_SIZE or original[4:8] != b'UCSG'
-            or original[offset + 4:offset + 8] != ss.MAGIC or data[16] != slot):
+            or original[offset:offset + ss.RECORD] != data[:ss.RECORD] or data[16] != slot):
         raise ValueError('Slot and index disagree. No changes made.')
     # Use an empty record from this installation, including its sentinel fields.
     records = (original[i:i + ss.RECORD] for i in range(ss.TABLE, ss.TABLE + ss.SLOTS * ss.RECORD, ss.RECORD))

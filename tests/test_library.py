@@ -37,6 +37,44 @@ class SaveLibrary(unittest.TestCase):
         self.source = ss.import_save(self.user, 7, self.save)
         self.path = self.user / 'save.uosave'
 
+    def test_archive_limits_and_methods(self):
+        import warnings
+        lib.export_slot(self.user, 7, self.path)
+        with patch.object(lib, 'MAX_ARCHIVE_BYTES', 1), self.assertRaises(ValueError):
+            lib.read_archive(self.path)
+        with patch.object(zipfile.ZipFile, 'read', side_effect=AssertionError):
+            lib.read_archive(self.path)
+        with patch.object(zipfile.ZipFile, 'getinfo', autospec=True) as info:
+            info.return_value.flag_bits = 1
+            info.return_value.file_size = 1
+            with self.assertRaisesRegex(ValueError, 'Encrypted'):
+                lib.read_archive(self.path)
+        with warnings.catch_warnings(), zipfile.ZipFile(self.path, 'a') as z:
+            warnings.simplefilter('ignore', UserWarning)
+            z.writestr('manifest.json', '{}')
+        with self.assertRaises(ValueError):
+            lib.read_archive(self.path)
+        with zipfile.ZipFile(self.path, 'w', compression=zipfile.ZIP_BZIP2) as z:
+            for name in ('manifest.json', lib.SAVE, 'progress.bin'):
+                z.writestr(name, b'{}')
+        with self.assertRaisesRegex(ValueError, 'unsupported'):
+            lib.read_archive(self.path)
+
+    def test_refuse_mismatched_and_full_index(self):
+        index = bytearray(self.index.read_bytes())
+        for slot in range(ss.SLOTS):
+            at = ss.TABLE + slot * ss.RECORD
+            index[at:at + ss.RECORD] = self.save[:ss.RECORD]
+            index[at + 16] = slot
+        for message in ('No empty record', 'disagree'):
+            self.index.write_bytes(index)
+            with self.assertRaisesRegex(ValueError, message):
+                lib.remove_slot(self.user, 7)
+            self.assertEqual(self.source.read_bytes(), self.save)
+            self.assertEqual(self.index.read_bytes(), index)
+            index[ss.TABLE + 7 * ss.RECORD + 44] ^= 1
+        self.assertEqual(save_backup.list_backups(self.user), [])
+
     def test_archive_round_trip(self):
         self.assertEqual(lib.slots(self.user), {'7': '07  Map'})
         lib.export_slot(self.user, 7, self.path)

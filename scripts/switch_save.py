@@ -32,9 +32,10 @@ import tempfile
 from pathlib import Path
 
 import switch_names
+import save_transaction
+from save_transaction import MAGIC, VERSION, PS4_SIZE, TABLE, RECORD, SLOTS, NoGlobalData, title_dir
 
-PS4_SIZE, SWITCH_SIZE = 0x4DF720, 0x4E2410
-MAGIC, VERSION = b'UCSD', 0x1C50D5
+SWITCH_SIZE = 0x4E2410
 SUB = 0x1FB880              # the sub-struct holding the town records (same place on both)
 TOWNS = 350
 # (PS4 offset, Switch offset, bytes) copied as they are; the arrays between are converted.
@@ -149,15 +150,6 @@ def _convert_with_count(switch, keys):
     return bytes(ps4), translated
 
 
-# The Load list comes from GLOBALDATA/UCGLOBALDATA.DAT: 100 records of 0x48 bytes at 0x1818, one
-# per slot; a used one is the first 0x48 bytes of the slot's save (folder SAVEDATA<n>).
-TABLE, RECORD, SLOTS = 0x1818, 0x48, 100
-
-
-def title_dir(user_dir):
-    return Path(user_dir) / 'savedata' / '1' / 'CUSA36381'
-
-
 # UCGLOBALDATA.DAT starts the same on both builds, up to the Load list. Its first block
 # (0x10..0x1010, one memset in the PS4 init at 0x510e80) is the record kept across playthroughs:
 # +0x3C is "cleared once", which makes New Game offer the fifth difficulty (UcUI_DifficultyChoice
@@ -202,37 +194,13 @@ def import_records(user_dir, switch_global_data):
     """Copies the Switch clear record and Library (RECORDS) into the port's UCGLOBALDATA.DAT."""
     if not is_switch_global(switch_global_data):
         raise ValueError('not a Switch UCGLOBALDATA.DAT (expected %d bytes with a UCSG header)' % SWITCH_GLOBAL_SIZE)
-    glob = title_dir(user_dir) / 'GLOBALDATA' / 'UCGLOBALDATA.DAT'
-    g = bytearray(glob.read_bytes())
-    if g[4:8] != b'UCSG':
-        raise ValueError('%s: no UCSG header' % glob)
-    a, b = RECORDS
-    g[a:b] = switch_global_data[a:b]
-    glob.write_bytes(bytes(g))
-
-
-class NoGlobalData(ValueError):
-    """The game has not made its save data yet."""
+    save_transaction.commit(user_dir, [], switch_global_data[slice(*RECORDS)])
 
 
 def import_save(user_dir, slot, ps4_save):
-    """Writes a PS4 save (bytes) to slot n and lists it in the Load screen."""
-    if not 0 <= slot < SLOTS:
-        raise ValueError('slot must be 0..%d' % (SLOTS - 1))
-    glob = title_dir(user_dir) / 'GLOBALDATA' / 'UCGLOBALDATA.DAT'
-    if not glob.is_file():
-        raise NoGlobalData('Start the game once and reach the title screen first: '
-                           'the port has no save data yet.')
-    g = bytearray(glob.read_bytes())
-    if g[4:8] != b'UCSG':
-        raise ValueError('%s: no UCSG header' % glob)
-    folder = title_dir(user_dir) / ('SAVEDATA%d' % slot)
-    folder.mkdir(exist_ok=True)
-    target = folder / 'UCSAVEFILE.DATA'
-    target.write_bytes(ps4_save)
-    g[TABLE + slot * RECORD:TABLE + (slot + 1) * RECORD] = ps4_save[:RECORD]
-    glob.write_bytes(bytes(g))
-    return target
+    """Install one desktop save. As before, the caller owns backup policy."""
+    save_transaction.commit(user_dir, [(slot, ps4_save)], backup=False)
+    return title_dir(user_dir) / f'SAVEDATA{slot}' / 'UCSAVEFILE.DATA'
 
 
 SAVE_NAME = re.compile(r'UCSAVEFILE(\d\d)(?:_AUTOSAVE)?\.DAT', re.I)
@@ -265,28 +233,33 @@ def is_stage_save(path):
     return header[4:8] == MAGIC and header[0x2c:0x30] == b'\x03\0\0\0'
 
 
-def import_all(source, user_dir, slot=None, eboot=None, *, selected=None, game_dir=None, report=None):
-    """Converts and imports the Switch saves at `source`; returns [(slot, Switch file)]."""
+def import_all(source, user_dir, slot=None, eboot=None, *, selected=None, game_dir=None, report=None,
+               import_progress=True):
+    """Converts and imports the Switch saves at `source`; returns [(slot, Switch file)].
+    Pass import_progress=False to preserve desktop clear and Library records."""
     files = switch_files(source) if selected is None else selected
     if not files:
         raise ValueError('%s: no Switch save (UCSAVEFILE*.DAT) found' % source)
-    if len(files) == 1 and slot is not None:
+    if type(import_progress) is not bool:
+        raise ValueError('Expected a boolean progression choice.')
+    if slot is not None:
+        if len(files) != 1:
+            raise ValueError('A slot override requires exactly one Switch save.')
         files = [(slot, files[0][1])]
     if any(s is None for s, _ in files):
         raise ValueError('give the slot for %s' % files[0][1].name)
+    save_transaction.validate_slots(s for s, _ in files)
     keys = switch_names.dictionary(eboot or Path(user_dir).resolve().parent / 'out' / 'eboot.elf', game_dir)
     # Convert all slots before writing any of them.
     converted = [(s, path, *_convert_with_count(path.read_bytes(), keys)) for s, path in files]
-    records = switch_global(source, selected=files)
-    if not title_dir(user_dir).joinpath('GLOBALDATA', 'UCGLOBALDATA.DAT').is_file():
-        raise NoGlobalData('Start the game once and reach the title screen first: '
-                           'the port has no save data yet.')
-    from save_backup import backup
-    backup(user_dir)
+    records = switch_global(source, selected=files) if import_progress else None
+    progress = None
     if records:
-        import_records(user_dir, records.read_bytes())
-    for s, path, data, _ in converted:
-        import_save(user_dir, s, data)
+        raw = records.read_bytes()
+        if not is_switch_global(raw):
+            raise ValueError('Switch global data changed during import.')
+        progress = raw[slice(*RECORDS)]
+    save_transaction.commit(user_dir, [(s, data) for s, _, data, _ in converted], progress)
     if report is not None:
         report.update(known_names=sum(v is not None for v in keys.values()),
                       translated={s: count for s, _, _, count in converted})
@@ -296,7 +269,7 @@ def import_all(source, user_dir, slot=None, eboot=None, *, selected=None, game_d
 def repair(user_dir, slot, eboot=None, *, game_dir=None, allow_partial=False):
     """Repair a previously imported slot without resetting subsequent progress."""
     from save_backup import backup
-    if not 0 <= slot < SLOTS:
+    if type(slot) is not int or not 0 <= slot < SLOTS:
         raise ValueError('slot must be 0..99')
     path = title_dir(user_dir) / f'SAVEDATA{slot}' / 'UCSAVEFILE.DATA'
     data = bytearray(path.read_bytes())
@@ -324,7 +297,8 @@ def repair(user_dir, slot, eboot=None, *, game_dir=None, allow_partial=False):
 def recover_stage(user_dir, slot, destination, eboot=None, *, game_dir=None):
     """Create a separate overworld slot for a Switch battle that cannot resume."""
     from save_backup import backup
-    if not 0 <= slot < SLOTS or not 1 <= destination < SLOTS or slot == destination:
+    if (type(slot) is not int or not 0 <= slot < SLOTS or type(destination) is not int
+            or not 1 <= destination < SLOTS or slot == destination):
         raise ValueError('Choose a different empty manual slot from 1 to 99.')
     title = title_dir(user_dir)
     source = title / f'SAVEDATA{slot}' / 'UCSAVEFILE.DATA'
@@ -338,7 +312,7 @@ def recover_stage(user_dir, slot, destination, eboot=None, *, game_dir=None):
     original = index.read_bytes()
     offset = TABLE + destination * RECORD
     record = original[offset:offset + RECORD]
-    if (original[4:8] != b'UCSG' or len(record) != RECORD
+    if (len(original) != save_transaction.GLOBAL_SIZE or original[4:8] != b'UCSG'
             or (any(record) and record[4:8] != b'FNSD')):
         raise ValueError('The destination is occupied or the save index is invalid.')
     folder = title / f'SAVEDATA{destination}'
