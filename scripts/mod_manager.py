@@ -100,6 +100,26 @@ def _review_payloads(owners, cancelled):
     return 'IDENTICAL' if len(digests) == 1 else 'DIFFERENT'
 
 
+def _translation_overlaps(owners, cancelled):
+    """Compare consecutive writers of each entry, even across unrelated mods."""
+    writers, overlaps = {}, {}
+    remaining = 2 * mod_tools.SHEET_REVIEW_LIMIT
+    for name, (_, path, _) in owners.items():
+        if cancelled():
+            return None
+        current, size = mod_tools.review_sheet(path, cancelled=cancelled,
+                                               limit=min(mod_tools.SHEET_REVIEW_LIMIT, remaining))
+        remaining -= size
+        for number, text in current.items():
+            if cancelled():
+                return None
+            if number in writers:
+                previous, old = writers[number]
+                overlaps.setdefault((previous, name, old == text), []).append(number)
+            writers[number] = name, text
+    return overlaps
+
+
 class ModManagerModel:
     """Headless state & operations for the Mod Manager (fully unit-testable without a display)."""
 
@@ -229,6 +249,25 @@ class ModManagerModel:
             if len(owners) < 2:
                 continue
             order = ' → '.join(owners)
+            if archive is None and key.partition('/')[0] in sheet_folders and key.endswith('.json'):
+                try:
+                    matches = _translation_overlaps(owners, cancelled)
+                except (OSError, ValueError, RecursionError):
+                    warnings.append(f'[UNVERIFIED] {key} — {order}')
+                    continue
+                if matches is None:
+                    return []
+                if not matches:
+                    identical.append(f'[DISJOINT] {key} — {order}')
+                for (first, last, same), numbers in matches.items():
+                    sample = ', '.join(str(n) for n in sorted(numbers)[:8])
+                    if len(numbers) > 8:
+                        sample += ', …'
+                    count = '1 entry' if len(numbers) == 1 else f'{len(numbers)} entries'
+                    status = 'IDENTICAL' if same else 'CONFLICT'
+                    group = identical if same else conflicts
+                    group.append(f'[{status}] {key} — {first} → {last} ({count}: {sample})')
+                continue
             if all(entry is None for _, _, entry in owners.values()):
                 warnings.append(f'{key} — {order}')
                 continue
@@ -273,6 +312,26 @@ class ModManagerModel:
         return mod_tools.cmd_import(
             Path(source), self.mods_dir, name=name, game_dir=self.game_dir, overwrite=overwrite)
 
+    def inventory(self, name, *, cancelled=lambda: False):
+        """Compare paths and sizes against the installed base and patch archives."""
+        if cancelled():
+            return []
+        if not self.game_dir:
+            raise ValueError('Choose the game folder before reviewing files.')
+        changes = mod_tools.cmd_diff(self.mods_dir / name, self.game_dir, cancelled=cancelled)
+        rows = []
+        for kind, path, before, after in changes:
+            if cancelled():
+                return []
+            if kind == 'modified':
+                rows.append(f'[Existing path] {path} ({before} → {after} bytes)')
+            elif kind == 'text-json':
+                count = '1 entry' if after == 1 else f'{after} entries'
+                rows.append(f'[Translation] {path} ({count})')
+            else:
+                rows.append(f'[Outside base/patch] {path} ({after} bytes)')
+        return rows
+
     def validate_mod(self, name):
         """Validate installed mod `name`."""
         return mod_tools.cmd_validate(self.mods_dir / name, self.game_dir)
@@ -311,7 +370,7 @@ def _open_folder(path):
         subprocess.Popen(['xdg-open', str(path)])
 
 
-def show_review(root, model):
+def show_review(root, model, *, inventory=None):
     """Keep the mod list modal while scanning. Only the main thread touches Tk."""
     import tkinter as tk
     from tkinter import ttk
@@ -319,11 +378,11 @@ def show_review(root, model):
     from threading import Event, Thread
 
     window = tk.Toplevel(root)
-    window.title('Load order review')
+    window.title(f'File inventory — {inventory}' if inventory else 'Load order review')
     window.transient(root)
     window.geometry('720x400')
     text = ScrolledText(window, wrap='word', padx=10, pady=10)
-    text.insert('1.0', 'Checking enabled mods…')
+    text.insert('1.0', 'Reading files…' if inventory else 'Checking enabled mods…')
     text.configure(state='disabled')
     text.pack(fill='both', expand=True)
     cancelled = Event()
@@ -331,6 +390,10 @@ def show_review(root, model):
 
     def scan():
         try:
+            if inventory:
+                rows = model.inventory(inventory, cancelled=cancelled.is_set)
+                result.append('\n'.join(rows) or 'No mounted files found.')
+                return
             rows = model.check_order(cancelled=cancelled.is_set)
             result.append('\n'.join(rows) or 'No conflicts or dependency warnings found.')
         except Exception as error:
@@ -591,6 +654,13 @@ def run_gui(mods_dir, config_path, game_dir=None, title='Unicorn Overlord — Mo
 
     def profile(action):
         try:
+            if action == 'inventory':
+                name = selected_name()
+                if name:
+                    show_review(root, model, inventory=name)
+                else:
+                    messagebox.showinfo('File inventory', 'Select a mod first.', parent=root)
+                return
             if action == 'check':
                 show_review(root, model)
                 return
@@ -606,7 +676,8 @@ def run_gui(mods_dir, config_path, game_dir=None, title='Unicorn Overlord — Mo
 
     profiles = ttk.Frame(main_frame)
     profiles.pack(fill='x', pady=(6, 0))
-    for action, label in [('save', 'Save profile'), ('load', 'Load profile'), ('check', 'Check conflicts')]:
+    for action, label in [('save', 'Save profile'), ('load', 'Load profile'), ('check', 'Check conflicts'),
+                          ('inventory', 'File inventory')]:
         ttk.Button(profiles, text=label, command=lambda a=action: profile(a)).pack(side='left', padx=(0, 6))
 
     tree.bind('<<TreeviewSelect>>', update_details)

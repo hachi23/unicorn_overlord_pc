@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import struct
 import sys
+import tempfile
 
 import cpk
 
@@ -60,17 +61,29 @@ def build(strings, template):
     return bytes(body) + FOOTER
 
 
-def apply(data, overrides, name='sheet'):
-    """`data` (an FMSB file) with the entries in `overrides` ({"<entry>": text}) replaced."""
-    strings = parse(data)
+def entries(overrides, name, count=None):
+    """Normalize numbered writes. Only the loader knows the installed sheet length."""
     if not isinstance(overrides, dict):
         raise ValueError(f'{name}: expected an object of "<entry number>": "<text>"')
     for key, text in overrides.items():
-        if not str(key).isdigit() or int(key) >= len(strings):
-            raise ValueError(f'{name}: no entry {key} (the sheet has {len(strings)})')
+        if not str(key).isdecimal():
+            raise ValueError(f'{name}: no entry {key}')
+        number = int(key)
+        if count is not None and number >= count:
+            raise ValueError(f'{name}: no entry {key} (the sheet has {count})')
         if not isinstance(text, str):
             raise ValueError(f'{name}: entry {key} is not text')
-        strings[int(key)] = text
+        if '\0' in text:
+            raise ValueError(f'{name}: a text cannot contain a zero character')
+        text.encode('utf-8')
+        yield number, text
+
+
+def apply(data, overrides, name='sheet'):
+    """`data` (an FMSB file) with the entries in `overrides` ({"<entry>": text}) replaced."""
+    strings = parse(data)
+    for number, text in entries(overrides, name, len(strings)):
+        strings[number] = text
     return build(strings, data)
 
 
@@ -114,15 +127,24 @@ def export(game, out, archive_name='Unicorn_TW.CPK'):
     source = cpk.child_file(game, archive_name)
     archive = cpk.Archive(source)
     folder = Path(out) / 'MsgSheet'
-    folder.mkdir(parents=True, exist_ok=True)
-    count = 0
-    for name in sorted(archive.files):
-        if not (name.startswith('MsgSheet/') and name.endswith('.fms')):
-            continue
-        strings = parse(archive.extract(name))
-        text = json.dumps({str(i): s for i, s in enumerate(strings)}, ensure_ascii=False, indent=1)
-        (folder / (Path(name).stem + '.json')).write_text(text + '\n', encoding='utf-8')
-        count += 1
+    if folder.exists() or folder.is_symlink():
+        raise FileExistsError(f'{folder} already exists. Choose a fresh export folder.')
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=folder.parent) as temp:
+        pending = Path(temp) / 'MsgSheet'
+        pending.mkdir()
+        count = 0
+        for name in sorted(archive.files):
+            if not (name.startswith('MsgSheet/') and name.endswith('.fms')):
+                continue
+            strings = parse(archive.extract(name))
+            text = json.dumps({str(i): s for i, s in enumerate(strings)}, ensure_ascii=False, indent=1)
+            with (pending / (Path(name).stem + '.json')).open('x', encoding='utf-8') as output:
+                output.write(text + '\n')
+            count += 1
+        if not count:
+            raise ValueError(f'No text sheets in {archive_name}')
+        pending.rename(folder)
     return count
 
 

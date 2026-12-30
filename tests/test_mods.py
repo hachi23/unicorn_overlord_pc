@@ -262,6 +262,24 @@ class ModTests(unittest.TestCase):
         self.assertTrue(mods.english_text(self.game / 'Unicorn_CN.CPK'))
         self.assertFalse(mods.english_text(self.game / 'Unicorn_TW.CPK'))
 
+    def test_template_export_preserves_existing_work_and_discards_partial_results(self):
+        import fms
+        game_text = self.game / 'Unicorn_TW.CPK'
+        template = b'FMSB' + bytes(4) + (32).to_bytes(4, 'little') + bytes(8) + bytes([1]) + bytes(11)
+        sheet = fms.build(['Original'], template)
+        self.archive(game_text, {'MsgSheet/Menu.fms': sheet})
+        dest = self.root / 'template'
+        self.assertEqual(fms.export(self.game, dest), 1)
+        menu = dest / 'MsgSheet/Menu.json'
+        menu.write_text('edited')
+        with self.assertRaises(FileExistsError):
+            fms.export(self.game, dest)
+        self.assertEqual(menu.read_text(), 'edited')
+        self.archive(game_text, {'MsgSheet/Menu.fms': sheet, 'MsgSheet/Z.fms': b'bad'})
+        with self.assertRaises(ValueError):
+            fms.export(self.game, self.root / 'another')
+        self.assertFalse((self.root / 'another/MsgSheet').exists())
+
     def test_translation_sheets_merged_into_language_archives(self):
         import fms
         merge = {'archives': (), 'into': ('Unicorn_TW.CPK', 'Unicorn_CN.CPK'), 'folders': ('MsgSheet',)}

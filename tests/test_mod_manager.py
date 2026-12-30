@@ -118,6 +118,29 @@ class ModManagerModelTests(unittest.TestCase):
         (folder / name).parent.mkdir(parents=True, exist_ok=True)
         mods.cpk.write(folder / name, {key: (source, key) for key in entries})
 
+    def test_inventory_distinguishes_matching_paths_from_new_files(self):
+        key = 'Script/Test.asb'
+        self._archive('base', 'Unicorn.CPK', {key: b'unchanged'})
+        self.model.game_dir = self.mods_dir / 'base'
+        self._archive('Mod', 'Unicorn.CPK', {key: b'unchanged', 'Script/A.asb': b'new'})
+        with patch('patches.game_title_id', return_value='CUSA36381'):
+            self.assertEqual(self.model.inventory('Mod'), [
+                '[Outside base/patch] Unicorn.CPK:Script/A.asb (3 bytes)',
+                '[Existing path] Unicorn.CPK:Script/Test.asb (9 → 9 bytes)'])
+            self.assertEqual(self.model.inventory('Mod', cancelled=lambda: True), [])
+
+    def test_inventory_counts_effective_translation_entries(self):
+        self._archive('base', 'Unicorn.CPK', {'Script/Test.asb': b'data'})
+        self.model.game_dir = self.mods_dir / 'base'
+        sheet = self.mods_dir / 'Mod/MsgSheet/Menu.json'
+        sheet.parent.mkdir(parents=True)
+        sheet.write_text('{"01":"first","1":"last"}')
+        with patch('patches.game_title_id', return_value='CUSA36381'):
+            self.assertEqual(self.model.inventory('Mod'), ['[Translation] MsgSheet/Menu.json (1 entry)'])
+            sheet.write_text('["invalid"]')
+            with self.assertRaisesRegex(ValueError, 'expected an object'):
+                self.model.inventory('Mod')
+
     def test_archive_review_compares_extracted_entries_and_keeps_owner_order(self):
         raw = b'a' * 256
         packed = b'CRILAYLA' + bytes(8) + raw
@@ -209,6 +232,39 @@ class ModManagerModelTests(unittest.TestCase):
                 self.assertEqual(self.model.check_order(), [])
                 self.model.toggle('Bad')
                 self.assertEqual(manifest.read_bytes(), invalid)
+
+    def test_loose_translation_review_tracks_numbers_in_load_order(self):
+        self.model.game_dir = self.root / 'game'
+        self.model.game_dir.mkdir()
+        for name, entries in [('A', {'02': 'old', '1': 'same'}), ('B', {'3': 'other'}),
+                              ('C', {'2': 'new', '1': 'same'})]:
+            path = self.mods_dir / name / 'MsgSheet/Menu.json'
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps(entries), encoding='utf-8-sig')
+        with patch('patches.game_title_id', return_value='CUSA36381'):
+            self.assertEqual(self.model.check_order(), [
+                '[CONFLICT] msgsheet/menu.json — A → C (1 entry: 2)',
+                '[IDENTICAL] msgsheet/menu.json — A → C (1 entry: 1)'])
+            self.model.toggle('C')
+            self.assertEqual(self.model.check_order(), [
+                '[DISJOINT] msgsheet/menu.json — A → B'])
+            (self.mods_dir / 'B/MsgSheet/Menu.json').write_text('{"1":null}')
+            self.assertEqual(self.model.check_order(), [
+                '[UNVERIFIED] msgsheet/menu.json — A → B'])
+
+    def test_translation_review_limits_entry_samples_and_bytes(self):
+        self.model.game_dir = self.root / 'game'
+        self.model.game_dir.mkdir()
+        for name in ('A', 'B'):
+            path = self.mods_dir / name / 'MsgSheet/Menu.json'
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps({str(n): name for n in reversed(range(12))}))
+        with patch('patches.game_title_id', return_value='CUSA36381'):
+            self.assertEqual(self.model.check_order(), [
+                '[CONFLICT] msgsheet/menu.json — A → B (12 entries: 0, 1, 2, 3, 4, 5, 6, 7, …)'])
+            with patch('mod_tools.SHEET_REVIEW_LIMIT', 16):
+                self.assertEqual(self.model.check_order(), [
+                    '[UNVERIFIED] msgsheet/menu.json — A → B'])
 
     def test_shared_language_sheets_are_not_treated_as_disjoint_paths(self):
         self.model.game_dir = self.root / 'game'

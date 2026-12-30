@@ -58,7 +58,7 @@ def _names_for(game_dir):
     return set(DEFAULT_UO_NAMES)
 
 
-def _open_game_archives(game_dir, archive_name=None):
+def _open_game_archives(game_dir, archive_name=None, *, cancelled=None):
     """Return [(archive_filename, cpk.Archive)] in priority order (highest priority first)."""
     game_dir = Path(game_dir)
     if archive_name:
@@ -70,7 +70,7 @@ def _open_game_archives(game_dir, archive_name=None):
             p = cpk.child_file(game_dir, candidate)
         except OSError:
             continue
-        ordered.append((p.name, cpk.Archive(p)))
+        ordered.append((p.name, cpk.Archive(p, cancelled=cancelled)))
     if not ordered:
         raise ValueError(f'No UnicornPatch.CPK or Unicorn.CPK found in {game_dir}')
     return ordered
@@ -496,23 +496,47 @@ def cmd_validate(mod_dir, game_dir=None):
             'warnings': warnings, 'stats': stats}
 
 
-def cmd_diff(mod_dir, game_dir):
+SHEET_REVIEW_LIMIT = 16 * 1024 * 1024
+
+
+def review_sheet(path, *, cancelled, limit=SHEET_REVIEW_LIMIT):
+    """Read a bounded set of effective JSON writes, preserving last-writer semantics."""
+    with path.open('rb') as stream:
+        raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError(f'{path.name}: translation review size limit')
+    changes = json.loads(raw.decode('utf-8-sig'))
+    current = {}
+    for number, text in fms.entries(changes, path.name):
+        if cancelled():
+            return {}, 0
+        current[number] = text
+    return current, len(raw)
+
+
+def cmd_diff(mod_dir, game_dir, *, cancelled=lambda: False):
     """Compare a mod folder against vanilla files in `game_dir`."""
     mod_dir = Path(mod_dir)
     game_dir = Path(game_dir)
     names = mods.game_names(game_dir)
-    archives = _open_game_archives(game_dir)
+    archives = _open_game_archives(game_dir, cancelled=cancelled)
     vanilla = {}
     for _, arc in archives:
         for rel, (_, _, ext_size) in arc.files.items():
+            if cancelled():
+                return []
             vanilla.setdefault(rel.casefold(), (rel, arc, ext_size))
 
     changes = []
     for rel, src in mods.mod_files(mod_dir, names):
+        if cancelled():
+            return []
         suf = src.suffix.casefold()
         if suf == '.cpk':
-            arc = cpk.Archive(src)
+            arc = cpk.Archive(src, cancelled=cancelled)
             for internal, (_, _, ext_size) in sorted(arc.files.items()):
+                if cancelled():
+                    return []
                 k = internal.casefold()
                 if k in vanilla:
                     _, _, base_size = vanilla[k]
@@ -520,7 +544,7 @@ def cmd_diff(mod_dir, game_dir):
                 else:
                     changes.append(('added', f'{rel.name}:{internal}', 0, ext_size))
         elif rel.parts[0].casefold() == 'msgsheet' and suf == '.json':
-            overrides = json.loads(src.read_text(encoding='utf-8-sig'))
+            overrides, _ = review_sheet(src, cancelled=cancelled)
             changes.append(('text-json', rel.as_posix(), 0, len(overrides)))
         else:
             k = rel.as_posix().casefold()
