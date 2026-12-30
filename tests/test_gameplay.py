@@ -96,6 +96,8 @@ class GameplayTests(unittest.TestCase):
                 patch.object(patches, 'eboot_segments', return_value=self.segments):
             self.assertEqual(patches.compile_unicorn(args, 'CUSA36381'),
                              [(self.address, b'\x9f\x02'), (16, b'\xab')])
+            with patch.dict(os.environ, VW_SAFE_MODE='1', VW_GAMEPLAY_FILES='malformed'):
+                self.assertEqual(patches.compile_unicorn(args, 'CUSA36381'), [])
             xml.write_text(template.format(hex(self.address + patches.EBOOT_BASE)))
             with self.assertRaisesRegex(ValueError, 'overlaps'):
                 patches.compile_unicorn(args, 'CUSA36381')

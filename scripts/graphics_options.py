@@ -192,10 +192,11 @@ def prepare(config, state_path, restarted=False, *, deck=False):
 
 def safe_launch(env, out):
     """Keep the player's settings and graphics rollback state out of a recovery run."""
+    from mods import NATIVE_VALUES
     config = out / 'safe-mode.ini'
     _replace(config, 'renderer=native\nrender_resolution=720p\naspect_ratio=16:9\n'
              'display_mode=windowed\nvsync=0\nfps_limit=30\nanime4k=0\nfsr1=0\nrcas=0\n')
-    for key in ('VW_RENDER_SCALE', 'VW_HIGH_REFRESH', 'VW_VBLANK_HZ', 'UO_ECO', 'VW_ASPECT_RATIO',
+    for key in (*NATIVE_VALUES, 'VW_GAMEPLAY_FILES', 'VW_RENDER_SCALE', 'VW_HIGH_REFRESH', 'VW_VBLANK_HZ', 'UO_ECO', 'VW_ASPECT_RATIO',
                 'VW_FPS_LIMIT', 'VW_VSYNC', 'VW_ANIME4K', 'VW_FSR1', 'VW_RCAS', 'VW_FULLSCREEN', 'VW_SCREEN_FIT'):
         env.pop(key, None)
     env.update(VW_CONFIG=str(config), VW_RENDERER='native', VW_MODS_ENABLED='0',

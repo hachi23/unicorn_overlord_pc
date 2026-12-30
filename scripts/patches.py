@@ -235,6 +235,8 @@ def glyph_writes(a):
 
 def compile_unicorn(args, title):
     """External patches work even when this title ships no built-in XML."""
+    if os.environ.get("VW_SAFE_MODE") == "1":
+        return []
     import gameplay
     files = json.loads(os.environ.get('VW_GAMEPLAY_FILES', '[]'))
     version = game_app_version(args.game_dir)

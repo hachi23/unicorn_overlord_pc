@@ -191,7 +191,13 @@ class SaveLibrary(unittest.TestCase):
         path = self.user / 'vw.ini'
         path.write_text('render_resolution=4K')
         env = dict(VW_RENDER_SCALE='2', VW_CONFIG=str(path), VW_MODS_ENABLED='1')
+        import mods
+        env.update({key: '1' for key in mods.NATIVE_VALUES})
+        env.update(VW_GAMEPLAY_FILES='malformed', VW_UPDATES='0')
         graphics_options.safe_launch(env, self.user)
+        self.assertTrue(set(mods.NATIVE_VALUES).isdisjoint(env))
+        self.assertNotIn('VW_GAMEPLAY_FILES', env)
+        self.assertEqual(env['VW_UPDATES'], '0')
         self.assertEqual(path.read_text(), 'render_resolution=4K')
         self.assertEqual(env['VW_MODS_ENABLED'], '0')
         self.assertNotIn('VW_RENDER_SCALE', env)
