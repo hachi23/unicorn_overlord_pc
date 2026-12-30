@@ -121,6 +121,10 @@ def convert_spots(data, *, repair=False, allow_partial=False):
 
 def convert(switch, keys=None):
     """The PS4 save for a Switch save (bytes)."""
+    return _convert_with_count(switch, keys)[0]
+
+
+def _convert_with_count(switch, keys):
     if not is_switch_save(switch):
         raise ValueError('not a Switch Unicorn Overlord save (expected %d bytes with a UCSD header)' % SWITCH_SIZE)
     ps4 = bytearray(PS4_SIZE)
@@ -141,8 +145,8 @@ def convert(switch, keys=None):
             raise ValueError('table at 0x%X has values the PS4 save cannot hold' % s)
         struct.pack_into('<%dI' % count, ps4, p, *values)
     convert_spots(ps4)
-    switch_names.translate(ps4, switch_names.dictionary() if keys is None else keys, switch)
-    return bytes(ps4)
+    translated = switch_names.translate(ps4, switch_names.dictionary() if keys is None else keys, switch)
+    return bytes(ps4), translated
 
 
 # The Load list comes from GLOBALDATA/UCGLOBALDATA.DAT: 100 records of 0x48 bytes at 0x1818, one
@@ -168,16 +172,30 @@ def is_switch_global(data):
             and struct.unpack_from('<I', data, 8)[0] == VERSION)
 
 
-def switch_global(source):
-    """The Switch UCGLOBALDATA.DAT beside the saves at `source` (a folder searched like
-    switch_files, or a save file's folder), or None."""
-    source = Path(source)
-    folder = source.parent if source.is_file() else source
-    for path in (sorted(folder.glob('UCGLOBALDATA.DAT')) + sorted(folder.glob('*/UCGLOBALDATA.DAT'))
-                 + sorted(folder.glob('*/*/UCGLOBALDATA.DAT'))):
-        if is_switch_global(path.read_bytes()):
-            return path
-    return None
+def _dat_files(folder):
+    """Find JKSV exports up to two folders down, including mixed-case filenames on Linux."""
+    for prefix in ('', '*/', '*/*/'):
+        for path in sorted(folder.glob(prefix + '*.[Dd][Aa][Tt]')):
+            if path.is_file():
+                yield path
+
+
+def switch_global(source, *, selected=None):
+    """Only import shared progress beside the selected slots."""
+    files = switch_files(source) if selected is None else selected
+    if not files:
+        return None
+    folder = files[0][1].parent
+    if any(path.parent != folder for _, path in files):
+        raise ValueError('Choose one backup folder at a time.')
+    found = None
+    for path in folder.iterdir():
+        if (path.name.casefold() == 'ucglobaldata.dat' and path.is_file()
+                and path.stat().st_size == SWITCH_GLOBAL_SIZE and is_switch_global(path.read_bytes())):
+            if found is not None:
+                raise ValueError('Multiple UCGLOBALDATA.DAT files in this backup.')
+            found = path
+    return found
 
 
 def import_records(user_dir, switch_global_data):
@@ -228,10 +246,15 @@ def switch_files(source):
         m = SAVE_NAME.fullmatch(source.name)
         return [(int(m.group(1)) if m else None, source)]
     found = {}
-    for path in sorted(source.glob('*.DAT')) + sorted(source.glob('*/*.DAT')) + sorted(source.glob('*/*/*.DAT')):
+    for path in _dat_files(source):
         m = SAVE_NAME.fullmatch(path.name)
-        if m and is_switch_save(path.read_bytes()):
-            found.setdefault(int(m.group(1)), path)
+        if m and path.stat().st_size == SWITCH_SIZE and is_switch_save(path.read_bytes()):
+            slot = int(m.group(1))
+            if found and next(iter(found.values())).parent != path.parent:
+                raise ValueError('Choose one backup folder at a time.')
+            if slot in found:
+                raise ValueError(f'Multiple saves for slot {slot}. Choose a single file.')
+            found[slot] = path
     return sorted(found.items())
 
 
@@ -242,7 +265,7 @@ def is_stage_save(path):
     return header[4:8] == MAGIC and header[0x2c:0x30] == b'\x03\0\0\0'
 
 
-def import_all(source, user_dir, slot=None, eboot=None, *, selected=None, game_dir=None):
+def import_all(source, user_dir, slot=None, eboot=None, *, selected=None, game_dir=None, report=None):
     """Converts and imports the Switch saves at `source`; returns [(slot, Switch file)]."""
     files = switch_files(source) if selected is None else selected
     if not files:
@@ -252,8 +275,9 @@ def import_all(source, user_dir, slot=None, eboot=None, *, selected=None, game_d
     if any(s is None for s, _ in files):
         raise ValueError('give the slot for %s' % files[0][1].name)
     keys = switch_names.dictionary(eboot or Path(user_dir).resolve().parent / 'out' / 'eboot.elf', game_dir)
-    converted = [(s, path, convert(path.read_bytes(), keys)) for s, path in files]  # all, before writing
-    records = switch_global(source)
+    # Convert all slots before writing any of them.
+    converted = [(s, path, *_convert_with_count(path.read_bytes(), keys)) for s, path in files]
+    records = switch_global(source, selected=files)
     if not title_dir(user_dir).joinpath('GLOBALDATA', 'UCGLOBALDATA.DAT').is_file():
         raise NoGlobalData('Start the game once and reach the title screen first: '
                            'the port has no save data yet.')
@@ -261,9 +285,12 @@ def import_all(source, user_dir, slot=None, eboot=None, *, selected=None, game_d
     backup(user_dir)
     if records:
         import_records(user_dir, records.read_bytes())
-    for s, path, data in converted:
+    for s, path, data, _ in converted:
         import_save(user_dir, s, data)
-    return [(s, path) for s, path, _ in converted]
+    if report is not None:
+        report.update(known_names=sum(v is not None for v in keys.values()),
+                      translated={s: count for s, _, _, count in converted})
+    return [(s, path) for s, path, _, _ in converted]
 
 
 def repair(user_dir, slot, eboot=None, *, game_dir=None, allow_partial=False):
@@ -355,12 +382,16 @@ def main(argv):
             print('Records updated:', repair(argv[2], int(argv[3]), game_dir=game_dir,
                                              allow_partial=argv[1] == '--salvage'))
             return
-        done = import_all(argv[1], argv[2], int(argv[3]) if len(argv) == 4 else None, game_dir=game_dir)
+        report = {}
+        done = import_all(argv[1], argv[2], int(argv[3]) if len(argv) == 4 else None,
+                          game_dir=game_dir, report=report)
     except (ValueError, OSError) as error:
         raise SystemExit(str(error))
+    print('Known names before scanning saves:', report['known_names'])
     for slot, path in done:
-        print('slot %d%s: %s' % (slot, ' (Auto)' if slot == 0 else '', path))
-    records = switch_global(argv[1])
+        print('slot %d%s: %s (%d name keys translated)' %
+              (slot, ' (Auto)' if slot == 0 else '', path, report['translated'][slot]))
+    records = switch_global(argv[1], selected=done)
     if records:
         print('clear record and Library: %s' % records)
 

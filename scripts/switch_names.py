@@ -96,6 +96,16 @@ def add_overworld_names(keys, game_dir):
         # Script identifiers can be length-prefixed rather than NUL-terminated.
         names = {name for name in re.findall(rb'[A-Za-z0-9_\x80-\xff]+', script)
                  if 4 <= len(name) <= 64}
+        # Adjacent script strings can run together when the next encoded
+        # length is itself a letter or digit. Only accept known map prefixes.
+        for match in re.finditer(rb'(.)(FL_OW_|ST_OW_|TK_)', script, re.DOTALL):
+            start = match.start(2)
+            length = match[1][0]
+            if length >= 128 or length & 1:
+                continue
+            end = start + length // 2
+            if match.end() < end <= len(script):
+                names.add(script[start:end])
         add_identifiers(keys, names)
         break
 

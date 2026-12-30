@@ -81,6 +81,20 @@ class GatheringSpots(unittest.TestCase):
             keys = switch_names.dictionary(game_dir=root)
             self.assertEqual(keys[switch_names.switch_key(name)], switch_names.ps4_key(name))
 
+    def test_length_prefixed_map_keys_next_to_other_script_names(self):
+        import cpk
+        import switch_names
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = cpk.Memory()
+            script = 'Script/Fl_OW.asb'
+            name = b'FL_OW_STAGECLEAR_A_2'
+            archive.add(script, b'previous' + bytes([len(name) * 2]) + name + b'2SearchPoint')
+            cpk.write(root / 'Unicorn.CPK', {script: (archive, script)})
+            keys = switch_names.dictionary(game_dir=root)
+            self.assertEqual(keys[switch_names.switch_key(name)], switch_names.ps4_key(name))
+            self.assertNotIn(switch_names.switch_key(b'SearchPoint'), keys)
+
     def test_stage_recovery_creates_separate_overworld_slot(self):
         from test_switch_save import global_data
         from unittest.mock import patch

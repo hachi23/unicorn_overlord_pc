@@ -66,20 +66,54 @@ class ConvertTest(unittest.TestCase):
 
 
 class ImportTest(unittest.TestCase):
+    def test_mixed_case_nested_save_and_progress_discovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / 'game' / 'backup'
+            folder.mkdir(parents=True)
+            slot = folder / 'ucSaveFile03.dAt'
+            slot.write_bytes(switch_save(3))
+            progress = folder / 'ucglobaldata.dat'
+            progress.write_bytes(switch_global())
+            (folder / 'UCSAVEFILE04.DAT').mkdir()
+            self.assertEqual(ss.switch_files(tmp), [(3, slot)])
+            self.assertEqual(ss.switch_global(tmp), progress)
+
+    def test_import_never_combines_separate_backups_or_duplicate_slots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = Path(tmp) / 'a', Path(tmp) / 'b'
+            a.mkdir()
+            b.mkdir()
+            (a / 'UCGLOBALDATA.DAT').write_bytes(switch_global())
+            slot = b / 'UCSAVEFILE03.DAT'
+            slot.write_bytes(switch_save(3))
+            self.assertIsNone(ss.switch_global(tmp))
+            (a / 'ucsavefile04.dat').write_bytes(switch_save(4))
+            with self.assertRaisesRegex(ValueError, 'one backup'):
+                ss.switch_files(tmp)
+            (b / 'UCSAVEFILE03_AUTOSAVE.dat').write_bytes(switch_save(3))
+            with self.assertRaisesRegex(ValueError, 'slot 3'):
+                ss.switch_files(b)
+            self.assertEqual(ss.switch_files(slot), [(3, slot)])
+
     def test_folder_goes_to_matching_slots_and_load_list(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             switch = tmp / 'switch' / 'Unicorn Overlord' / 'save'
             switch.mkdir(parents=True)
             (switch / 'UCSAVEFILE00_AUTOSAVE.DAT').write_bytes(switch_save(0))
-            (switch / 'UCSAVEFILE03.DAT').write_bytes(switch_save(3))
+            slot = bytearray(switch_save(3))
+            struct.pack_into('<Q', slot, 0x100, 0x144acd3633a99d67)
+            (switch / 'UCSAVEFILE03.DAT').write_bytes(slot)
             (switch / 'UCGLOBALDATA.DAT').write_bytes(switch_global())
             user = tmp / 'user'
             title = user / 'savedata' / '1' / 'CUSA36381'
             (title / 'GLOBALDATA').mkdir(parents=True)
             (title / 'GLOBALDATA' / 'UCGLOBALDATA.DAT').write_bytes(global_data())
 
-            done = ss.import_all(tmp / 'switch', user)
+            report = {}
+            done = ss.import_all(tmp / 'switch', user, report=report)
+            self.assertEqual(report['translated'], {0: 0, 3: 1})
+            self.assertGreaterEqual(report['known_names'], 3)
 
             self.assertEqual([(s, p.name) for s, p in done],
                              [(0, 'UCSAVEFILE00_AUTOSAVE.DAT'), (3, 'UCSAVEFILE03.DAT')])
