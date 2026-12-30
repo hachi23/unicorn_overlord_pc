@@ -131,6 +131,8 @@ chmod +x "$out"
 
             save()
             self.assertEqual(battle_result(root, 'r2')['combat_seconds'], 1)
+            save(checkpoints={scene: i / 1000 for i, scene in enumerate(scenes)})
+            self.assertAlmostEqual(battle_result(root, 'r2')['combat_seconds'], .001)
             for mode, fields in [('progression', {}), ('control', {}), ('r2', dict(fast_forward=False)),
                                  ('wide', {}), ('soak', dict(selection_cycles=dict(completed=179))),
                                  ('profile', dict(combat_profile=dict(scene_confirmed=False))),
@@ -157,3 +159,28 @@ chmod +x "$out"
                         shader_results(root / 'shaders')
                 else:
                     self.assertEqual(shader_results(root / 'shaders'), {'validated': 1728})
+
+    def test_summary_distinguishes_optional_skip(self):
+        from tools.native.verify import Suite
+        for status, optional, passed in [('SKIP', False, False), ('SKIP', True, True),
+                                          ('BLOCKED', False, False), ('FAIL', True, False)]:
+            with tempfile.TemporaryDirectory() as folder:
+                suite = Suite(Path(folder) / 'results')
+                suite.record('required', 'PASS')
+                suite.record('fixture', status, optional=optional)
+                suite.save(complete=True)
+                self.assertIs(json.loads((suite.root / 'summary.json').read_text())['passed'], passed)
+
+    def test_missing_hardware_and_fixtures_block_checks(self):
+        from unittest.mock import patch
+        from tools.native.verify import Suite, verify, _fixtures_present
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'references').mkdir()
+            (root / 'savedata').mkdir()
+            self.assertFalse(_fixtures_present(root, False))
+            suite = Suite(root / 'results')
+            with patch.object(Path, 'glob', return_value=[]), patch.object(suite, 'run', return_value=True):
+                verify(suite, 'full', None, root)
+            self.assertEqual([r['name'] for r in suite.rows], ['shaders', 'imports', 'battle', 'launcher'])
+            self.assertTrue(all(r['status'] == 'BLOCKED' for r in suite.rows))

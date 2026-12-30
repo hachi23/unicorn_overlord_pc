@@ -115,11 +115,27 @@ def game_residency(group, proc=None):
             except (FileNotFoundError, ProcessLookupError):
                 continue
         if len(games) == 1:
-            rss = re.search(r'^VmRSS:\s+(\d+) kB', (games[0] / 'status').read_text(), re.M)
-            data = resident_mib(f.read_text(errors='replace') for f in (games[0] / 'fdinfo').iterdir())
-            if data and rss:
-                data['process_rss'] = int(rss[1]) / 1024
-            return data
+            data = {}
+            try:
+                status = (games[0] / 'status').read_text(errors='replace')
+                rss = re.search(r'^VmRSS:\s+(\d+) kB', status, re.M)
+                if rss:
+                    data['process_rss'] = int(rss[1]) / 1024
+            except OSError:
+                pass
+
+            def entries():
+                try:
+                    for path in (games[0] / 'fdinfo').iterdir():
+                        try:
+                            yield path.read_text(errors='replace')
+                        except OSError:
+                            continue
+                except OSError:
+                    return
+
+            data.update(resident_mib(entries()) or {})
+            return data or None
     except OSError:
         pass
     return None

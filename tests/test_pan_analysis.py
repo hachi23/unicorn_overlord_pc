@@ -7,6 +7,11 @@ import sys
 import tempfile
 import unittest
 
+from paths import ROOT
+
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 from tools.native import pan_analysis as pan
 
 np = pan.np
@@ -30,7 +35,7 @@ class PanAnalysis(unittest.TestCase):
                 frame = np.roll(motion, (3*i, 10*i), (0, 1)) * (1+i)
                 Image.fromarray(frame).save(directory / 'motion.png')
             data = json.loads(subprocess.check_output(
-                [sys.executable, '-m', 'tools.native.pan_analysis', *dirs]))
+                [sys.executable, '-m', 'tools.native.pan_analysis', *dirs], cwd=ROOT))
             for directory in dirs:
                 Image.fromarray(self.a).save(directory / 'motion.png')
             stationary = pan.analyze(*dirs)
@@ -65,3 +70,30 @@ class PanAnalysis(unittest.TestCase):
     def test_derivatives(self):
         p = np.tile(np.arange(40, dtype=float)**2, (40, 1))
         self.assertEqual(pan.sharpness(p), dict(horizontal=2, vertical=0, laplacian=2))
+
+
+@unittest.skipUnless(importlib.util.find_spec("PIL"), "requires Pillow")
+class PanCapture(unittest.TestCase):
+    def test_independent_display_and_render(self):
+        from unittest.mock import patch
+        from tools.native import pan as capture
+        refs = dict.fromkeys(('start', 'continue', 'paused'))
+        with (patch.object(capture, 'Game') as game, patch.object(capture, 'checkpoint', return_value=(1920, 1080)),
+              patch.object(capture, 'load_references', return_value=refs),
+              patch.object(capture.time, 'sleep'), patch.object(capture, 'verify_output') as verify):
+            session = game.return_value.__enter__.return_value
+            session.log.return_value = 'Game: CUSA36381 v01.04 '
+            capture.capture(None, None, Path('.'), 'original', '1440p', (1920, 1080))
+            self.assertEqual(game.call_args.kwargs['resolution'], '1440p')
+            self.assertEqual(verify.call_count, 4)
+            self.assertEqual(verify.call_args.args[-1], (2560, 1440))
+            with self.assertRaisesRegex(ValueError, 'presenter'):
+                capture.capture(None, None, Path('.'), 'original', '720p', (2560, 1440))
+
+    def test_virtual_display_command(self):
+        from tools.native import pan as capture
+        from unittest.mock import patch
+        with patch.object(capture.subprocess, 'Popen') as launch:
+            adapter = capture._DisplayLaunch((2560, 1440))
+            adapter.Popen(['kwin_wayland', '--width', '1280', '--height', '720'])
+            self.assertEqual(launch.call_args.args[0][1:], ['--width', '2560', '--height', '1440'])

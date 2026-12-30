@@ -98,6 +98,15 @@ class MeasurementTests(unittest.TestCase):
                                                'drm-resident-vram: 1024 KiB\ndrm-resident-gtt: 0\n')
             with patch('os.getpgid', side_effect=lambda pid: 1 if pid < 5 else 5):
                 self.assertEqual(game_residency(1, proc), dict(process_rss=4, vram=1, gtt=0))
+                (proc / '4/fdinfo/7').symlink_to('closed')
+                self.assertEqual(game_residency(1, proc), dict(process_rss=4, vram=1, gtt=0))
+                (proc / '4/status').unlink()
+                self.assertEqual(game_residency(1, proc), dict(vram=1, gtt=0))
+                (proc / '4/status').write_text('VmRSS: 4096 kB')
+                (proc / '4/fdinfo/6').unlink()
+                self.assertEqual(game_residency(1, proc), dict(process_rss=4))
+                (proc / '4/fdinfo').rename(proc / '4/gone')
+                self.assertEqual(game_residency(1, proc), dict(process_rss=4))
 
     def test_client_residency_ignores_duplicate_handles_and_missing_counters(self):
         from tools.native.measurement import resident_mib

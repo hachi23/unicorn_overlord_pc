@@ -31,14 +31,16 @@ class Suite:
 
     def save(self, complete=False):
         tmp = self.root / 'summary.json.tmp'
-        tmp.write_text(json.dumps(dict(complete=complete, passed=complete and self.ok,
+        tmp.write_text(json.dumps(dict(complete=complete, passed=complete and bool(self.rows) and self.ok,
                                        checks=self.rows, unverified=GAPS), indent=2) + '\n')
         tmp.replace(self.root / 'summary.json')
 
-    def record(self, name, status, reason='', **details):
+    def record(self, name, status, reason='', *, optional=False, **details):
+        if status not in ('PASS', 'FAIL', 'BLOCKED', 'SKIP') or type(optional) is not bool:
+            raise ValueError('Invalid verification status or optional flag')
         print(f'{status} {name} {reason}', flush=True)
-        self.rows.append(dict(name=name, status=status, reason=reason, **details))
-        self.ok &= status in ('PASS', 'SKIP')
+        self.rows.append(dict(name=name, status=status, reason=reason, optional=optional, **details))
+        self.ok &= status == 'PASS' or (optional and status == 'SKIP')
         self.save()
         return status == 'PASS'
 
@@ -116,9 +118,9 @@ def battle_result(folder, mode='normal'):
         captures.append('stage-after-win-2')
     if not all(report['native_captures'].get(key) == size for key in captures):
         raise ValueError('Unexpected native capture size')
-    result = dict(checkpoints=len(times), combat_seconds=round(times['win'] - times['combat'], 2))
+    result = dict(checkpoints=len(times), combat_seconds=times['win'] - times['combat'])
     if mode == 'progression':
-        result['second_combat_seconds'] = round(times['win-2'] - times['combat-2'], 2)
+        result['second_combat_seconds'] = times['win-2'] - times['combat-2']
     elif mode == 'normal':
         result.update(startup=report['startup_audio'], combat=report['combat_audio'])
         if report['combat_audio']['starved'] or report['combat_audio']['clipped']:
@@ -150,6 +152,8 @@ def imports(suite, game):
             if session.process.wait(timeout=session.remaining()):
                 raise ValueError('Probe failed')
             missing = validate_imports(session.log())
+    except FileNotFoundError as error:
+        suite.record('imports', 'BLOCKED', str(error))
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
         suite.record('imports', 'FAIL', str(error), log='imports/game.log')
     else:
@@ -173,6 +177,16 @@ def python_results(path):
     return dict(tests=int(count[1]))
 
 
+def _fixtures_present(fixtures, progression):
+    if not fixtures or not (fixtures / 'savedata/1/CUSA36381/SAVEDATA0/UCSAVEFILE.DATA').is_file():
+        return False
+    from tools.native.gameplay import REGIONS, PROGRESSION_REGIONS
+    refs = fixtures / 'references'
+    return (all((refs / f'{name}.png').is_file() for name in REGIONS)
+            and (not progression or all((refs / 'progression' / f'{name}.png').is_file()
+                                        for name in PROGRESSION_REGIONS)))
+
+
 def verify(suite, profile, game, fixtures, progression=False):
     python = '/usr/bin/python3'
     check = ['bash', 'tools/native/check.sh']
@@ -187,18 +201,21 @@ def verify(suite, profile, game, fixtures, progression=False):
     else:
         suite.record('cpp', 'BLOCKED', 'Native build or tests failed')
     if profile == 'quick':
-        suite.record('integration', 'SKIP', 'Quick profile excludes launcher, game and shader integration')
+        suite.record('integration', 'SKIP', 'Quick profile excludes launcher, game and shader integration', optional=True)
         return
     if not game or not (game / 'eboot.bin').is_file():
         suite.record('shaders', 'BLOCKED', 'Missing game executable')
     else:
         suite.run('shaders', check + ['--shaders', str(game / 'eboot.bin')], validate=shader_results)
+    if not any(Path('/dev/dri').glob('renderD*')):
+        for name in ('imports', 'battle', 'launcher'):
+            suite.record(name, 'BLOCKED', 'No DRM render device')
+        return
     if built and game and (game / 'eboot.bin').is_file():
         imports(suite, game)
     else:
         suite.record('imports', 'BLOCKED', 'Requires native build and game')
-    if not built or not game or not (game / 'eboot.bin').is_file() or not fixtures or not all(
-            (fixtures / item).is_dir() for item in ('savedata', 'references')):
+    if not built or not game or not (game / 'eboot.bin').is_file() or not _fixtures_present(fixtures, progression):
         suite.record('battle', 'BLOCKED', 'Requires native build, game, savedata and references')
     else:
         route = [python, '-m', 'tools.native.gameplay', str(game), str(fixtures)]
