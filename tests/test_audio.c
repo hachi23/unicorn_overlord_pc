@@ -106,6 +106,7 @@ int main(void) {
     for (int i=0;i<30;++i) assert(audio_output(other,zeros)==512);
     usleep(150000);
     assert(audio_close(other)==0);
+    setenv("VW_AUDIO_DOWNMIX","0",1);
     int32_t surround=audio_open(0,0,0,256,48000,5);
     assert(surround>=0 && ports[surround & 0xff].mono);
     const float left_only[8]={.5f};
@@ -113,6 +114,7 @@ int main(void) {
     for (int i=0;i<30;++i) assert(audio_output(surround,buffer)==256*8);
     usleep(150000);
     assert(audio_close(surround)==0);
+    unsetenv("VW_AUDIO_DOWNMIX");
     assert(audio_close(handle)==0);
     /* Reuse the same slot with different formats and fresh per-port state. */
     PortState state;

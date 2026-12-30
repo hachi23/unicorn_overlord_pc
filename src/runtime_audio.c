@@ -184,7 +184,7 @@ static ABI int32_t audio_open(int32_t user, int32_t type, int32_t index, uint32_
             /* SDL's own 7.1-to-stereo matrix keeps 0.212 of FL/FR (-13.5 dB) so that nothing can
                clip; the game mixes nearly everything into FL/FR, so on a stereo device (WASAPI
                opens the endpoint's mix format) it played far too quietly. VW_AUDIO_DOWNMIX=0
-               leaves the conversion to SDL. */
+               leaves the conversion to SDL unless mono needs the stereo mix. */
             p->prime_frames=p->frames;
             SDL_AudioSpec device; int device_frames=0;
             const char *mode=getenv("VW_AUDIO_DOWNMIX");
@@ -198,9 +198,9 @@ static ABI int32_t audio_open(int32_t user, int32_t type, int32_t index, uint32_
                     if (prime>1536) prime=1536;
                     if (prime>p->frames) p->prime_frames=(int)prime;
                 }
-                p->downmix=p->channels==8 && device.channels<6 && !(mode && mode[0]=='0');
                 p->mono=mono && !strcmp(mono,"1") && device.channels>0 && device.channels<=2 &&
-                        (p->channels==2 || p->downmix);
+                        (p->channels==2 || p->channels==8);
+                p->downmix=p->channels==8 && device.channels<6 && (p->mono || !(mode && mode[0]=='0'));
             }
             if (p->downmix) spec.channels=2;
             if (p->downmix && !SDL_SetAudioStreamFormat(p->stream,&spec,NULL)) stream_failed(p);
