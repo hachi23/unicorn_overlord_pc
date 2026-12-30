@@ -2,6 +2,8 @@
 
 Desktop development starts from v1.9.2. Android pre32 builds on experimental pre31. Relative to their shared ancestor fb110cc, the released branches changed 111 and 174 paths respectively. Review shared save conversion, mod tools, Vulkan presentation and settings changes individually. Keep Android lifecycle, ARM64 compilation and desktop packaging separate.
 
+The [regression audit](REGRESSION_AUDIT.md) records tested builds, fixes, gameplay results and the remaining hardware checks.
+
 | Phase | Development preview | Remaining acceptance work |
 |---|---|---|
 | 0. Repository and releases | Checks, package smoke tests, tagged drafts, pinned Android inputs | Reviewed integration into main and full clean Android dependency build |
