@@ -912,9 +912,11 @@ class Panel:
         target(800, 540, 960, 600, lambda: self.key('Escape'))
 
 
-def show(root, *args, **kwargs):
+def show(root, *args, ready=None, **kwargs):
     panel = Panel(root, *args, **kwargs)
     try:
+        if ready:
+            ready()
         panel.window.wait_window()
         return panel.result
     finally:

@@ -25,6 +25,23 @@ class RunLogTest(unittest.TestCase):
                 self.assertEqual(derived, ['VW_MONO_AUDIO'] if expected != override else [])
 
 
+    def test_launcher_receives_unique_path_before_any_preparation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            data = Path(temp)
+            report = {}
+            log = run.RunLog()
+            with patch.object(run, '_launcher_report', report, create=True), patch.object(run, 'LOG', log), \
+                    patch.object(run, 'port_version', side_effect=RuntimeError('stop before preparation')), \
+                    patch.object(sys, 'argv', ['run.py']), patch.object(sys, 'path', sys.path.copy()), \
+                    patch.object(run.os, 'chdir'), patch.dict(run.os.environ, VW_DATA_DIR=temp):
+                try:
+                    with self.assertRaisesRegex(RuntimeError, 'stop before preparation'):
+                        run.main()
+                finally:
+                    log.close(1)
+            self.assertEqual(report['log'], log.path)
+            self.assertEqual(log.path.parent, data / 'logs')
+
     def test_gpu_driver_header_survives_log_rotation(self):
         with tempfile.TemporaryDirectory() as temp:
             log = run.RunLog()

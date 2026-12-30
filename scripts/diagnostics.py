@@ -86,6 +86,23 @@ def latest_run(data):
     return None
 
 
+def failure_log(data, log):
+    """Read only this run and its previous segment. Keep the fault at the tail."""
+    folder = Path(data) / 'logs'
+    if (not log or log.parent != folder or not RUN_NAME.fullmatch(log.name)
+            or not stat.S_ISDIR(folder.lstat().st_mode) or not _regular_file(log)):
+        raise ValueError('No matching run log')
+    segments = []
+    for path in (log.with_suffix('.log.1'), log):
+        info = _regular_file(path)
+        if info:
+            with path.open('rb') as stream:
+                limit = 8 * 1024 * 1024
+                stream.seek(max(0, info.st_size - limit))
+                segments.append(stream.read(limit).decode('utf-8', errors='replace'))
+    return '\n'.join(segments)
+
+
 def run_summary(data):
     log = latest_run(data)
     info = _regular_file(log) if log else None

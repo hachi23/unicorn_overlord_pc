@@ -73,6 +73,10 @@ PS4-style notification banner with chime and artwork extracted from your game du
 reveal hidden trophies, or preview the notification banner. Trophies are local-only and do not sync
 with PSN.
 
+## Which log should I attach?
+
+The failure dialog opens or exports the log from the failed launch, even if another launch has since started. It checks both the current and previous log segments for an error message. If no log was created, the dialog says so. **Tools → Diagnostics** independently selects the latest available run. Review the ZIP contents before sharing.
+
 ## The log says the graphics device was lost
 
 `GPU crash: the graphics device was lost` (exit code 23) identifies a Vulkan device-loss

@@ -12,7 +12,7 @@ Applying an update:
            --finish-update <install folder> --after <pid>. It stages the program on the target volume,
            backs up replaced entries and reverses completed moves on failure.
   Linux:   a staged AppImage replaces the running image by rename, keeping the old file until
-           the new process starts. Both platforms preserve unresolved backups for manual recovery.
+           the new launcher confirms startup. Both platforms retain unresolved backups for recovery.
 Builds that are not a release (the rolling "latest" build, a source tree) report their version as
 `git describe` gives it; `vX.Y.Z-N-g<hash>` is newer than vX.Y.Z, anything else is older than
 every release.
@@ -22,7 +22,10 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
+import subprocess
+import time
 import ssl
 import urllib.request
 import zipfile
@@ -167,6 +170,43 @@ class RecoveryRequired(OSError):
     """An update workspace must be inspected before another installation."""
 
 
+class StartupPending(RecoveryRequired):
+    """The replacement may still be running. Never reverse its installed files."""
+
+    def __init__(self, process, work):
+        super().__init__(f'Launcher startup unconfirmed. Backup retained at {work}')
+        self.process = process
+
+
+def launch_checked(command, work, *, cwd=None, timeout=30):
+    """Keep the transaction open through launcher initialization, never through gameplay."""
+    marker = work.resolve() / ('ready-' + secrets.token_hex(16))
+    env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT='1', VW_UPDATE_READY=str(marker))
+    child = subprocess.Popen([*command, '--skip-update-check'], cwd=cwd, env=env)
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            # Read the marker after polling so a quick acknowledged exit also commits.
+            status = child.poll()
+            try:
+                marker.stat()
+            except FileNotFoundError:
+                pass
+            else:
+                return child
+            if status is not None:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise StartupPending(child, work)
+            time.sleep(min(.1, remaining))
+    except StartupPending:
+        raise
+    except Exception as error:
+        raise StartupPending(child, work) from error
+    raise OSError(f'Replacement launcher exited before startup (code {status})')
+
+
 def install(new, target, *, data=None, launch=None):
     """Stage a Windows update on the target volume before moving installed files."""
     new, target = Path(new), Path(target)
@@ -206,6 +246,8 @@ def install(new, target, *, data=None, launch=None):
                 moves.append((dest / name, source / name))
         if launch:
             launch()
+    except StartupPending:
+        raise
     except Exception as error:
         failures = []
         for source, dest in reversed(moves):
@@ -222,10 +264,15 @@ def install(new, target, *, data=None, launch=None):
     shutil.rmtree(work, ignore_errors=True)
 
 
+def appimage_workspace(appimage):
+    image = Path(appimage).resolve()
+    return image.with_name(f'.{image.name}.update-old')
+
+
 def replace_appimage(new, appimage, *, launch=None):
-    """Keep the old image until the replacement process can be created."""
+    """Keep the old image until the launch callback confirms startup."""
     image = Path(appimage).resolve(strict=True)
-    work = image.with_name(f'.{image.name}.update-old')
+    work = appimage_workspace(image)
     staged, backup = work / 'incoming', work / 'original'
     try:
         work.mkdir(mode=0o700)
@@ -241,6 +288,8 @@ def replace_appimage(new, appimage, *, launch=None):
         os.replace(staged, image)
         try:
             process = launch() if launch else None
+        except StartupPending:
+            raise
         except Exception as error:
             try:
                 os.replace(backup, image)

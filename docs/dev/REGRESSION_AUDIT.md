@@ -11,7 +11,7 @@ Local checks on 30 December 2026 covered changes since v1.9.2 through desktop co
 | Safe launch | Malformed inherited gameplay data could abort recovery, and native gameplay overrides could stay enabled. Recovery now clears those variables and bypasses external gameplay and XML selection. The injected-error replay logged zero writes, cache bypass and a 30 FPS limit. |
 | Controller profiles | A second controller could supply a binding for the active profile. Capture checks the SDL instance ID. The virtual pad test covers two connected devices, zero IDs and disconnection. Physical rumble and Steam Input remain hardware checks. |
 | Audio | Explicit mono now takes precedence over the optional downmix override for 7.1 sources on mono or stereo outputs. SDL disk output tests check actual samples. The combat replay used a virtual stereo device. |
-| Updates and recovery | Simulated failed copies, locked moves, interrupted installs, unsuccessful relaunches, incomplete restorations and cross-volume Linux downloads. A process that starts and later crashes still requires manual recovery. |
+| Updates and recovery | Simulated failed copies, locked moves, interrupted installs, unsuccessful relaunches, incomplete restorations and cross-volume Linux downloads. The original audit covered recovery through process creation. See the launcher follow-up below. |
 | Mods and cache | Tested archive limits, cancellation, gameplay edits and conflicts, translated patches, load order, damaged manifests, shader cache replacement and safe clearing. External hook interactions and translation conflicts within a sheet remain incomplete. |
 
 ## Verification sequence
@@ -46,6 +46,14 @@ The packaged trial passed `--play --skip-update-check` with checks enabled, netw
 - **Linux** — The frozen launcher passed its bundled SDL and Tk smoke check after the build environment exposed the Python toolchain's Tcl/Tk libraries to PyInstaller. The initial local packaging attempt omitted these libraries. An AppImage distribution upgrade on a separate machine remains unverified.
 - **Windows** — Windows Python 3.12 under Wine passed 125 tests, with five Linux-specific skips. The checks included file operations, save backups, launcher logic, diagnostics, mods and updates. Native Windows packaging, rendering and hardware interaction remain unverified.
 - **Android experimental** — Host thermal, Java and frame-time tests passed. The thermal test compiled for ARM64. Android lint reported zero errors and 66 warnings, including five potential static context leaks flagged in the bundled SDL code. A fresh local APK build used cached dependencies and the existing ARM64 compiler payload. Verification covered signatures, version progression, ABI, alignment, assets and checksums. A fresh Android 14 emulator upgraded the published pre31 package to pre32, retained its installation time and reopened the launcher after backgrounding and cold restart. Folder and package pickers returned to the launcher on cancellation. No physical Adreno, battery, sustained thermal or Android 16 gameplay result is implied.
+
+## Launcher follow-up for Phases 1 and 8
+
+The local Python suite passed 413 tests. A separate virtual desktop check confirmed that a real launcher panel existed when startup was acknowledged. Under Wine, 84 selected Windows Python tests passed and four platform-specific tests were skipped. The Windows process wait also observed an actual child exit.
+
+A local frozen Linux launcher with no game executable exercised the AppImage file replacement procedure. Removing display access forced startup to fail and restored the prior file. With a private display, the replacement confirmed startup and the folder chooser closed normally on cancellation. This test did not exercise AppImage mounting or a native Windows distribution upgrade.
+
+Synthetic failure logs checked that a Vulkan device-loss message in the previous segment survives rotation and that a concurrent launch cannot substitute its own log in the failure dialog. No gameplay or GPU fault injection was involved.
 
 ## Phase 9 follow-up
 

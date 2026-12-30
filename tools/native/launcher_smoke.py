@@ -245,7 +245,7 @@ def worker():
     import tkinter as tk
 
     sys.path[:0] = [str(REPO / 'scripts'), str(REPO / 'launcher')]
-    from launch_panel import Panel
+    from launch_panel import Panel, show
 
     home = Path.home()
     shim = ct.CDLL(str(home / 'pad.so'))
@@ -261,6 +261,16 @@ def worker():
     ini.write_text('mono_audio=0\ntext_language=auto\nsmoke_keep=42\n')
     root = tk.Tk()
     root.withdraw()
+    ready = []
+
+    def acknowledge():
+        windows = [w for w in root.winfo_children() if isinstance(w, tk.Toplevel)]
+        require(len(windows) == 1, 'Startup acknowledged before panel creation')
+        ready.append(True)
+        root.after(100, windows[0].destroy)
+
+    show(root, 'Update startup', home / 'game', data, [], ready=acknowledge)
+    require(ready == [True], 'Expected a single launcher startup acknowledgement')
     review_smoke(root)
     export_smoke(root, data, shim)
     root.withdraw()

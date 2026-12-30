@@ -16,7 +16,13 @@ To disable future checks, select **Tools → Check for updates → Off** and pre
 
 ## Update recovery
 
-Windows stages program files before replacing them. Linux stages the new AppImage on the same filesystem as the installed image. Allow room for an extra copy of the program. If replacement or process creation fails, the updater attempts to restore the previous files. Once the operating system starts the new process, a later crash or gameplay regression requires a manual downgrade.
+Windows waits for the previous launcher to close and stages the new files on the installation drive. Linux stages the AppImage on the same filesystem as the installed image. Allow room for an extra copy of the program.
+
+The updater keeps a backup while the replacement launcher starts. If replacement fails or the new process exits before confirming startup, the updater attempts to restore the previous files. This includes an early exit with code zero. The replacement skips the online update check for that launch.
+
+Startup is confirmed when the launcher constructs the options panel, initializes the setup or recovery dialog, or reaches the direct launch handoff. You can cancel at that point without undoing the update. Crashes after confirmation and gameplay regressions still require manual downgrade.
+
+If startup remains unconfirmed after 30 seconds or the updater cannot determine whether the replacement is still running, it keeps the backup in the recovery folder. It will not overwrite a potentially running program or start a second copy. On Linux the original process continues to wait for the replacement so Steam can track it.
 
 If power loss interrupts an update or restoration fails, close the game and launcher. Keep the installation, the recovery folder and a copy of your data directory, including any custom `VW_DATA_DIR`. A pending recovery folder blocks another installation.
 

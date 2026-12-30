@@ -9,6 +9,14 @@ import vw_launcher  # noqa: E402
 class LeftoverGame(unittest.TestCase):
     """Issue #35: a game closed with Alt+F4 stayed running, and every later start failed for memory."""
 
+    def test_device_loss_hint_distinguishes_driver_loss_from_missing_support(self):
+        log = '[  12.341] GPU crash: the graphics device was lost (vkQueueSubmit).'
+        hint = vw_launcher.failure_hint(log)
+        self.assertIn('Vulkan', hint)
+        self.assertIn('Safe launch', hint)
+        self.assertNotIn('cannot run', hint)
+        self.assertEqual(vw_launcher.failure_hint('Exit code 23'), '')
+
     def test_display_loss_hint(self):
         hint = vw_launcher.failure_hint('[  12.341] Display connection lost (X11). Ending game process.')
         self.assertIn('display server', hint)

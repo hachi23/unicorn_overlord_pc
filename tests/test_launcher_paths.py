@@ -28,6 +28,36 @@ class PortableSettings(unittest.TestCase):
         here.start()
         self.addCleanup(here.stop)
 
+    def test_unconfirmed_parent_exit_blocks_windows_installation(self):
+        argv = ['launcher', '--finish-update', str(self.program), '--after', '123']
+        with mock.patch.object(sys, 'argv', argv), mock.patch.object(vw_launcher, 'WINDOWS', True), \
+                mock.patch.object(vw_launcher, 'wait_for', return_value=False), \
+                mock.patch.object(vw_launcher, 'finish_update', return_value=0) as finish, \
+                mock.patch.dict(sys.modules, tkinter=mock.MagicMock()), \
+                mock.patch.object(vw_launcher, 'tk_root'), self.assertRaises(SystemExit) as result:
+            vw_launcher.main('unicorn')
+        finish.assert_not_called()
+        self.assertEqual(result.exception.code, 1)
+
+    def test_failure_uses_this_runs_rotated_log_even_if_another_run_starts(self):
+        logs = self.data / 'logs'
+        logs.mkdir(parents=True)
+        log = logs / 'run-1.log'
+        log.write_text('Exit code 23')
+        log.with_suffix('.log.1').write_text('GPU crash: the graphics device was lost (vkQueuePresentKHR).')
+        (logs / 'run-2.log').write_text('Unrelated')
+        (self.data / 'last_run.log').write_text('Unrelated')
+        tk = mock.MagicMock()
+        with mock.patch.dict(sys.modules, tkinter=tk), mock.patch.object(vw_launcher, 'tk_root'), \
+                mock.patch.object(vw_launcher, 'export_diagnostics') as export:
+            vw_launcher.report_failure(vw_launcher.GAMES['unicorn'], self.data, 23, log=log)
+            self.assertIn('Safe launch', tk.messagebox.askyesnocancel.call_args.args[1])
+            self.assertEqual(export.call_args.kwargs['log'], log)
+            export.reset_mock()
+            vw_launcher.report_failure(vw_launcher.GAMES['unicorn'], self.data, 23, log=None)
+            export.assert_not_called()
+            self.assertNotIn('Safe launch', tk.messagebox.showerror.call_args.args[1])
+
     def test_windows_update_cannot_relaunch_unresolved_install(self):
         target = self.program.parent / 'installed'
         backup = target / '.update-old/original'
@@ -41,6 +71,27 @@ class PortableSettings(unittest.TestCase):
             self.assertEqual(vw_launcher.finish_update(vw_launcher.GAMES['unicorn'], target), 1)
             start.assert_not_called()
         self.assertEqual((backup / 'game.exe').read_text(), 'old')
+
+    def test_windows_crash_after_spawn_restores_before_retry(self):
+        target = self.program.parent / 'installed'
+        target.mkdir()
+        self.program.mkdir()
+        name = Path(sys.executable).name
+        (target / name).write_text('old')
+        (self.program / name).write_text('new')
+        seen = []
+
+        def start(command, **kwargs):
+            self.assertIn('--skip-update-check', command)
+            seen.append(Path(command[0]).read_text())
+            return mock.Mock(poll=lambda: 23)
+
+        with mock.patch.object(vw_launcher.subprocess, 'Popen', start), \
+                mock.patch.object(vw_launcher, 'tk_root'), \
+                mock.patch.dict(sys.modules, {'tkinter': mock.MagicMock()}):
+            self.assertEqual(vw_launcher.finish_update(vw_launcher.GAMES['unicorn'], target), 0)
+        self.assertEqual(seen, ['new', 'old'])
+        self.assertFalse((target / '.update-old').exists())
 
     def test_windows_relaunch_failure_retries_only_after_restoration(self):
         target = self.program.parent / 'installed'
@@ -73,7 +124,7 @@ class PortableSettings(unittest.TestCase):
         app.write_text('old')
 
         def download(game, release, target):
-            target.write_text('#!/bin/sh\nexit 23\n')
+            target.write_text('#!/bin/sh\n: > "$VW_UPDATE_READY" || exit 42\nexit 23\n')
             return True
 
         with tempfile.TemporaryDirectory(dir=shared) as source, \
@@ -85,6 +136,75 @@ class PortableSettings(unittest.TestCase):
                 vw_launcher.check_for_update(vw_launcher.GAMES['unicorn'], Path(source) / 'data', {})
         self.assertEqual(result.exception.code, 23)
         self.assertEqual(list(self.program.iterdir()), [app])
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux AppImage update')
+    def test_appimage_early_exit_restores_before_continuing(self):
+        import updates
+        self.program.mkdir()
+        app = self.program / 'Game.AppImage'
+        app.write_text('old')
+        message = mock.MagicMock()
+
+        def download(game, release, target):
+            target.write_text('#!/bin/sh\nexit 23\n')
+            return True
+
+        with mock.patch.dict(os.environ, APPIMAGE=str(app), VW_UPDATES='1'), \
+                mock.patch.dict(sys.modules, tkinter=message), \
+                mock.patch.multiple(vw_launcher, ask_update=lambda *args: 'update', download_update=download,
+                                    tk_root=mock.MagicMock()), \
+                mock.patch.multiple(updates, fetch_releases=lambda: [],
+                                    pick_release=lambda *args: {'url': 'local/new.AppImage'}):
+            vw_launcher.check_for_update(vw_launcher.GAMES['unicorn'], self.data, {})
+        self.assertEqual(app.read_text(), 'old')
+        self.assertFalse((self.program / '.Game.AppImage.update-old').exists())
+        self.assertIn('23', message.messagebox.showerror.call_args.args[1])
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux AppImage update')
+    def test_pending_appimage_workspace_blocks_download_and_cleanup(self):
+        import updates
+        self.data.mkdir(parents=True)
+        app = self.program / 'Game.AppImage'
+        (self.program / '.Game.AppImage.update-old').mkdir()
+        download = self.data / 'update'
+        download.mkdir()
+        with mock.patch.dict(os.environ, APPIMAGE=str(app), VW_UPDATES='1'), \
+                mock.patch.object(updates, 'fetch_releases', return_value=[]) as fetch:
+            vw_launcher.check_for_update(vw_launcher.GAMES['unicorn'], self.data, {})
+        fetch.assert_not_called()
+        self.assertTrue(download.is_dir())
+
+    def test_explicit_setup_cancel_acknowledges_replacement(self):
+        marker = self.program.parent / ('ready-' + 'b' * 32)
+        with mock.patch.dict(os.environ, VW_UPDATE_READY=str(marker)), \
+                mock.patch.object(sys, 'argv', ['launcher', '--choose-game', '--skip-update-check']), \
+                mock.patch.dict(sys.modules, tkinter=mock.MagicMock()), \
+                mock.patch.object(vw_launcher, 'tk_root'), \
+                self.assertRaises(SystemExit) as result:
+            sys.modules['tkinter'].filedialog.askdirectory.return_value = ''
+            vw_launcher.main('unicorn')
+        self.assertEqual(result.exception.code, 0)
+        self.assertTrue(marker.exists())
+
+    def test_direct_start_acknowledges_before_handoff_without_leaking_marker(self):
+        self.data.mkdir(parents=True)
+        marker = self.data / ('ready-' + 'a' * 32)
+        settings = {'english_mode': 1, 'game_dir': str(self.data / 'game')}
+
+        def handoff(args, *, report):
+            self.assertTrue(marker.is_file())
+            self.assertNotIn('VW_UPDATE_READY', os.environ)
+            return 0
+
+        with mock.patch.dict(os.environ, VW_UPDATE_READY=str(marker)), \
+                mock.patch.object(sys, 'argv', ['launcher', '--play', '--skip-update-check']), \
+                mock.patch.object(vw_launcher, 'load_settings', return_value=settings), \
+                mock.patch.object(vw_launcher, 'check_game', return_value=(True, '')), \
+                mock.patch.object(vw_launcher, 'end_leftover_game'), \
+                mock.patch.object(vw_launcher, 'run_role', side_effect=handoff) as run, \
+                self.assertRaises(SystemExit):
+            vw_launcher.main('unicorn')
+        run.assert_called_once()
 
     def test_skip_update_check_is_one_launch_only(self):
         import updates

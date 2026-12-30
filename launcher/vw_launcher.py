@@ -98,13 +98,13 @@ def data_dir(game):
     return packaged_root() / os.environ.get('VW_DATA_DIR', 'data')
 
 
-def run_role(argv):
+def run_role(argv, *, report=None):
     """--run [args]: run.py; --script <file> [args]: a preparation script."""
     # As `python script.py`: the script's folder comes first on the import path.
     script = argv[1] if argv[0] == '--script' else str(RUNTIME / 'run.py')
     sys.argv = [script, *argv[2 if argv[0] == '--script' else 1:]]
     sys.path.insert(0, str(Path(script).resolve().parent))
-    runpy.run_path(script, run_name='__main__')
+    runpy.run_path(script, run_name='__main__', init_globals={'_launcher_report': report})
     return 0
 
 
@@ -371,12 +371,14 @@ def tk_root():
     return root
 
 
-def choose_game(game_info, start, dump=None, language=None):
+def choose_game(game_info, start, dump=None, language=None, *, ready=None):
     """Asks for the dump folder until a supported one is chosen: (folder, dump kind, text
     language), the kind and language None for a game without `dumps`; None when cancelled."""
     from tkinter import filedialog, messagebox
     root = tk_root()
     try:
+        if ready:
+            ready()
         folder = start
         while True:
             folder = filedialog.askdirectory(parent=root, title=f"Choose {game_info['name']} folder containing eboot.bin",
@@ -547,13 +549,13 @@ def install_game(game_info, source, data):
         root.destroy()
 
 
-def export_diagnostics(root, data, game_dir):
-    """A support ZIP of the newest run: the log (paths redacted) and the system summary, shown
+def export_diagnostics(root, data, game_dir, *, log=None):
+    """A support ZIP of the selected or newest run: the log (paths redacted) and the system summary, shown
     in an editable preview first; nothing else from data/ or the game folder."""
     import diagnostics
     from tkinter import filedialog, messagebox
     import tkinter as tk
-    log = diagnostics.latest_run(data)
+    log = log or diagnostics.latest_run(data)
     if log is None:
         messagebox.showerror('Diagnostics', f'No run log in {data / "logs"}.', parent=root)
         return
@@ -684,6 +686,10 @@ def failure_hint(log_text):
         return ('An older Switch import may have misaligned map records. Reimport the original '
                 'Switch files or run --repair-switch-save SLOT. You can restore backups from '
                 'data/user/savedata_backups. See issue #143.\n\n')
+    if 'GPU crash: the graphics device was lost (' in log_text:
+        return ('Vulkan lost the graphics device. Try Safe launch, then native resolution. '
+                'If this repeats, include the scene, driver version and graphics settings '
+                'with the diagnostics.\n\n')
     if 'Display connection lost (X11)' in log_text:
         return 'The game lost its connection to the display server. Restart the game once the display is available.\n\n'
     if 'of guest memory (error' in log_text:
@@ -731,17 +737,21 @@ def end_leftover_game(game_info):
             wait_for(pid)
 
 
-def report_failure(game_info, data, code, game_dir=''):
+def report_failure(game_info, data, code, game_dir='', *, log=None):
     """The game stopped with an error: offer a diagnostics ZIP for an issue, or the log itself."""
-    log = data / 'last_run.log'
+    import diagnostics
     try:
-        hint = failure_hint(log.read_text(encoding='utf-8', errors='replace'))
-    except OSError:
-        hint = ''
+        hint = failure_hint(diagnostics.failure_log(data, log))
+    except (OSError, ValueError):
+        log = None
     try:
         from tkinter import messagebox
         root = tk_root()
         try:
+            if log is None:
+                messagebox.showerror(game_info['name'], f'The game stopped with an error (code {code}). '
+                                     'No log is available for this run.', parent=root)
+                return
             answer = messagebox.askyesnocancel(
                 game_info['name'], f'The game stopped with an error (code {code}).\n\n{hint}'
                 'Yes: save a diagnostics ZIP to attach to a GitHub issue (you review it first).\n'
@@ -749,7 +759,7 @@ def report_failure(game_info, data, code, game_dir=''):
                 'docs/TROUBLESHOOTING.md in the repository explains what to look for.',
                 icon='error', parent=root)
             if answer:
-                export_diagnostics(root, data, game_dir)
+                export_diagnostics(root, data, game_dir, log=log)
             elif answer is False:
                 if WINDOWS:
                     os.startfile(log)  # noqa: S606
@@ -764,26 +774,35 @@ def report_failure(game_info, data, code, game_dir=''):
 def wait_for(pid):
     """Waits (at most 30 s) for the previous game process to end."""
     import time
-    # Linux: the in-game restart exec'd this program in the game's own process (directly, or
-    # through a shell or the bootloader whose child this is); waiting for it would take 30 s.
-    if not WINDOWS and pid in (os.getpid(), os.getppid()):
-        return
+    if WINDOWS:
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        if pid <= 0:
+            return False
+        handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not handle:
+            return ctypes.get_last_error() == 87  # No such PID. Access denied is inconclusive.
+        try:
+            return kernel.WaitForSingleObject(handle, 30000) == 0
+        finally:
+            kernel.CloseHandle(handle)
+    # An in-game Linux restart may exec the launcher in the same process.
+    if pid in (os.getpid(), os.getppid()):
+        return False
     for _ in range(300):
-        if WINDOWS:
-            import ctypes
-            handle = ctypes.windll.kernel32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
-            if not handle:
-                return
-            done = ctypes.windll.kernel32.WaitForSingleObject(handle, 100) == 0
-            ctypes.windll.kernel32.CloseHandle(handle)
-            if done:
-                return
-        else:
-            try:
-                os.kill(pid, 0)
-            except OSError:
-                return
-            time.sleep(0.1)
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        time.sleep(0.1)
+    return False
 
 
 def current_version():
@@ -889,7 +908,8 @@ def check_for_update(game_info, data, settings):
     appimage = os.environ.get('APPIMAGE')
     if not WINDOWS and not appimage:
         return
-    if WINDOWS and os.path.lexists(HERE / '.update-old'):
+    workspace = HERE / '.update-old' if WINDOWS else updates.appimage_workspace(appimage)
+    if os.path.lexists(workspace):
         return
     shutil_rmtree_quiet(data / 'update')
     version = current_version()
@@ -920,10 +940,18 @@ def check_for_update(game_info, data, settings):
             sys.exit(0)
 
         def launch():
-            return subprocess.Popen([appimage, *sys.argv[1:]],
-                                    env={**os.environ, 'PYINSTALLER_RESET_ENVIRONMENT': '1'})
+            arguments = sys.argv[1:]
+            if '--after' in arguments:
+                index = arguments.index('--after')
+                del arguments[index:index + 2]
+                if '--play' not in arguments:
+                    arguments.append('--play')
+            return updates.launch_checked([appimage, *arguments], workspace)
 
         process = updates.replace_appimage(download, appimage, launch=launch)
+    except updates.StartupPending as pending:
+        print(pending, file=sys.stderr)
+        sys.exit(pending.process.wait())
     except (OSError, ValueError) as error:
         from tkinter import messagebox
         root = tk_root()
@@ -945,9 +973,10 @@ def finish_update(game_info, target):
     target = Path(target)
     data = target / os.environ.get('VW_DATA_DIR', 'data')
 
+    command = [str(target / Path(sys.executable).name)]
+
     def launch():
-        subprocess.Popen([str(target / Path(sys.executable).name)], cwd=str(target),
-                         env={**os.environ, 'PYINSTALLER_RESET_ENVIRONMENT': '1'})
+        return updates.launch_checked(command, target / '.update-old', cwd=str(target))
 
     try:
         updates.install(HERE, target, data=data, launch=launch)
@@ -964,7 +993,8 @@ def finish_update(game_info, target):
         if recovery:
             return 1
         try:
-            launch()
+            subprocess.Popen([*command, '--skip-update-check'], cwd=str(target),
+                             env={**os.environ, 'PYINSTALLER_RESET_ENVIRONMENT': '1'})
         except OSError:
             return 1
     return 0
@@ -1141,12 +1171,29 @@ def has_shadps4():
 def main(key):
     """Runs the setup and the game for GAMES[key], or one of the packaged roles (--run, --script)."""
     restore_library_path()
+    marker = os.environ.pop('VW_UPDATE_READY', None)
+
+    def ready():
+        nonlocal marker
+        if marker and FROZEN and re.fullmatch(r'ready-[a-f0-9]{32}', Path(marker).name):
+            Path(marker).touch(exist_ok=False)
+            marker = None
+
     args = sys.argv[1:]
     if args and args[0] in ('--run', '--script'):
         sys.exit(run_role(args))
-    if '--after' in args:
-        wait_for(int(args[args.index('--after') + 1]))
     game_info = GAMES[key]
+    if '--after' in args:
+        stopped = wait_for(int(args[args.index('--after') + 1]))
+        if '--finish-update' in args and not stopped:
+            from tkinter import messagebox
+            root = tk_root()
+            try:
+                messagebox.showerror(game_info['name'], 'Could not confirm the previous launcher closed. '
+                                     'No files were replaced. Close the launcher and retry.', parent=root)
+            finally:
+                root.destroy()
+            sys.exit(1)
     if '--finish-update' in args:
         sys.exit(finish_update(game_info, args[args.index('--finish-update') + 1]))
     data = data_dir(game_info)
@@ -1244,7 +1291,7 @@ def main(key):
     folder = settings.get('game_dir')
     if '--choose-game' in args or not check_game(game_info, folder)[0]:
         chosen = choose_game(game_info, settings.get('source_dir', folder), settings.get('dump'),
-                             settings.get('text_language'))
+                             settings.get('text_language'), ready=ready)
         if not chosen:
             sys.exit(0)
         folder, dump, language = chosen
@@ -1285,6 +1332,7 @@ def main(key):
         from tkinter import messagebox
         root = tk_root()
         try:
+            ready()
             safe = messagebox.askyesno('Launch recovery', 'Two launches failed. Try safe mode once? '
                                         'This uses 720p without mods or external patches and keeps your settings.',
                                         parent=root)
@@ -1296,7 +1344,7 @@ def main(key):
         root = tk_root()
         try:
             command = [os.environ['APPIMAGE']] if FROZEN and os.environ.get('APPIMAGE') else start_command()
-            choice = launch_panel.show(root, game_info['name'], folder, data, command,
+            choice = launch_panel.show(root, game_info['name'], folder, data, command, ready=ready,
                                      renderer=has_shadps4() and not os.environ.get('VW_RENDERER'),
                                      deck=graphics_options.is_deck(os.environ))
             safe = choice == 'safe'
@@ -1317,8 +1365,10 @@ def main(key):
     os.environ['VW_START_COMMAND'] = (subprocess.list2cmdline if WINDOWS else shlex.join)(start_command())
     data.mkdir(parents=True, exist_ok=True)
     end_leftover_game(game_info)
+    ready()
+    report = {}
     try:
-        code = run_role(['--run'])
+        code = run_role(['--run'], report=report)
     except SystemExit as stop:
         code = stop.code
     try:
@@ -1330,5 +1380,5 @@ def main(key):
     except OSError:
         pass
     if code not in (0, None):
-        report_failure(game_info, data, code, folder)
+        report_failure(game_info, data, code, folder, log=report.get("log"))
     sys.exit(code)

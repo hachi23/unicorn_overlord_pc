@@ -295,6 +295,45 @@ updates.install(sys.argv[1], sys.argv[2])
             updates.replace_appimage(new, running)
         self.assertEqual((self.root / '.Game.AppImage.update-old/original').read_text(), 'old')
 
+    def test_live_replacement_preserves_both_installations_on_timeout(self):
+        target, new = self.root / 'install', self.root / 'new'
+        self.program(target, 'old')
+        self.program(new, 'new')
+        running = mock.Mock(poll=lambda: None)
+        work = target / '.update-old'
+        with mock.patch('subprocess.Popen', return_value=running), self.assertRaises(updates.StartupPending) as result:
+            updates.install(new, target, launch=lambda: updates.launch_checked(['test'], work, timeout=0))
+        self.assertIs(result.exception.process, running)
+        self.assertEqual((target / 'Unicorn Overlord.exe').read_text(), 'new')
+        self.assertEqual((work / 'original/Unicorn Overlord.exe').read_text(), 'old')
+        with self.assertRaises(updates.RecoveryRequired):
+            updates.install(new, target)
+
+    def test_unknown_appimage_process_state_never_restores_over_live_image(self):
+        image, new = self.root / 'Game.AppImage', self.root / 'download'
+        image.write_text('old')
+        new.write_text('new')
+        work = self.root / '.Game.AppImage.update-old'
+        child = mock.Mock()
+        child.poll.side_effect = PermissionError('cannot read status')
+        with mock.patch('subprocess.Popen', return_value=child), self.assertRaises(updates.StartupPending):
+            updates.replace_appimage(new, image, launch=lambda: updates.launch_checked(['test'], work))
+        self.assertEqual((work / 'original').read_text(), 'old')
+        self.assertEqual(image.read_text(), 'new')
+
+    def test_clean_exit_without_acknowledgement_is_not_ready(self):
+        import sys
+        with self.assertRaisesRegex(OSError, 'code 0'):
+            updates.launch_checked([sys.executable, '-c', 'pass'], self.root)
+
+    def test_startup_commit_handles_cancellation_and_immediate_acknowledgement(self):
+        import sys
+        for code in (0, 17):
+            script = ('import os, pathlib, sys; pathlib.Path(os.environ["VW_UPDATE_READY"]).touch(); '
+                      f'sys.exit({code})')
+            child = updates.launch_checked([sys.executable, '-c', script], self.root)
+            self.assertEqual(child.wait(timeout=10), code)
+
     def test_appimage(self):
         running, new = self.root / 'Game.AppImage', self.root / 'Game.AppImage.new'
         running.write_text('old')

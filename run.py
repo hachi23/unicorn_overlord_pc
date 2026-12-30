@@ -243,6 +243,11 @@ def main():
     out = data / 'out'
     out.mkdir(parents=True, exist_ok=True)
     LOG.open(data)
+    # The launcher invokes this script through runpy. Pin failure reporting to
+    # this unique filename even if a second launcher replaces last_run.log.
+    report = globals().get('_launcher_report')
+    if report is not None:
+        report['log'] = LOG.path
     LOG.write(f'vwport {port_version()} · {time.strftime("%Y-%m-%d %H:%M:%S %z")} · {platform.platform()} · '
               f'Python {platform.python_version()}')
     env.setdefault('VW_CONFIG', str(data / 'vw.ini'))
