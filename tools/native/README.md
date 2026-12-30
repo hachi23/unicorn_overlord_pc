@@ -15,6 +15,7 @@ Use the English game and fixture layout described below.
 /usr/bin/python3 -m tools.native.verify "$RESULTS" --game "$VW_GAME_DIR" --fixtures "$FIXTURES"
 ```
 
+- Add `--progression` to `full` or `extended` for a [second encounter](#two-consecutive-encounters) in one session. This requires seven additional private frames.
 - The default `full` profile runs Python discovery, the native build and tests, five C++
   tests, shader and import validation, three battle replays and the launcher smoke test. It rebuilds
   the local development binary before Python discovery. It never calls the legacy static installer or publishes packages.
@@ -105,6 +106,28 @@ Capture trusted full presenter frames with `VW_FRAME_DUMP_TRIGGER` and `VW_DUMP_
 The test compares UI regions across two consecutive presenter frames at each checkpoint. It also checks the slot mount, native renderer and normal exit. Review `report.json` for elapsed seconds at each milestone, `game.log` for frame statistics and `kwin.log` for compositor errors. A timeout can leave a `failed-*.png` with the last available frame. Captures and logs can contain private information. Never refresh reference images automatically after a failure.
 
 This route covers one encounter. It does not verify an entire campaign, save compatibility across machines, physical audio or display output or sustained performance. The standard Python suite uses synthetic inputs and needs no game files.
+
+### Two consecutive encounters
+
+Run the additional route alone after building the native executable.
+
+```bash
+/usr/bin/python3 -m tools.native.gameplay "$VW_GAME_DIR" "$FIXTURES" "$RESULTS" --resolution native --progression
+```
+
+Use the same 16:9 autosave and shared frames. Continue from the first victory by closing the stage menu, selecting Alain again and targeting the Zenoiran Spearbearer to the right. Capture these additional full presenter frames in `$FIXTURES/references/progression/`.
+
+| File | Visible state |
+| --- | --- |
+| `unit-2.png` | Move highlighted with the extra command beside it |
+| `move-2.png` | Move and Adjust Route prompts over the new formation |
+| `target-2.png` | Cursor on the Spearbearer with the enemy portrait and Select prompt |
+| `attack-2.png` | Battle command highlighted before sending the order |
+| `ordered-2.png` | Paused map showing the new destination and enemy formation |
+| `preview-2.png` | Spearbearer portrait and Battle command immediately before combat |
+| `return-2.png` | Paused map after the second win, changed formation and four stamina remaining |
+
+The route reuses the combat flags and WIN banner. The verifier checks all 25 milestones in order, a single numbered save mount and three native captures. A mistargeted order must fail before confirmation. Both encounters belong to the same stage. Completing this route leaves the Defeat Hodrick objective open.
 
 ### Combat audio
 

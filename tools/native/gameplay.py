@@ -72,7 +72,21 @@ REGIONS = {
 }
 
 
+# Reviewed separately from the shared one-battle fixtures.
+PROGRESSION_REGIONS = {
+    'unit-2': ((207, 151, 255, 170), (315, 124, 348, 162)),
+    'move-2': (REGIONS['move'], (315, 124, 348, 162)),
+    'target-2': ((279, 113, 319, 137), (0, 210, 63, 262)),
+    'attack-2': ((206, 144, 306, 179), (0, 210, 63, 262)),
+    'ordered-2': (REGIONS['paused'], (300, 123, 353, 158)),
+    'preview-2': (REGIONS['preview'], (0, 210, 63, 262)),
+    'return-2': (REGIONS['paused'], (270, 94, 363, 160), (328, 268, 344, 279)),
+}
+
+
 def matches_scene(name, frame, reference, paused=None):
+    if name in PROGRESSION_REGIONS:
+        return all(matches(frame, reference, box) for box in PROGRESSION_REGIONS[name])
     if name == 'selection-paused':
         # The banner pulses. Map commands disappear on selection and the enemy
         # landmark changes once an order has been issued.
@@ -160,11 +174,17 @@ def map_reference(base, directory, aspect, name):
     return result
 
 
-def load_references(fixtures, aspect='16:9', overrides=None):
+def load_references(fixtures, aspect='16:9', overrides=None, progression=False):
     refs = {}
     seen = set()
-    for name in REGIONS:
-        with Image.open(fixtures / 'references' / f'{name}.png') as source:
+    names = list(REGIONS)
+    if progression:
+        names.extend(PROGRESSION_REGIONS)
+    for name in names:
+        directory = fixtures / 'references'
+        if name in PROGRESSION_REGIONS:
+            directory /= 'progression'
+        with Image.open(directory / f'{name}.png') as source:
             image = source.convert('RGB').resize((512, 288), Image.Resampling.BILINEAR)
         base = image
         image = map_reference(base, fixtures / 'references', aspect, name)
@@ -181,6 +201,11 @@ def load_references(fixtures, aspect='16:9', overrides=None):
         for other in ('paused', 'ordered', 'return'):
             if name != other and matches_scene(name, refs[other], refs[name], refs['paused']):
                 raise ValueError(f'Indistinguishable references for {name} and {other}')
+    if progression:
+        for name in PROGRESSION_REGIONS:
+            for other, image in refs.items():
+                if name != other and matches_scene(name, image, refs[name]):
+                    raise ValueError(f'Indistinguishable references for {name} and {other}')
     return refs
 
 
@@ -258,7 +283,10 @@ def selection_cycles(count, press, observe, remaining):
 
 
 def battle(game, fixtures, artifacts, timeout, resolution='720p', aspect='16:9', measure=False, combat_profile=False,
-           safe_wide=False, selection_cycles_count=0, audio_check=False, fast_forward=False, timed_control=False):
+           safe_wide=False, selection_cycles_count=0, audio_check=False, fast_forward=False, timed_control=False,
+           progression=False):
+    if progression and aspect != '16:9':
+        raise ValueError('Progression requires 16:9 reference framing')
     if timed_control and (fast_forward or audio_check or combat_profile):
         raise ValueError("Timed control requires uninterrupted combat")
     if fast_forward and (audio_check or combat_profile):
@@ -268,7 +296,7 @@ def battle(game, fixtures, artifacts, timeout, resolution='720p', aspect='16:9',
     if selection_cycles_count < 0 or selection_cycles_count * 10 >= timeout:
         raise ValueError('Selection cycles require a nonnegative count and at least 10 seconds each plus the route')
     overrides = []
-    refs = load_references(fixtures, aspect, overrides)
+    refs = load_references(fixtures, aspect, overrides, progression)
     metadata = sfo((game / 'sce_sys/param.sfo').read_bytes())
     if (metadata.get('TITLE_ID'), metadata.get('APP_VER')) != ('CUSA36381', '01.04'):
         raise ValueError('This route requires CUSA36381 v01.04')
@@ -305,13 +333,14 @@ def battle(game, fixtures, artifacts, timeout, resolution='720p', aspect='16:9',
             label = label or name
             report['waiting_for'] = label
             record()
+            scene = 'combat-after-profile' if label == 'combat-2' else name
             report['presenter_sizes'][label] = checkpoint(
-                session, artifacts, name, refs[name], seconds, label, refs['paused'])
+                session, artifacts, scene, refs[name], seconds, label, refs['paused'])
             report['checkpoints'][label] = round(time.monotonic() - started, 2)
 
             if combat_profile:
                 observe_resources(label)
-            if label in ('paused', 'stage-after-win'):
+            if label in ('paused', 'stage-after-win', 'stage-after-win-2'):
                 report['waiting_for'] = f'native-{label}'
                 record()
                 attempts = report.setdefault('native_attempts', {}).setdefault(label, [])
@@ -425,6 +454,27 @@ def battle(game, fixtures, artifacts, timeout, resolution='720p', aspect='16:9',
             expect('return', 25)
             press('options')
             expect('stage', label='stage-after-win')
+            if progression:
+                press('circle')
+                press('cross')
+                expect('unit-2')
+                press('cross')
+                expect('move-2')
+                press('lx=255', .23)
+                expect('target-2')
+                press('cross')
+                expect('attack-2')
+                press('cross')
+                expect('ordered-2')
+                press('circle')
+                expect('preview-2', 25)
+                press('cross')
+                expect('combat', 20, 'combat-2')
+                expect('win', 90, 'win-2')
+                press('cross')
+                expect('return-2', 25)
+                press('options')
+                expect('stage', label='stage-after-win-2')
             for _ in range(4):
                 press('down')
             press('cross')
@@ -450,6 +500,8 @@ if __name__ == '__main__':
     parser.add_argument('game', type=Path)
     parser.add_argument('fixtures', type=Path)
     parser.add_argument('artifacts', type=Path)
+    parser.add_argument('--progression', action='store_true',
+                        help='Continue into the second encounter with the Zenoiran Spearbearer.')
     parser.add_argument('--resolution', choices=RESOLUTIONS, default='720p',
                         help='Render preset. Use native for 1920x1080.')
     parser.add_argument('--aspect', choices=ASPECT_RATIOS, default='16:9')

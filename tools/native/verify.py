@@ -81,16 +81,22 @@ ROUTE = ('start continue paused stage unit move ordered preview combat win retur
          'stage-after-win system exit confirm').split()
 
 
+PROGRESSION = ROUTE[:-3] + (
+    'unit-2 move-2 target-2 attack-2 ordered-2 preview-2 combat-2 win-2 return-2 stage-after-win-2'
+).split() + ROUTE[-3:]
+
+
 def battle_result(folder, mode='normal'):
     report = json.loads((folder / 'report.json').read_text())
     if not isinstance(report, dict) or report.get('completed') is not True:
         raise ValueError('Game did not exit normally')
     times = report.get('checkpoints')
-    if not isinstance(times, dict) or list(times) != ROUTE:
+    route = PROGRESSION if mode == 'progression' else ROUTE
+    if not isinstance(times, dict) or list(times) != route:
         raise ValueError('Incomplete or out-of-order battle checkpoints')
     if not all(type(t) in (int, float) and math.isfinite(t) and t >= 0 for t in times.values()):
         raise ValueError('Invalid checkpoint timing')
-    if any(times[a] >= times[b] for a, b in zip(ROUTE, ROUTE[1:])):
+    if any(times[a] >= times[b] for a, b in zip(route, route[1:])):
         raise ValueError('Non-increasing checkpoint timing')
     log = (folder / 'game.log').read_text(errors='replace')
     if "save data 'SAVEDATA0' mounted at /savedata0 (existing" not in log:
@@ -102,11 +108,18 @@ def battle_result(folder, mode='normal'):
     size = [2560, 1080] if mode == 'wide' else [1920, 1080]
     if report.get('resolution') != 'native' or report.get('expected_size') != size:
         raise ValueError('Incorrect render resolution')
-    if not all(report['native_captures'][key] == report['expected_size']
-               for key in ('paused', 'stage-after-win')):
+    captures = ['paused', 'stage-after-win']
+    if mode == 'progression':
+        mounts = re.findall(r"save data 'SAVEDATA[0-9]+' mounted at .*", log)
+        if mounts != ["save data 'SAVEDATA0' mounted at /savedata0 (existing, read-only)"]:
+            raise ValueError('Progression requires a single save load')
+        captures.append('stage-after-win-2')
+    if not all(report['native_captures'].get(key) == size for key in captures):
         raise ValueError('Unexpected native capture size')
     result = dict(checkpoints=len(times), combat_seconds=round(times['win'] - times['combat'], 2))
-    if mode == 'normal':
+    if mode == 'progression':
+        result['second_combat_seconds'] = round(times['win-2'] - times['combat-2'], 2)
+    elif mode == 'normal':
         result.update(startup=report['startup_audio'], combat=report['combat_audio'])
         if report['combat_audio']['starved'] or report['combat_audio']['clipped']:
             raise ValueError('Unhealthy combat audio')
@@ -160,7 +173,7 @@ def python_results(path):
     return dict(tests=int(count[1]))
 
 
-def verify(suite, profile, game, fixtures):
+def verify(suite, profile, game, fixtures, progression=False):
     python = '/usr/bin/python3'
     check = ['bash', 'tools/native/check.sh']
     if any(path.resolve(strict=False) == ROOT / 'out/vwport' for path in Path('/proc').glob('[0-9]*/exe')
@@ -190,6 +203,8 @@ def verify(suite, profile, game, fixtures):
     else:
         route = [python, '-m', 'tools.native.gameplay', str(game), str(fixtures)]
         runs = [('normal', '--audio-check'), ('control', '--timed-control'), ('r2', '--fast-forward')]
+        if progression:
+            runs.append(('progression', '--progression'))
         if profile == 'extended':
             runs.extend([('wide', '--aspect', '21:9', '--safe-wide'),
                          ('profile', '--combat-profile', '--measure'),
@@ -216,10 +231,14 @@ def main():
     parser.add_argument('--profile', choices=('quick', 'full', 'extended'), default='full')
     parser.add_argument('--game', type=Path)
     parser.add_argument('--fixtures', type=Path)
+    parser.add_argument('--progression', action='store_true', help='Add the two-encounter replay.')
     args = parser.parse_args()
+    if args.progression and args.profile == 'quick':
+        parser.error('--progression requires full or extended verification')
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     suite = Suite(args.results)
-    verify(suite, args.profile, args.game and args.game.resolve(), args.fixtures and args.fixtures.resolve())
+    verify(suite, args.profile, args.game and args.game.resolve(), args.fixtures and args.fixtures.resolve(),
+           progression=args.progression)
     suite.save(complete=True)
     return 0 if suite.ok else 1
 

@@ -87,6 +87,32 @@ chmod +x "$out"
             with self.assertRaises(ValueError):
                 validate_imports(bad)
 
+    def test_progression_needs_two_encounters_on_one_load_and_final_native_capture(self):
+        from tools.native.verify import battle_result
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            mount = "Runtime: save data 'SAVEDATA0' mounted at /savedata0 (existing, read-only)\n"
+            log = root / 'game.log'
+            log.write_text(mount)
+            scenes = ('start continue paused stage unit move ordered preview combat win return stage-after-win '
+                      'unit-2 move-2 target-2 attack-2 ordered-2 preview-2 combat-2 win-2 return-2 stage-after-win-2 '
+                      'system exit confirm').split()
+            frames = dict.fromkeys(['paused', 'stage-after-win', 'stage-after-win-2'], [1920, 1080])
+            report = dict(completed=True, native_captures=frames, expected_size=[1920, 1080],
+                          checkpoints=dict(zip(scenes, range(25))), aspect='16:9', resolution='native')
+            path = root / 'report.json'
+            path.write_text(json.dumps(report))
+            self.assertEqual(battle_result(root, 'progression')['checkpoints'], 25)
+            for extra in (mount, mount.replace(', read-only', ''), mount.replace('SAVEDATA0', 'SAVEDATA1')):
+                log.write_text(mount + extra)
+                with self.assertRaisesRegex(ValueError, 'load'):
+                    battle_result(root, 'progression')
+            log.write_text(mount)
+            del frames['stage-after-win-2']
+            path.write_text(json.dumps(report))
+            with self.assertRaisesRegex(ValueError, 'capture'):
+                battle_result(root, 'progression')
+
     def test_replay_requires_requested_mode_and_real_device_isolation(self):
         from tools.native.verify import battle_result
         with tempfile.TemporaryDirectory() as folder:
@@ -105,7 +131,7 @@ chmod +x "$out"
 
             save()
             self.assertEqual(battle_result(root, 'r2')['combat_seconds'], 1)
-            for mode, fields in [('control', {}), ('r2', dict(fast_forward=False)),
+            for mode, fields in [('progression', {}), ('control', {}), ('r2', dict(fast_forward=False)),
                                  ('wide', {}), ('soak', dict(selection_cycles=dict(completed=179))),
                                  ('profile', dict(combat_profile=dict(scene_confirmed=False))),
                                  ('r2', dict(expected_size=[1280, 720])),

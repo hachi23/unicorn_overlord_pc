@@ -59,6 +59,19 @@ class GameplayTest(unittest.TestCase):
                 battle(root, root, root / 'out', 10)
             self.assertFalse((root / 'out').exists())
 
+    def test_second_return_requires_changed_map_and_stamina(self):
+        from PIL import Image
+        from tools.native.gameplay import matches_scene
+        after = Image.new('RGB', (512, 288), 'navy')
+        after.paste('gold', (230, 14, 280, 28))
+        after.paste('red', (290, 99, 320, 139))
+        after.paste('white', (330, 269, 338, 278))
+        self.assertTrue(matches_scene('return-2', after, after))
+        for box in [(290, 99, 320, 139), (330, 269, 338, 278)]:
+            stale = after.copy()
+            stale.paste('navy', box)
+            self.assertFalse(matches_scene('return-2', stale, after))
+
     def test_paused_banner_without_movement_target_cannot_pass_order(self):
         from PIL import Image
         from tools.native.gameplay import matches_scene
