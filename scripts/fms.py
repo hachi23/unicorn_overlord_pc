@@ -32,7 +32,7 @@ def parse(data):
         raise ValueError('not an FMSB text sheet')
     header, count = struct.unpack_from('<I', data, 8)[0], struct.unpack_from('<I', data, 0x14)[0]
     at, end = header + 8 * count, len(data) - len(FOOTER)
-    if data[end:] != FOOTER or at > end:
+    if not HEADER <= header <= end or data[end:] != FOOTER or at > end:
         raise ValueError('FMSB text sheet is cut short')
     strings = []
     for _ in range(count):
@@ -46,6 +46,12 @@ def parse(data):
 
 def build(strings, template):
     """An FMSB file of `strings`, with the header of `template` (the sheet it replaces)."""
+    # Sheet creators also pass a standalone, fixed-size FMSB header.
+    if len(template) == HEADER:
+        if template[:4] != b'FMSB' or struct.unpack_from('<I', template, 8)[0] != HEADER:
+            raise ValueError('invalid FMSB template header')
+    else:
+        parse(template)
     if len(strings) != struct.unpack_from('<I', template, 0x14)[0]:
         raise ValueError('a sheet keeps its number of entries')
     header = struct.unpack_from('<I', template, 8)[0]

@@ -827,7 +827,7 @@ def write_slots(overlay, merge, sources, pictures=None, loose=()):
         print_fitted(destination.name, fitted)
 
 
-def translated_components(patches, gameplay_seen):
+def translated_components(patches, gameplay_seen, *, include_duplicates=False):
     """Gameplay edits deduplicate globally, native translations once per mod."""
     native_seen = set()
     for patch in patches:
@@ -835,6 +835,8 @@ def translated_components(patches, gameplay_seen):
         if translation and translation.get('gameplay'):
             signature = tuple(patch.entries)
             if signature in gameplay_seen:
+                if include_duplicates:
+                    yield patch, {}
                 continue
             gameplay_seen.add(signature)
         elif translation:

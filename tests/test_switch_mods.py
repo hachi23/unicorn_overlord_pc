@@ -372,5 +372,40 @@ class SwitchModTests(unittest.TestCase):
         self.assertEqual(merged.read('Script/UcBattle.asb'), b'from mod2 cpk')
 
 
+class ZipBudgets(unittest.TestCase):
+    def test_backslash_directories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / 'mod.zip'
+            dest = Path(tmp) / 'out'
+            with zipfile.ZipFile(archive, 'w') as z:
+                z.writestr('dir\\', b'')
+                z.writestr('dir\\file.txt', b'contents')
+                z.writestr('empty\\', b'')
+            switch_mods.safe_extract_zip(archive, dest)
+            self.assertTrue((dest / 'dir').is_dir())
+            self.assertEqual((dest / 'dir' / 'file.txt').read_bytes(), b'contents')
+            self.assertTrue((dest / 'empty').is_dir())
+
+    def test_preflight(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / 'mod.zip'
+            dest = Path(tmp) / 'out'
+            for names in [('a/b', 'A/B'), ('a/b', 'a\\b'), ('a', 'a/b'),
+                          ('a/b', 'a'), ('é', 'e\u0301'), ('a/b', 'a/./b'), ('a', 'b')]:
+                with zipfile.ZipFile(archive, 'w') as z:
+                    for name in names:
+                        z.writestr(name, b'xx')
+                if names != ('a', 'b'):
+                    with self.assertRaises(ValueError):
+                        switch_mods.safe_extract_zip(archive, dest)
+                    self.assertFalse(dest.exists())
+            for key, value in [('MAX_ZIP_ENTRIES', 1), ('MAX_ZIP_ENTRY_BYTES', 1),
+                               ('MAX_ZIP_TOTAL_BYTES', 3), ('MAX_ZIP_PATH_CHARS', 1)]:
+                with patch.object(switch_mods, key, value), self.assertRaises(ValueError):
+                    switch_mods.safe_extract_zip(archive, dest)
+                self.assertFalse(dest.exists())
+
+
 if __name__ == '__main__':
     unittest.main()

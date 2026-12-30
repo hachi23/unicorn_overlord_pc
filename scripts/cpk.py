@@ -15,6 +15,7 @@ ZERO, CONSTANT, ROW = 0x10, 0x30, 0x50
 
 # Bound metadata independently of archive payload size. Constant columns can
 # expand to many Python objects even when the serialized rows take no space.
+MAX_ENTRY_BYTES = 1024 * 1024 * 1024
 MAX_TABLE_BYTES = 256 * 1024 * 1024
 MAX_ROWS = 1_000_000
 MAX_CELLS = 12_000_000
@@ -201,9 +202,14 @@ class Archive:
 
     def read(self, name):
         offset, size, _ = self.files[name]
+        if not 0 <= size <= MAX_ENTRY_BYTES:
+            raise ValueError('CPK entry too large')
         with open(self.path, 'rb') as f:
             f.seek(offset)
-            return f.read(size)
+            data = f.read(size)
+            if len(data) != size:
+                raise ValueError('CPK entry is cut short')
+            return data
 
     def extract(self, name):
         """A file's contents, decompressed when stored as CRILAYLA."""
@@ -238,7 +244,11 @@ def crilayla(data):
     stored plain after the stream."""
     if data[:8] != b'CRILAYLA':
         return data
+    if len(data) < 16 + 0x100:
+        raise ValueError('CRILAYLA data is cut short')
     size, packed = struct.unpack_from('<II', data, 8)
+    if size + 0x100 > MAX_ENTRY_BYTES:
+        raise ValueError('CRILAYLA output too large')
     if 16 + packed + 0x100 > len(data):
         raise ValueError('CRILAYLA data is cut short')
     out = bytearray(0x100 + size)

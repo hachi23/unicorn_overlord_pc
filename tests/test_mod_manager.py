@@ -200,6 +200,55 @@ class ModManagerModelTests(unittest.TestCase):
             path.write_text('<broken>')
             self.assertTrue(any('[SKIPPED] One.xml' in row for row in self.model.check_order()))
 
+    def test_build_and_config_without_xml(self):
+        import patches
+        self.model.game_dir = self.root
+        (self.root / 'patches.json').write_text('[]')
+        for _ in range(2):
+            self.assertIn('patches.json', str(self.model.check_order()))
+            (self.root / 'patches').mkdir(exist_ok=True)
+        self._gear('Edit', 670)
+        with patch.object(patches, 'game_title_id', return_value='CUSA36381'), \
+                patch.object(patches, 'game_app_version', return_value='01.04') as version, \
+                patch.object(patches, 'eboot_supported') as supported:
+            for value in (None, False):
+                supported.return_value = value
+                self.assertIn('[CONFLICT] Gameplay', self.model.check_order()[0])
+                supported.assert_called_with(self.root, gameplay=True)
+            supported.return_value = True
+            self.assertIn('patches.json', str(self.model.check_order()))
+            for value in (None, '01.03'):
+                version.return_value = value
+                self.assertIn('01.04', self.model.check_order()[0])
+
+    def test_gameplay_review_limit_and_override(self):
+        import patches
+        self._gear('Edit', 670)
+        with patch.object(patches.ReviewBudget, 'charge', side_effect=patches.ReviewLimit('test')):
+            self.assertIn('Gameplay — review limit', str(self.model.check_order()))
+        with patch.dict(mods.os.environ, VW_GAMEPLAY_FILES='["custom"]', clear=True):
+            self.assertIn('[CONFLICT] Gameplay', str(self.model.check_order()))
+
+    def test_duplicate_xml_reports_every_writer(self):
+        import gameplay
+        import patches
+        self.model.game_dir = self.root
+        at, raw = gameplay.read_json(self._gear('A', 671))[0]
+        self._gear('B', 671)
+        folder = self.root / 'patches'
+        folder.mkdir()
+        meta = ('<Metadata Name="X" AppVer="01.04">'
+                f'<Line Address="{at + patches.EBOOT_BASE}" Type="bytes" Value="{raw.hex()}"/></Metadata>')
+        (folder / 'one.xml').write_text('<Patch>' + meta * 2 + '</Patch>')
+        (self.root / 'patches.json').write_text('{"enabled":["one.xml/X"]}')
+        with patch.object(patches, 'game_title_id', return_value='CUSA36381'), \
+                patch.object(patches, 'eligible_version', return_value='01.04'), \
+                patch.object(patches, 'game_segments', return_value=[(0, at + len(raw))]):
+            rows = self.model.check_order()
+        self.assertCountEqual([row for row in rows if 'Gameplay/XML' in row], [
+            f'[CONFLICT] Gameplay/XML — {name}/gameplay.json → one.xml/X (#{i})'
+            for name in 'AB' for i in (1, 2)])
+
     def test_gameplay_review_matches_launch_and_is_read_only(self):
         import gameplay
         first = self._gear('Base', 671)
@@ -209,14 +258,15 @@ class ModManagerModelTests(unittest.TestCase):
         before = self.config.read_bytes()
         with self.assertRaisesRegex(ValueError, 'Conflicting gameplay'):
             gameplay.compile_files([first, second], [(0, 0x2000000)])
+        missing = '[CONFLICT] Gameplay — choose a supported Unicorn Overlord folder'
         self.assertEqual(self.model.check_order(),
-                         ['[CONFLICT] Gameplay — Base/gameplay.json → Balance/gameplay.json'])
+                         ['[CONFLICT] Gameplay — Base/gameplay.json → Balance/gameplay.json', missing])
         self.assertEqual(before, self.config.read_bytes())
         self._gear('Balance', 671)
         self.assertEqual(self.model.check_order(),
-                         ['[IDENTICAL] Gameplay overlap — Base/gameplay.json → Balance/gameplay.json'])
+                         [missing, '[IDENTICAL] Gameplay overlap — Base/gameplay.json → Balance/gameplay.json'])
         self.model.toggle('Base')
-        self.assertEqual(self.model.check_order(), [])
+        self.assertEqual(self.model.check_order(), [missing])
 
     def test_switch_gameplay_review_skips_duplicate_and_disabled_components(self):
         import gameplay
@@ -230,7 +280,12 @@ class ModManagerModelTests(unittest.TestCase):
             (exefs / (name + '.pchtxt')).write_text(f'{header}@{state}\n{offset:X} {value}\n')
         self.assertEqual(self.model.check_order(), [
             '[CONFLICT] Gameplay — Base/gameplay.json → Switch/exefs/a.pchtxt',
-            '[CONFLICT] Gameplay — Switch/exefs/a.pchtxt → Switch/exefs/d.pchtxt'])
+            '[CONFLICT] Gameplay — Switch/exefs/a.pchtxt → Switch/exefs/d.pchtxt',
+            '[CONFLICT] Gameplay — choose a supported Unicorn Overlord folder'])
+        duplicate = self.mods_dir / 'ZDuplicate/exefs'
+        duplicate.mkdir(parents=True)
+        (duplicate / 'a.pchtxt').write_bytes((exefs / 'a.pchtxt').read_bytes())
+        self.assertFalse(any('ZDuplicate' in line for line in self.model.check_order()))
         self.assertFalse(self.config.exists())
 
         game = self.root / 'game'
@@ -492,6 +547,7 @@ class ModManagerModelTests(unittest.TestCase):
         patch.parent.mkdir(parents=True)
         patch.write_text('@nsobid-C841FFE2717FF03A13990480C51DA73F091C04FA\n'
                          '@enabled\n00000008 AABBCCDD\n@stop\n')
+        self.assertIn('Unknown has no PC files to compare.', self.model.check_order())
         result = self.model.validate_mod('Unknown')
         self.assertEqual(result['stats']['exefs_patches'], 1)
         self.assertFalse(result['ok'])

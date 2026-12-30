@@ -27,6 +27,7 @@ import stat
 import struct
 import sys
 import tempfile
+import unicodedata
 import zipfile
 
 import cpk
@@ -44,24 +45,63 @@ _TITLE_ID_RE = re.compile(r'^[0-9a-fA-F]{16}$')
 _IGNORED_WRAPPER_SUFFIXES = ('.txt', '.md', '.jpg', '.jpeg', '.png', '.ini', '.url', '.pdf', '.json')
 
 
+MAX_ZIP_ENTRIES = 65_536
+MAX_ZIP_ENTRY_BYTES = 1024 ** 3
+MAX_ZIP_TOTAL_BYTES = 4 * 1024 ** 3
+MAX_ZIP_PATH_CHARS = 16 * 1024 ** 2
+
+
 def safe_extract_zip(zip_path, dest_dir):
-    """Safely extract `zip_path` into `dest_dir`, rejecting path traversal (Zip Slip) and
-    symlinks inside the archive."""
-    dest_root = Path(dest_dir).resolve()
-    with zipfile.ZipFile(zip_path) as zf:
-        for member in zf.infolist():
-            # Reject Unix symlinks stored in zip archives
+    """Preflight sizes and portable path identities before creating any files."""
+    root = Path(dest_dir).resolve()
+    with zipfile.ZipFile(zip_path) as archive:
+        if len(archive.infolist()) > MAX_ZIP_ENTRIES:
+            raise ValueError('Too many mod archive entries')
+        total = 0
+        paths, explicit, targets = {}, set(), []
+        path_budget = MAX_ZIP_PATH_CHARS
+        for member in archive.infolist():
+            total += member.file_size
+            if member.file_size > MAX_ZIP_ENTRY_BYTES or total > MAX_ZIP_TOTAL_BYTES:
+                raise ValueError('Mod archive exceeds extraction size limit')
             if stat.S_ISLNK(member.external_attr >> 16):
-                raise ValueError(f'{Path(zip_path).name}: symlinks inside archives are unsupported: {member.filename}')
-            target = (dest_root / member.filename).resolve()
-            if target != dest_root and not target.is_relative_to(dest_root):
-                raise ValueError(f'{Path(zip_path).name}: unsafe archive path: {member.filename}')
-            if member.is_dir():
+                raise ValueError('Unsupported archive symlink')
+            name = member.orig_filename.replace('\\', '/')
+            is_dir = name.endswith('/')
+            parts = name.removesuffix('/').split('/')
+            if (len(parts) > 128 or len(name) > 4096 or '\x00' in name
+                    or any(not part or ':' in part or part.endswith((' ', '.')) for part in parts)):
+                raise ValueError(f'unsafe archive path: {name}')
+            target = root
+            for i, part in enumerate(parts):
+                target /= part
+                directory = i < len(parts) - 1 or is_dir
+                spelling = '/'.join(parts[:i + 1])
+                path_budget -= len(spelling)
+                if path_budget < 0:
+                    raise ValueError('Mod archive exceeds path size limit')
+                key = unicodedata.normalize('NFC', spelling).casefold()
+                identity = (spelling, directory)
+                if target.is_symlink() or paths.setdefault(key, identity) != identity:
+                    raise ValueError(f'Conflicting archive path: {name}')
+            if key in explicit:
+                raise ValueError(f'Duplicate archive path: {name}')
+            explicit.add(key)
+            targets.append((member, target, is_dir))
+        for member, target, is_dir in targets:
+            if is_dir:
                 target.mkdir(parents=True, exist_ok=True)
-            else:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with zf.open(member, 'r') as src, open(target, 'wb') as dst:
-                    shutil.copyfileobj(src, dst, 1024 * 1024)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with archive.open(member) as src, target.open('xb') as dst:
+                remaining = member.file_size
+                while chunk := src.read(min(1024 * 1024, remaining + 1)):
+                    remaining -= len(chunk)
+                    if remaining < 0:
+                        raise ValueError('Mod entry exceeds declared size')
+                    dst.write(chunk)
+                if remaining:
+                    raise ValueError('Truncated mod entry')
 
 
 def _child_ci(folder, name):

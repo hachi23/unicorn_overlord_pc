@@ -133,5 +133,21 @@ class CrilaylaTest(unittest.TestCase):
             cpk.crilayla(data[:-10])
 
 
+class AllocationBounds(unittest.TestCase):
+    def test_truncated_and_oversized_stream(self):
+        for size in (8, 15, 271):
+            with self.assertRaises(ValueError):
+                cpk.crilayla(b'CRILAYLA'.ljust(size, b'\0'))
+        data = b'CRILAYLA' + struct.pack('<II', 1, 0) + bytes(256)
+        with mock.patch.object(cpk, 'MAX_ENTRY_BYTES', 256), self.assertRaisesRegex(ValueError, 'too large'):
+            cpk.crilayla(data)
+
+    def test_read_rejects_size_before_open(self):
+        archive = object.__new__(cpk.Archive)
+        archive.files = {'test': (0, cpk.MAX_ENTRY_BYTES + 1, 0)}
+        with self.assertRaises(ValueError):
+            archive.read('test')
+
+
 if __name__ == '__main__':
     unittest.main()

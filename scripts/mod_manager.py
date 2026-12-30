@@ -10,6 +10,7 @@ Or from the packaged port / launcher:
   ./Unicorn-Overlord-x86_64.AppImage --mods
 """
 import argparse
+from collections import Counter
 import hashlib
 import json
 import os
@@ -57,9 +58,11 @@ def _components(folder, seen, meta):
     if custom.is_file():
         yield custom, gameplay.read_json(custom), {}
     components = switch_mods.discover_exefs_patches(folder)
-    for patch, translation in mods.translated_components(components, seen):
+    for patch, translation in mods.translated_components(components, seen, include_duplicates=True):
         if translation and translation.get('gameplay'):
             yield patch.path, gameplay.translate(patch), {}
+        elif translation == {}:  # Recognized gameplay already supplied by another mod.
+            yield patch.path, (), {}
         elif translation:
             yield patch.path, (), translation['env']
     hooks = mods.manifest_hooks(meta, folder.name)
@@ -143,46 +146,66 @@ def _translation_overlaps(owners, cancelled):
     return overlaps
 
 
-def _xml_review(data, game, env, gameplay_writers, hooks, conflicts, warnings, identical, cancelled):
+def _xml_review(data, game, env, gameplay_writers, hooks, conflicts, warnings, identical, cancelled,
+                *, limited=False):
     directory = Path(env.get('VW_PATCHES_DIR', data / 'patches'))
-    if not directory.is_dir() or not any(directory.glob('*.xml')) or cancelled():
+    if cancelled():
+        return
+    config = Path(env.get('VW_PATCHES_CONFIG', data / 'patches.json'))
+    budget = patches.ReviewBudget()
+    has_xml = directory.is_dir() and any(directory.glob('*.xml'))
+    gameplay_required = limited or bool(gameplay_writers)
+    if 'VW_GAMEPLAY_FILES' in env:
+        try:
+            gameplay_required = bool(json.loads(env['VW_GAMEPLAY_FILES']))
+        except (ValueError, RecursionError):
+            conflicts.append('[CONFLICT] Gameplay — invalid VW_GAMEPLAY_FILES')
+            return
+    if not gameplay_required and not has_xml:
+        patches.external_selection([], config, budget=budget)
         return
     if not game or patches.game_title_id(game) != 'CUSA36381':
-        warnings.append('[UNVERIFIED] XML — choose a supported Unicorn Overlord folder')
+        if gameplay_required:
+            conflicts.append('[CONFLICT] Gameplay — choose a supported Unicorn Overlord folder')
+        else:
+            warnings.append('[UNVERIFIED] XML — choose a supported Unicorn Overlord folder')
+        return
+    try:
+        version = patches.eligible_version(game, gameplay=gameplay_required)
+    except (ValueError, OSError, struct.error) as error:
+        if not gameplay_required:
+            raise
+        conflicts.append(f'[CONFLICT] Gameplay — {error}')
+        return
+    if not version:
+        warnings.append('[UNVERIFIED] XML — unsupported or missing executable')
         return
 
     def skipped(key, error):
         warnings.append(f'[SKIPPED] {key} — {error}')
 
-    version = patches.game_app_version(game)
-    if not version:
-        warnings.append('[UNVERIFIED] XML — unknown game version')
-        return
-    if gameplay_writers and version != '01.04':
-        conflicts.append('[CONFLICT] Gameplay edits require version 01.04')
-        return
-    if not patches.eboot_supported(game, gameplay=bool(gameplay_writers)):
-        warnings.append('[UNVERIFIED] XML — unsupported or missing executable')
-        return
-    budget = patches.ReviewBudget()
     found = patches.external_patches(directory, version, None, {'CUSA36381'}, skipped=skipped,
                                      cancelled=cancelled, budget=budget)
-    config = Path(env.get('VW_PATCHES_CONFIG', data / 'patches.json'))
     selected = patches.external_selection(found, config, budget=budget)
     if not selected or cancelled():
         return
     segments = patches.game_segments(game)
+    counts = Counter(label for label, _, _ in selected)
     owners, mixed, overlaps = {}, {}, {}
+    attribution = patches.ReviewBudget()
     try:
         for ordinal, (label, writes) in enumerate(patches.external_writes(
                 selected, segments, skipped=skipped, cancelled=cancelled, budget=budget), 1):
+            if counts[label] > 1:
+                label = f'{label} (#{ordinal})'
             key = (ordinal, label)
             for at, raw in writes:
                 if cancelled():
                     return
                 for index in range(at, at + len(raw)):
-                    if index in gameplay_writers:
-                        mixed[gameplay_writers[index][0], key] = None
+                    for source in gameplay_writers.get(index, ()):
+                        attribution.charge(1)
+                        mixed[source, key] = None
                 for previous, differs in gameplay.track_write(owners, key, at, raw):
                     pair = previous, key
                     overlaps[pair] = differs or overlaps.get(pair, False)
@@ -190,9 +213,7 @@ def _xml_review(data, game, env, gameplay_writers, hooks, conflicts, warnings, i
         warnings.append(f'[UNVERIFIED] XML — review limit reached ({error})')
     for source, (_, key) in mixed:
         conflicts.append(f'[CONFLICT] Gameplay/XML — {source} → {key}')
-    for ((i, first), (j, second)), differs in overlaps.items():
-        if first == second:
-            first, second = f'{first} (#{i})', f'{second} (#{j})'
+    for ((_, first), (_, second)), differs in overlaps.items():
         if differs:
             conflicts.append(f'[CONFLICT] XML — {first} → {second}')
         else:
@@ -259,6 +280,9 @@ class ModManagerModel:
         merged.update(item.casefold() for item in merge.get('slots', {}).values())
         targets, warnings, unreadable = {}, [], {}
         writers, overlaps, seen = {}, {}, set()
+        all_writers = {}
+        budget = patches.ReviewBudget()
+        limited = False
         assignments = {}
         if env.get('VW_MODS_ENABLED', '1') == '1':
             enabled = {r['name']: r['version'] for r in self.list_mods() if r['enabled']}
@@ -296,6 +320,16 @@ class ModManagerModel:
                 for at, data in changes:
                     if cancelled():
                         return []
+                    if limited:
+                        break
+                    try:
+                        budget.charge(len(data))
+                    except patches.ReviewLimit as error:
+                        limited = True
+                        warnings.append(f'[UNVERIFIED] Gameplay — review limit reached ({error})')
+                        break
+                    for index in range(at, at + len(data)):
+                        all_writers.setdefault(index, {})[source_name] = None
                     for previous, differs in gameplay.track_write(writers, source_name, at, data):
                         pair = previous, source_name
                         overlaps[pair] = differs or overlaps.get(pair, False)
@@ -341,7 +375,8 @@ class ModManagerModel:
                 identical.append(f'[IDENTICAL] Gameplay overlap — {first} → {second}')
         _hook_review(assignments, env, warnings, identical)
         try:
-            _xml_review(self.data_dir, self.game_dir, env, writers, assignments, conflicts, warnings, identical, cancelled)
+            _xml_review(self.data_dir, self.game_dir, env, all_writers, assignments, conflicts,
+                        warnings, identical, cancelled, limited=limited)
         except patches.ReviewLimit as error:
             warnings.append(f'[UNVERIFIED] XML — review limit reached ({error})')
         except (OSError, ValueError, struct.error, RecursionError) as error:

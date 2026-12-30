@@ -297,24 +297,30 @@ def glyph_writes(a):
     return writes
 
 
+def eligible_version(game, *, gameplay=False):
+    """Return the verified version, or fail closed for required gameplay edits."""
+    version = game_app_version(game) if game else None
+    if gameplay and version != '01.04':
+        raise ValueError('Switch gameplay translations require CUSA36381 01.04')
+    if not version or not eboot_supported(game, gameplay=gameplay):
+        if gameplay:
+            raise ValueError('Unverified executable. Disable gameplay mods.')
+        return None
+    return version
+
+
 def compile_unicorn(args, title):
     """External patches work even when this title ships no built-in XML."""
     if os.environ.get("VW_SAFE_MODE") == "1":
         return []
     import gameplay
     files = json.loads(os.environ.get('VW_GAMEPLAY_FILES', '[]'))
-    version = game_app_version(args.game_dir)
-    if files and version != '01.04':
-        raise ValueError('Switch gameplay translations require CUSA36381 01.04')
-    if not version or not eboot_supported(args.game_dir, gameplay=bool(files)):
-        if files:
-            raise ValueError('Unverified executable. Disable gameplay mods.')
+    version = eligible_version(args.game_dir, gameplay=bool(files))
+    if not version:
         print('Patches: unknown game build, external patches skipped')
         return []
-    selected = []
-    if args.patches_dir:
-        found = external_patches(args.patches_dir, version, None, {title})
-        selected = external_selection(found, args.patches_config)
+    found = external_patches(args.patches_dir, version, None, {title}) if args.patches_dir else []
+    selected = external_selection(found, args.patches_config)
     if not files and not selected:
         return []
     segments = eboot_segments((args.out/'eboot.elf').read_bytes())

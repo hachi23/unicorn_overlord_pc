@@ -32,6 +32,18 @@ EXTERNAL = """<?xml version="1.0"?>
 
 
 class ExternalPatchTests(unittest.TestCase):
+    def test_config_without_xml_is_still_validated(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(patches.os.environ, clear=True), \
+                patch.object(patches, 'eligible_version', return_value='01.04'):
+            config = Path(tmp) / 'patches.json'
+            config.write_text('{"enabled":false}')
+            for directory in (None, Path(tmp) / 'missing', Path(tmp)):
+                args = SimpleNamespace(game_dir=tmp, patches_dir=directory, patches_config=config)
+                with self.assertRaisesRegex(ValueError, 'patches.json'):
+                    patches.compile_unicorn(args, 'CUSA36381')
+
     def test_selection_and_unsupported_lines(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
