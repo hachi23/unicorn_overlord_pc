@@ -62,6 +62,45 @@ class FilesTest(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_appimage_locked_commit_rename_retries_without_rollback(self):
+        app, new = self.root / 'game', self.root / 'new'
+        app.write_text('old')
+        new.write_text('new')
+        work = updates.appimage_workspace(app)
+        with mock.patch.object(Path, 'rename', side_effect=PermissionError('locked')):
+            updates.replace_appimage(new, app)
+        self.assertEqual(app.read_text(), 'new')
+        self.assertTrue((work / 'COMMITTED').is_file())
+        self.assertTrue(updates.workspace_available(work))
+        self.assertEqual(list(self.root.glob('.*update-old*')), [])
+
+    def test_partial_commit_marker_never_authorizes_cleanup(self):
+        work = self.root / '.update-old'
+        work.mkdir()
+        (work / 'COMMITTED').write_bytes(b'conf')
+        self.assertFalse(updates.workspace_available(work))
+        self.assertTrue(work.exists())
+
+    def test_missing_plan_is_not_a_commit(self):
+        work = self.root / '.update-old'
+        work.mkdir()
+        (work / 'original').touch()
+        self.assertFalse(updates.workspace_available(work))
+        self.assertTrue((work / 'original').exists())
+
+    def test_confirmed_cleanup_retries_after_partial_deletion(self):
+        target, new = self.root / 'install', self.root / 'new'
+        self.program(target, 'old')
+        self.program(new, 'new')
+        def locked(path, **kwargs):
+            (path / 'plan.json').unlink(missing_ok=True)
+            raise PermissionError('locked')
+        with mock.patch.object(updates.shutil, 'rmtree', locked):
+            updates.install(new, target)
+        self.assertTrue(updates.workspace_available(target / '.update-old'))
+        updates.install(new, target)
+        self.assertEqual((target / 'Unicorn Overlord.exe').read_text(), 'new')
+
     def test_download_checks_the_hash(self):
         source = self.root / 'source.bin'
         source.write_bytes(b'x' * 3_000_000)

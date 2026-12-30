@@ -59,17 +59,17 @@ class RunLog:
                 # recent history; the support header is also in a separate JSON file.
                 line = line[:LOG_BYTES // 8]
                 entry = f'[{time.monotonic() - self.start:9.3f}] {line}\n'
-                if self.size + len(entry.encode('utf-8')) > LOG_BYTES:
+                if self.size + len(entry.encode('utf-8', errors='replace')) > LOG_BYTES:
                     self.file.close()
                     self.path.replace(self.path.with_suffix('.log.1'))
-                    self.file = open(self.path, 'w', encoding='utf-8', buffering=1)
+                    self.file = open(self.path, 'w', encoding='utf-8', errors='replace', buffering=1)
                     self.latest.close()
-                    self.latest = open(self.last, 'w', encoding='utf-8', buffering=1)
+                    self.latest = open(self.last, 'w', encoding='utf-8', errors='replace', buffering=1)
                     self.size = 0
                     entry = '[Log rotated; previous segment is .log.1]\n' + entry
                 self.file.write(entry)
                 self.latest.write(entry)
-                self.size += len(entry.encode('utf-8'))
+                self.size += len(entry.encode('utf-8', errors='replace'))
                 if self.support is not None:
                     import diagnostics
                     updated = False
@@ -222,12 +222,25 @@ def apply_audio_settings(env, settings, derived):
 
 
 def main():
+    sys.path.insert(0, str(PORT / 'scripts'))
+    import graphics_options
+    graphics_options.restore_safe_launch(os.environ)
+    if os.environ.get('VW_SAFE_MODE') != '1':
+        return launch()
+    before = os.environ.copy()
+    try:
+        return launch(before)
+    finally:
+        graphics_options.remember_safe_changes(os.environ, before)
+        graphics_options.restore_safe_launch(os.environ)
+
+
+def launch(before_safe=None):
     args = sys.argv[1:]
     restarted = len(args) >= 2 and args[0] == '--after'  # the in-game "Apply and restart"
     if restarted:
         wait_for(int(args[1]))
         args = args[2:]
-    sys.path.insert(0, str(PORT / 'scripts'))
     # A packaged program takes relative VW_GAME_DIR / VW_DATA_DIR from its own folder, so they
     # survive the chdir below and a copy of the program folder keeps working where it is moved.
     if getattr(sys, 'frozen', False):
@@ -258,7 +271,7 @@ def main():
     derived = []
     import graphics_options
     import diagnostics
-    safe = env.get('VW_SAFE_MODE') == '1'
+    safe = before_safe is not None
     if safe:
         graphics_options.safe_launch(env, out)
         LOG.write('Safe launch: temporary graphics settings, mods and external patches disabled')
@@ -425,7 +438,9 @@ def main():
             LOG.write(f'Save backup failed, starting anyway: {error}')
         this = ['--run'] if getattr(sys, 'frozen', False) else [str(Path(__file__).resolve())]
         restart = [sys.executable, *this, '--after', str(os.getpid()), *args]
-        if WINDOWS:
+        if safe:
+            env.pop('VW_RESTART_COMMAND', None)
+        elif WINDOWS:
             env['VW_RESTART_COMMAND'] = subprocess.list2cmdline(restart)
         else:
             import shlex
@@ -433,6 +448,8 @@ def main():
         # The in-game "Change game folder": the start program (launcher/vw_launcher.py) again.
         if env.get('VW_START_COMMAND'):
             env['VW_CHOOSE_GAME_COMMAND'] = f"{env['VW_START_COMMAND']} --choose-game --after {os.getpid()}"
+        if safe:
+            graphics_options.remember_safe_changes(env, before_safe)
         command = [str(probe), str(out / 'boot-linked.bin'), '--content-profile', str(out / 'content.bin'),
                    '--patches', str(out / 'patches.bin'), '--app0', str(game),
                    '--user', str(user_dir),

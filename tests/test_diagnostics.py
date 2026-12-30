@@ -101,6 +101,44 @@ class DiagnosticsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 diagnostics.support_files(link, data)
 
+    def test_launch_context_in_export(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as temp:
+            data = Path(temp)
+            (data / 'logs').mkdir()
+            log = data / 'logs/run-1.log'
+            log.touch()
+            summary = {'renderer': 'native', 'graphics': {'render_resolution': '720p'},
+                       'settings': {'fast_forward_toggle': '0', 'vsync': '1'},
+                       'launch_options': {'VW_FAST_FORWARD_TOGGLE': '1', 'VW_VSYNC': '0',
+                                          'VW_MONO_AUDIO': '1', 'RADV_DEBUG': 'nohiz', 'VW_RENDER_SCALE': '0.6'}}
+            env = {'VW_SAFE_UNDO': 'secret rollback data', 'VW_DERIVED': 'VW_MONO_AUDIO',
+                   'VW_GAME_DIR': '/private/assets', 'VW_USER_DIR': '/private/saves'}
+            with patch.dict(diagnostics.os.environ, env, clear=True):
+                diagnostics.write_summary(log, summary)
+            exported = diagnostics.support_files(log, data)['system.json']
+            context = json.loads(exported)['runtime_context']
+            self.assertEqual(context['mode'], 'safe')
+            self.assertEqual(context['effective_settings'],
+                             dict(renderer='native', render_resolution='0.6', vsync='0',
+                                  mono_audio='1', fast_forward_toggle='1', radv_debug='nohiz'))
+            self.assertEqual(context['launch_overrides'],
+                             dict(VW_FAST_FORWARD_TOGGLE='1', VW_VSYNC='0', RADV_DEBUG='nohiz', VW_RENDER_SCALE='0.6'))
+            for value in (env['VW_SAFE_UNDO'], env['VW_GAME_DIR'], env['VW_USER_DIR']):
+                self.assertNotIn(value, exported)
+
+    def test_context_rejects_paths_and_unlisted_keys(self):
+        context = diagnostics.runtime_context({
+            'settings': {'key_map': 'secret', 'renderer': '/home/Alice/game'},
+            'graphics': {'save': 'secret'},
+            'launch_options': {'VW_GAME_DIR': 'secret', 'VW_PATCHES': 'secret',
+                               'RADV_DEBUG': r'C:\Users\Alice\save'}}, {})
+        self.assertEqual(context['mode'], 'normal')
+        self.assertEqual(context['effective_settings']['fast_forward_toggle'], '0')
+        self.assertEqual(context['effective_settings']['renderer'], '<redacted>')
+        self.assertNotIn('secret', json.dumps(context))
+        self.assertNotIn('Alice', json.dumps(context))
+
     def test_system_info_is_allowlisted(self):
         info = diagnostics.system_info()
         self.assertEqual(set(info), {'os', 'cpu', 'cpu_threads', 'ram_gib'})

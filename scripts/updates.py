@@ -207,6 +207,62 @@ def launch_checked(command, work, *, cwd=None, timeout=30):
     raise OSError(f'Replacement launcher exited before startup (code {status})')
 
 
+def _cleanup_path(work):
+    return work.with_name(work.name + '.committed')
+
+
+def _linked(path):
+    return path.is_symlink() or (hasattr(path, 'is_junction') and path.is_junction())
+
+
+def _sync_directory(path):
+    if os.name == 'posix':
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def workspace_available(work, *, data=None):
+    """A missing plan proves nothing. Only marked or retired work may be deleted."""
+    cleanup = _cleanup_path(work)
+    for path in (work, cleanup):
+        if _linked(path):
+            return False
+        if data is not None and Path(data).resolve().is_relative_to(path.resolve()):
+            return False
+    try:
+        if os.path.lexists(cleanup):
+            shutil.rmtree(cleanup)
+        if os.path.lexists(work):
+            marker = work / 'COMMITTED'
+            if _linked(marker) or not marker.is_file() or marker.read_bytes() != b'confirmed':
+                return False
+            # Keep the completion evidence even if deletion stops halfway.
+            work.rename(cleanup)
+            _sync_directory(work.parent)
+            shutil.rmtree(cleanup)
+    except OSError:
+        return False
+    return True
+
+
+def _commit(work, process):
+    # If Windows locks the directory, a later launch can retry its rename.
+    try:
+        with (work / 'COMMITTED').open('xb') as marker:
+            marker.write(b'confirmed')
+            marker.flush()
+            os.fsync(marker.fileno())
+        _sync_directory(work)
+    except OSError as error:
+        if process is not None:
+            raise StartupPending(process, work) from error
+        raise RecoveryRequired(f'Could not record update completion at {work}') from error
+    workspace_available(work)
+
+
 def install(new, target, *, data=None, launch=None):
     """Stage a Windows update on the target volume before moving installed files."""
     new, target = Path(new), Path(target)
@@ -216,14 +272,16 @@ def install(new, target, *, data=None, launch=None):
     protected = {(target / 'data').resolve()}
     if data is not None:
         protected.add(Path(data).resolve())
-    if work.name in {name.casefold() for name in names}:
+    if {work.name, _cleanup_path(work).name} & {name.casefold() for name in names}:
         raise ValueError('Update contains a reserved directory')
-    for path in [work, *(target / name for name in names)]:
-        if path.is_symlink() or (hasattr(path, 'is_junction') and path.is_junction()):
+    for path in [work, _cleanup_path(work), *(target / name for name in names)]:
+        if _linked(path):
             raise ValueError(f'Cannot update linked path: {path}')
         resolved = path.resolve()
         if any(folder.is_relative_to(resolved) or resolved.is_relative_to(folder) for folder in protected):
             raise ValueError(f'Update overlaps user data: {path}')
+    if not workspace_available(work):
+        raise RecoveryRequired(f'Previous update files remain at {work}')
     try:
         work.mkdir()
     except FileExistsError as error:
@@ -244,8 +302,7 @@ def install(new, target, *, data=None, launch=None):
             for name in entries:
                 os.rename(source / name, dest / name)
                 moves.append((dest / name, source / name))
-        if launch:
-            launch()
+        process = launch() if launch else None
     except StartupPending:
         raise
     except Exception as error:
@@ -261,7 +318,7 @@ def install(new, target, *, data=None, launch=None):
             raise RecoveryRequired(f'{error}. Recovery incomplete at {work}: {failures[0]}') from error
         shutil.rmtree(work, ignore_errors=True)
         raise
-    shutil.rmtree(work, ignore_errors=True)
+    _commit(work, process)
 
 
 def appimage_workspace(appimage):
@@ -274,6 +331,8 @@ def replace_appimage(new, appimage, *, launch=None):
     image = Path(appimage).resolve(strict=True)
     work = appimage_workspace(image)
     staged, backup = work / 'incoming', work / 'original'
+    if not workspace_available(work):
+        raise RecoveryRequired(f'Previous update files remain at {work}')
     try:
         work.mkdir(mode=0o700)
     except FileExistsError as error:
@@ -301,7 +360,7 @@ def replace_appimage(new, appimage, *, launch=None):
     except Exception:
         shutil.rmtree(work, ignore_errors=True)
         raise
-    shutil.rmtree(work, ignore_errors=True)
+    _commit(work, process)
     return process
 
 

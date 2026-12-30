@@ -14,6 +14,59 @@ spec.loader.exec_module(run)
 
 
 class RunLogTest(unittest.TestCase):
+    def test_safe_game_handoff_disables_restart_and_restores_normal_environment(self):
+        import graphics_options
+        from unittest.mock import MagicMock
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            (data / 'eboot.bin').touch()
+            ini, state = data / 'vw.ini', data / 'out/graphics_state.json'
+            state.parent.mkdir()
+            state.write_bytes(b'{"attempt": true}')
+            ini.write_bytes(b'restart_unconfirmed=1\r\n')
+            normal = dict(VW_DATA_DIR=tmp, VW_GAME_DIR=tmp, VW_CONFIG=str(ini),
+                          VW_PROBE=sys.executable, VW_START_COMMAND='launcher', VW_MODS_ENABLED='1',
+                          VW_RESTART_COMMAND='stale', VW_VARIABLE_FPS='1', VW_PATCHES='custom')
+            log = MagicMock()
+            log.path = data / 'run.log'
+            def handoff(*args, **kwargs):
+                child = dict(run.os.environ)
+                self.assertNotIn('VW_RESTART_COMMAND', child)
+                self.assertNotIn('VW_SAFE_MODE', child)
+                self.assertNotIn('VW_VARIABLE_FPS', child)
+                self.assertIn('--choose-game --after', child['VW_CHOOSE_GAME_COMMAND'])
+                self.assertEqual(child['VW_MODS_ENABLED'], '0')
+                graphics_options.restore_safe_launch(child)
+                self.assertEqual(child, normal)
+                return 0
+            log.run.side_effect = handoff
+            with patch.dict(run.os.environ, dict(normal, VW_SAFE_MODE='1'), clear=True), \
+                    patch.object(sys, 'argv', ['run.py']), patch.object(sys, 'path', sys.path.copy()), \
+                    patch.object(run.os, 'chdir'), patch.object(run, 'LOG', log), \
+                    patch.object(run, 'run_script', return_value=tmp + '\nauto'), \
+                    patch.object(run, 'port_version', return_value='test'), \
+                    patch('diagnostics.system_info', return_value={}), patch('diagnostics.write_summary'), \
+                    patch('prepare_cache.cached_device_name', return_value='test'), patch('prepare_cache.key'), \
+                    patch('prepare_cache.valid', return_value=True), patch('patches.eboot_supported', return_value=True), \
+                    patch('save_backup.backup', return_value=None):
+                self.assertEqual(run.main(), 0)
+                self.assertEqual(dict(run.os.environ), normal)
+            log.run.assert_called_once()
+            self.assertEqual(ini.read_bytes(), b'restart_unconfirmed=1\r\n')
+            self.assertEqual(state.read_bytes(), b'{"attempt": true}')
+
+    def test_rotated_logs_replace_invalid_unicode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = run.RunLog()
+            log.open(Path(tmp))
+            try:
+                log.size = run.LOG_BYTES
+                log.write('bad\udcff', console=False)
+                for path in (log.path, log.last):
+                    self.assertIn('bad?', path.read_text())
+            finally:
+                log.close(0)
+
     def test_mono_preference_respects_overrides_and_restarts(self):
         for saved, override, expected in [('1', None, '1'), ('0', None, None), ('1', '0', '0'),
                                            ('0', '1', '1'), ('1', 'invalid', '1')]:

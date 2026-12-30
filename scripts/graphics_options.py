@@ -196,9 +196,42 @@ def safe_launch(env, out):
     config = out / 'safe-mode.ini'
     _replace(config, 'renderer=native\nrender_resolution=720p\naspect_ratio=16:9\n'
              'display_mode=windowed\nvsync=0\nfps_limit=30\nanime4k=0\nfsr1=0\nrcas=0\n')
-    for key in (*NATIVE_VALUES, 'VW_GAMEPLAY_FILES', 'VW_RENDER_SCALE', 'VW_HIGH_REFRESH', 'VW_VBLANK_HZ', 'UO_ECO', 'VW_ASPECT_RATIO',
+    env.pop('VW_SAFE_MODE', None)
+    before = env.copy()
+    for key in (*NATIVE_VALUES, 'VW_VARIABLE_FPS', 'VW_RESTART_COMMAND', 'VW_GAMEPLAY_FILES',
+                'VW_RENDER_SCALE', 'VW_HIGH_REFRESH', 'VW_VBLANK_HZ', 'UO_ECO', 'VW_ASPECT_RATIO',
                 'VW_FPS_LIMIT', 'VW_VSYNC', 'VW_ANIME4K', 'VW_FSR1', 'VW_RCAS', 'VW_FULLSCREEN', 'VW_SCREEN_FIT'):
         env.pop(key, None)
     env.update(VW_CONFIG=str(config), VW_RENDERER='native', VW_MODS_ENABLED='0',
                VW_PATCHES='', VW_PATCHES_ONLY='1', VW_PATCHES_DIR=str(out / 'safe-no-patches'),
                VW_PATCHES_CONFIG=str(out / 'safe-no-patches.json'))
+
+    remember_safe_changes(env, before)
+
+
+def remember_safe_changes(env, before):
+    """Carry only changed launch options through the game's inherited environment."""
+    undo = {k: before.get(k) for k in before.keys() | env.keys()
+            if k.startswith(('VW_', 'UO_')) and k not in ('VW_SAFE_MODE', 'VW_SAFE_UNDO')
+            and before.get(k) != env.get(k)}
+    env['VW_SAFE_UNDO'] = json.dumps(undo)
+
+
+def restore_safe_launch(env):
+    raw = env.pop('VW_SAFE_UNDO', None)
+    if raw is None:
+        return
+    env.pop('VW_SAFE_MODE', None)
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return
+    if not isinstance(data, dict):
+        return
+    for key, value in data.items():
+        if not key.startswith(('VW_', 'UO_')) or key in ('VW_SAFE_MODE', 'VW_SAFE_UNDO'):
+            continue
+        if value is None:
+            env.pop(key, None)
+        elif isinstance(value, str):
+            env[key] = value

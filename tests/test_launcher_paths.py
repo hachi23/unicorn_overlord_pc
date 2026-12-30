@@ -8,6 +8,7 @@ import unittest
 from unittest import mock
 
 import paths
+sys.path.insert(0, str(paths.ROOT))
 sys.path.insert(0, str(paths.ROOT / 'launcher'))
 import vw_launcher  # noqa: E402
 import run
@@ -27,6 +28,112 @@ class PortableSettings(unittest.TestCase):
         here = mock.patch.object(vw_launcher, 'HERE', self.program)
         here.start()
         self.addCleanup(here.stop)
+
+    def test_unresolved_save_transaction_blocks_play_and_switch_import(self):
+        import save_transaction
+        user = self.program / 'custom'
+        work = save_transaction.title_dir(user).with_name('.CUSA36381-import')
+        work.mkdir(parents=True)
+        tk = mock.MagicMock()
+        with mock.patch.dict(sys.modules, tkinter=tk), mock.patch.dict(os.environ, VW_USER_DIR=str(user)), \
+                mock.patch.object(sys, 'argv', ['launcher', '--play', '--skip-update-check']), \
+                mock.patch.object(vw_launcher, 'tk_root'), mock.patch.object(vw_launcher, 'run_role') as run, \
+                mock.patch.object(vw_launcher, 'check_game', return_value=(True, '')), \
+                mock.patch.object(vw_launcher, 'load_settings', return_value={'game_dir': str(self.program), 'english_mode': 1}), \
+                mock.patch('switch_save.switch_files') as scan:
+            with self.assertRaises(SystemExit) as result:
+                vw_launcher.main('unicorn')
+            self.assertEqual(result.exception.code, 1)
+            with mock.patch.object(sys, 'argv', ['launcher', '--run']), self.assertRaises(SystemExit) as direct:
+                vw_launcher.main('unicorn')
+            self.assertEqual(direct.exception.code, 1)
+            self.assertEqual(vw_launcher.import_switch_saves(self.data, self.program), 1)
+            run.assert_not_called()
+            scan.assert_not_called()
+            self.assertEqual(tk.messagebox.showerror.call_count, 3)
+            self.assertTrue(work.exists())
+
+    def test_switch_progress_replacement_requires_opt_in(self):
+        import save_transaction
+        from test_switch_save import global_data, switch_global, switch_save
+
+        source = self.program / 'switch'
+        source.mkdir(parents=True)
+        (source / 'UCSAVEFILE01.DAT').write_bytes(switch_save(1))
+        (source / 'UCGLOBALDATA.DAT').write_bytes(switch_global())
+        desktop = global_data()
+        desktop[0x3C], desktop[0x4C0] = 5, 7
+        for answer in (None, False, True):
+            user = self.data / str(answer)
+            title = save_transaction.title_dir(user)
+            index = title / save_transaction.GLOBAL
+            index.parent.mkdir(parents=True)
+            index.write_bytes(desktop)
+            tk = mock.MagicMock()
+            tk.messagebox.askyesnocancel.return_value = answer
+            tk.messagebox.askokcancel.return_value = True
+            with self.subTest(answer=answer), mock.patch.dict(sys.modules, tkinter=tk), \
+                    mock.patch.dict(os.environ, VW_USER_DIR=str(user)), mock.patch.object(vw_launcher, 'tk_root'):
+                self.assertEqual(vw_launcher.import_switch_saves(self.data, source), 0)
+                tk.messagebox.askyesnocancel.assert_called_once()
+                self.assertEqual((title / 'SAVEDATA1' / 'UCSAVEFILE.DATA').exists(), answer is not None)
+                result = index.read_bytes()
+                self.assertEqual((result[0x3C], result[0x4C0]), (1, 2) if answer else (5, 7))
+
+    def test_windows_pending_replacement_is_never_relaunched(self):
+        import updates
+        target = self.program.parent / 'installed'
+        target.mkdir()
+        self.program.mkdir()
+        (target / 'game.exe').write_text('old')
+        (self.program / 'game.exe').write_text('new')
+        child = mock.Mock()
+        child.wait.return_value = 17
+        pending = updates.StartupPending(child, target / '.update-old')
+        with mock.patch.object(updates, 'launch_checked', side_effect=pending) as launch, \
+                mock.patch.object(vw_launcher.subprocess, 'Popen') as start, \
+                mock.patch.object(vw_launcher, 'tk_root') as dialog:
+            self.assertEqual(vw_launcher.finish_update(vw_launcher.GAMES['unicorn'], target), 17)
+        launch.assert_called_once()
+        start.assert_not_called()
+        dialog.assert_not_called()
+        self.assertEqual((target / 'game.exe').read_text(), 'new')
+        self.assertEqual((target / '.update-old/original/game.exe').read_text(), 'old')
+
+    def test_appimage_replacement_skips_completed_actions(self):
+        import updates
+        self.data.mkdir(parents=True)
+        app = self.program / 'game.AppImage'
+        app.write_text('old')
+        child = mock.Mock()
+        child.wait.return_value = 0
+        argv = ['launcher', '--mods', '--choose-game', '--after', '42', '--safe-mode']
+        with mock.patch.object(sys, 'argv', argv), mock.patch.dict(os.environ, APPIMAGE=str(app), VW_UPDATES='1'), \
+                mock.patch.multiple(vw_launcher, WINDOWS=False, ask_update=lambda *a: 'update',
+                                    download_update=lambda g, r, path: path.write_text('new')), \
+                mock.patch.multiple(updates, fetch_releases=lambda: [], pick_release=lambda *a: {'url': 'x/app'}), \
+                mock.patch.object(updates, 'launch_checked', return_value=child) as launch, \
+                self.assertRaises(SystemExit):
+            vw_launcher.check_for_update(vw_launcher.GAMES['unicorn'], self.data, {})
+        self.assertEqual(launch.call_args.args[0], [str(app), '--safe-mode', '--play'])
+
+    def test_choose_game_restores_overrides_before_setup(self):
+        import graphics_options
+        self.data.mkdir(parents=True)
+        normal = dict(VW_MODS_ENABLED='1', VW_PATCHES='mine', VW_CONFIG=str(self.data / 'vw.ini'),
+                      VW_VARIABLE_FPS='1', VW_RENDER_SCALE='2')
+        with mock.patch.dict(os.environ, normal, clear=True), \
+                mock.patch.object(sys, 'argv', ['launcher', '--choose-game', '--after', '42']), \
+                mock.patch.object(vw_launcher, 'wait_for', return_value=True), \
+                mock.patch.object(vw_launcher, 'choose_game', return_value=None) as choose, \
+                self.assertRaises(SystemExit):
+            os.environ['VW_SAFE_MODE'] = '1'
+            graphics_options.safe_launch(os.environ, self.data / 'out')
+            def inspect(*args, **kwargs):
+                self.assertEqual(dict(os.environ), normal)
+            choose.side_effect = inspect
+            vw_launcher.main('unicorn')
+        choose.assert_called_once()
 
     def test_unconfirmed_parent_exit_blocks_windows_installation(self):
         argv = ['launcher', '--finish-update', str(self.program), '--after', '123']

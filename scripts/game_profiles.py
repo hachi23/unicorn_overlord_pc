@@ -79,7 +79,7 @@ NOHIZ_CHIPS = ('TONGA', 'ICELAND', 'CARRIZO', 'FIJI', 'STONEY', 'POLARIS', 'VEGA
 def radv_nohiz(env, device_name):
     """RADV_DEBUG=nohiz for the game's GPU when it needs it, unless RADV_DEBUG is the user's or
     VW_AUTO_NOHIZ=0. Returns whether it was set."""
-    if env.get('VW_AUTO_NOHIZ', '1') == '0' or env.get('RADV_DEBUG'):
+    if env.get('VW_AUTO_NOHIZ', '1') == '0' or 'RADV_DEBUG' in env:
         return False
     if any(f'(RADV {chip}' in (device_name or '') for chip in NOHIZ_CHIPS):
         env['RADV_DEBUG'] = 'nohiz'

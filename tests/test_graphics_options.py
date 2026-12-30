@@ -21,6 +21,29 @@ class GraphicsOptionsTest(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_restore_ignores_invalid_safe_launch_data(self):
+        for raw in ('{', '[]', 'null', '{"VW_CONFIG": 42, "UO_ECO": false}'):
+            with self.subTest(raw=raw):
+                env = {'VW_SAFE_UNDO': raw, 'VW_SAFE_MODE': '1', 'VW_CONFIG': 'keep'}
+                g.restore_safe_launch(env)
+                self.assertEqual(env, {'VW_CONFIG': 'keep'})
+
+    def test_safe_launch_is_temporary(self):
+        self.ini.write_bytes(b'fps_limit=60\r\n')
+        self.state.write_bytes(b'{"pending": true}')
+        env = dict(VW_CONFIG=str(self.ini), VW_VARIABLE_FPS='1', VW_MODS_ENABLED='1',
+                   VW_PATCHES='custom', VW_RENDERER='shadps4', UO_ECO='1')
+        before = env.copy()
+        env['VW_SAFE_MODE'] = '1'
+        g.safe_launch(env, self.ini.parent)
+        self.assertNotIn('VW_VARIABLE_FPS', env)
+        self.assertEqual(env['VW_MODS_ENABLED'], '0')
+        g.prepare(env['VW_CONFIG'], self.ini.parent / 'safe-state.json', False)
+        g.restore_safe_launch(env)
+        self.assertEqual(env, before)
+        self.assertEqual(self.ini.read_bytes(), b'fps_limit=60\r\n')
+        self.assertEqual(self.state.read_bytes(), b'{"pending": true}')
+
     def test_deck_defaults_do_not_override_saved_linux_choices(self):
         options, _ = g.prepare(self.ini, self.state, deck=True)
         self.assertEqual((options['render_resolution'], options['aspect_ratio']), ('720p', '16:10'))

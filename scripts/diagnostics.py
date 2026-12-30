@@ -12,11 +12,13 @@ import zipfile
 
 LAUNCH_KEYS = ('VW_PATCHES', 'VW_PATCHES_ONLY', 'VW_RENDER_SCALE', 'VW_ASPECT_RATIO', 'VW_NEO_MODE',
                'VW_VBLANK_HZ', 'VW_HIGH_REFRESH', 'VW_VARIABLE_FPS', 'VW_DMEM_MB', 'VW_HANG_DUMP', 'VW_MODS_ENABLED',
-               'VW_FSR1', 'VW_ANIME4K', 'VW_RCAS', 'VW_VSYNC', 'VW_FPS_LIMIT', 'VW_TEXT_LANGUAGE', 'VW_MONO_AUDIO')
+               'VW_FSR1', 'VW_ANIME4K', 'VW_RCAS', 'VW_VSYNC', 'VW_FPS_LIMIT', 'VW_TEXT_LANGUAGE', 'VW_MONO_AUDIO',
+               'VW_FAST_FORWARD_TOGGLE', 'VW_DECK', 'VW_RENDERER', 'VW_AUTO_NOHIZ', 'RADV_DEBUG',
+               'VW_STICK_DEAD_ZONE', 'VW_SCREEN_FIT')
 SETTING_KEYS = ('render_resolution', 'aspect_ratio', 'display_mode', 'vsync', 'fsr1', 'anime4k', 'rcas', 'rcas_strength',
                 'stick_dead_zone', 'right_stick_dead_zone', 'left_stick_curve', 'right_stick_curve',
                 'trigger_threshold', 'map_mouse_speed', 'show_fps', 'overlay_fps', 'overlay_frametime', 'overlay_scale',
-                'text_language', 'button_icons', 'renderer', 'mono_audio')
+                'text_language', 'button_icons', 'renderer', 'mono_audio', 'fast_forward_toggle', 'fps_limit', 'screen_fit')
 
 
 def system_info():
@@ -45,7 +47,38 @@ def system_info():
             'ram_gib': round(ram / 2**30, 1) if ram else None}
 
 
+def runtime_context(summary, env):
+    """Resolve launch-time settings using only the selected run's allowlisted values."""
+    def scalar(value):
+        text = str(value)
+        if len(text) > 128 or not re.fullmatch(r'[a-zA-Z0-9.,:+_ -]*', text):
+            return '<redacted>'
+        return text
+
+    effective = {'fast_forward_toggle': '0', 'mono_audio': '0'}
+    for section in ('settings', 'graphics'):
+        effective.update({key: scalar(value) for key, value in summary.get(section, {}).items()
+                          if key in SETTING_KEYS})
+    derived = set(env.get('VW_DERIVED', '').split(','))
+    overrides = {}
+    for key, value in summary.get('launch_options', {}).items():
+        if key not in LAUNCH_KEYS or key == 'VW_PATCHES' or value == '':
+            continue
+        name = 'render_resolution' if key == 'VW_RENDER_SCALE' else key.removeprefix('VW_').lower()
+        effective[name] = scalar(value)
+        if key not in derived:
+            overrides[key] = effective[name]
+    if summary.get('renderer'):
+        effective['renderer'] = scalar(summary['renderer'])
+    # Safe launch consumes VW_SAFE_MODE and keeps private rollback data in VW_SAFE_UNDO.
+    safe = env.get('VW_SAFE_MODE') == '1' or 'VW_SAFE_UNDO' in env
+    return {'mode': 'safe' if safe else 'normal', 'effective_settings': effective,
+            'launch_overrides': overrides}
+
+
 def write_summary(log, summary):
+    if 'launch_options' in summary:
+        summary = {**summary, 'runtime_context': runtime_context(summary, os.environ)}
     path = Path(log).with_suffix('.json')
     temp = path.with_suffix('.json.tmp')
     temp.write_text(json.dumps(summary, indent=2) + '\n', encoding='utf-8')

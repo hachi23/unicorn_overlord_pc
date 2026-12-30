@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 from paths import ROOT
+import errno
 import hashlib
 import os
 from pathlib import Path
@@ -14,6 +15,111 @@ import shader_cache
 
 
 class ShaderCacheTest(unittest.TestCase):
+    @unittest.skipUnless(shader_cache._PINNED, 'requires directory descriptors')
+    @unittest.skipIf(not hasattr(os, "O_PATH") or os.geteuid() == 0, "requires unprivileged O_PATH")
+    def test_symlinked_home_and_search_only_ancestors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / 'home'
+            home.symlink_to(root / 'real')
+            data = home / 'player/data'
+            cache = data / 'user/native_shaders/pipelines.bin'
+            (root / 'real').mkdir()
+            cache.parent.mkdir(parents=True)
+            cache.touch()
+            data.parent.chmod(0o111)
+            try:
+                snapshot = shader_cache.inventory(data, data / 'user')
+                self.assertEqual(len(snapshot), 1)
+                shader_cache.clear(data, data / 'user', snapshot)
+                self.assertFalse(cache.exists())
+            finally:
+                data.parent.chmod(0o755)
+
+    @unittest.skipUnless(shader_cache._PINNED, 'requires directory descriptors')
+    def test_clear_normalizes_races_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / 'native_shaders/pipelines.bin'
+            cache.parent.mkdir()
+            cache.touch()
+            snapshot = shader_cache.inventory(root, root)
+            for error in (FileNotFoundError(), NotADirectoryError(), IsADirectoryError(),
+                          OSError(errno.ELOOP, 'loop')):
+                with patch('os.unlink', side_effect=error), self.assertRaisesRegex(ValueError, 'Cache changed'):
+                    shader_cache.clear(root, root, snapshot)
+            with patch('os.unlink', side_effect=PermissionError()), self.assertRaises(PermissionError):
+                shader_cache.clear(root, root, snapshot)
+
+    @unittest.skipUnless(shader_cache._PINNED, 'requires directory descriptors')
+    def test_clear_normalizes_nonempty_generation_race(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / 'out' / ('shaders-' + 'a' * 16 + '-' + 'b' * 16 + '-ready123')
+            folder.mkdir(parents=True)
+            for code in (errno.ENOTEMPTY, errno.EEXIST):
+                with self.subTest(code=code):
+                    (folder / 'ready').touch()
+                    snapshot = shader_cache.inventory(root, root)
+                    with patch('os.rmdir', side_effect=OSError(code, 'not empty')), self.assertRaisesRegex(
+                            ValueError, 'Cache changed'):
+                        shader_cache.clear(root, root, snapshot)
+
+    @unittest.skipUnless(shader_cache._PINNED and hasattr(os, 'O_PATH'), 'requires O_PATH')
+    def test_cached_ancestor_can_be_listed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            user = Path(tmp)
+            data = user / 'native_shaders/data'
+            (data / 'out').mkdir(parents=True)
+            cache = data.parent / 'pipelines.bin'
+            cache.touch()
+            snapshot = shader_cache.inventory(data, user)
+            self.assertEqual(set(snapshot), {cache})
+            shader_cache.clear(data, user, snapshot)
+            self.assertFalse(cache.exists())
+
+    @unittest.skipUnless(shader_cache._PINNED, 'requires directory descriptors')
+    def test_resolved_data_and_aliased_home_reject_linked_user(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / 'real/player/data'
+            data.mkdir(parents=True)
+            (root / 'home').symlink_to(root / 'real')
+            cache = root / 'outside/native_shaders/pipelines.bin'
+            cache.parent.mkdir(parents=True)
+            cache.touch()
+            (data / 'user').symlink_to(root / 'outside')
+            user = root / 'home/player/data/user'
+            self.assertEqual(shader_cache.inventory(data.resolve(), user), {})
+            shader_cache.clear(data.resolve(), user, {})
+            self.assertTrue(cache.exists())
+
+    @unittest.skipUnless(shader_cache._PINNED, 'requires directory descriptors')
+    def test_link_below_data_cannot_redirect_user_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            user = data / 'user'
+            cache = data / 'outside/native_shaders/pipelines.bin'
+            cache.parent.mkdir(parents=True)
+            cache.touch()
+            user.symlink_to(cache.parent.parent)
+            self.assertFalse(shader_cache.inventory(data, user))
+            self.assertTrue(cache.exists())
+
+    @unittest.skipUnless(shader_cache._PINNED, 'requires directory descriptors')
+    def test_confirmation_normalizes_open_race_but_preserves_io_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / 'native_shaders/pipelines.bin'
+            cache.parent.mkdir()
+            cache.touch()
+            snapshot = shader_cache.inventory(root, root)
+            with patch('os.open', side_effect=NotADirectoryError()), self.assertRaisesRegex(ValueError, 'Cache changed'):
+                shader_cache.clear(root, root, snapshot)
+            with patch('os.listdir', side_effect=OSError(errno.EIO, 'disk')), self.assertRaises(OSError) as result:
+                shader_cache.clear(root, root, snapshot)
+            self.assertEqual(result.exception.errno, errno.EIO)
+
     def test_publish_only_complete_matching_generation(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

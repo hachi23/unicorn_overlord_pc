@@ -111,6 +111,8 @@ def run_role(argv, *, report=None):
 sys.path.insert(0, str(RUNTIME / 'scripts'))
 from patches import eboot_supported, game_app_version, game_title_id  # noqa: E402
 from portable_paths import program_root  # noqa: E402
+import save_transaction  # noqa: E402
+from game_install import dump_files, install_files, install_plan, recover  # noqa: E402
 
 
 def packaged_root():
@@ -404,87 +406,6 @@ def choose_game(game_info, start, dump=None, language=None, *, ready=None):
         root.destroy()
 
 
-def dump_files(folder):
-    """The dump's top-level entries: {case-folded name: (path, name to install it as)}. The game
-    opens its archives by the names in its profile (game_profiles.py, 'archives'), and the
-    official packages spell them so. A fan repack may not (the English patch V2 ships
-    UnicornPatch.cpk and Unicorn_TW.cpk): copied over the base on a case-sensitive drive, both
-    spellings stay, and the game would open the base's. Then the other spelling, the later
-    package's file, wins (#58). Either way the archive is installed under the game's spelling."""
-    from game_profiles import profile
-    folder = Path(folder)
-    spelling = {name.casefold(): name for name in profile(game_title_id(folder)).get('archives', ())}
-    entries = {}
-    for entry in sorted(folder.iterdir(), key=lambda e: e.name):
-        key = entry.name.casefold()
-        if key in entries and entry.name == spelling.get(key):
-            continue
-        entries[key] = (entry, spelling.get(key, entry.name))
-    return entries
-
-
-def install_plan(source):
-    """(path in the dump, path to install it as, size) of every file of the dump, largest last
-    (dump_files picks between names that differ only in case)."""
-    source = Path(source)
-    files = []
-    for top, name in dump_files(source).values():
-        for path in ([top] if top.is_file() else sorted(top.rglob('*'))):
-            if path.is_file():
-                relative = path.relative_to(source)
-                files.append((relative, Path(name, *relative.parts[1:]), path.stat().st_size))
-    return sorted(files, key=lambda item: item[2])
-
-
-def install_files(source, target, progress=None, cancelled=lambda: False):
-    """Installs the dump at `source` into `target`: hard links where the drive allows them, else
-    copies. Files already there with the same size are kept, so a cancelled install resumes.
-    Writes into <target>.partial and renames it at the end. Returns False when cancelled.
-    progress(done_bytes, total_bytes, linked) is called as it goes."""
-    source, target = Path(source), Path(target)
-    partial = target.with_name(target.name + '.partial')
-    partial.mkdir(parents=True, exist_ok=True)
-    plan = install_plan(source)
-    total = sum(size for _, _, size in plan) or 1
-    done, linked = 0, True
-    for relative, installed, size in plan:
-        if cancelled():
-            return False
-        to = partial / installed
-        to.parent.mkdir(parents=True, exist_ok=True)
-        if not (to.is_file() and to.stat().st_size == size):
-            to.unlink(missing_ok=True)
-            try:
-                os.link(source / relative, to)
-            except OSError:
-                linked = False
-                copied = 0
-                with open(source / relative, 'rb') as reader, open(to, 'wb') as writer:
-                    while chunk := reader.read(8 << 20):
-                        if cancelled():
-                            break
-                        writer.write(chunk)
-                        copied += len(chunk)
-                        if progress:
-                            progress(done + copied, total, linked)
-                if copied != size:  # cancelled in the middle of the file
-                    to.unlink(missing_ok=True)
-                    return False
-        done += size
-        if progress:
-            progress(done, total, linked)
-    # Left by an earlier, cancelled install of another dump (or of the other spelling).
-    planned = {installed for _, installed, _ in plan}
-    for path in sorted(partial.rglob('*'), reverse=True):
-        if path.is_file() and path.relative_to(partial) not in planned:
-            path.unlink()
-    if target.exists():
-        import shutil
-        shutil.rmtree(target)
-    partial.rename(target)
-    return True
-
-
 def install_game(game_info, source, data):
     """The install with a progress window; the installed folder, or None when cancelled."""
     import shutil
@@ -520,7 +441,8 @@ def install_game(game_info, source, data):
             def progress(done, total, linked):
                 state.update(done=done, total=total, linked=linked)
             try:
-                state['result'] = install_files(source, target, progress, stop.is_set)
+                state['result'] = install_files(source, target, progress, stop.is_set,
+                                                validate=lambda path: check_game(game_info, path))
             except OSError as error:
                 state['error'] = error
         ttk.Button(window, text='Cancel', command=stop.set).pack(pady=(0, 12))
@@ -909,7 +831,7 @@ def check_for_update(game_info, data, settings):
     if not WINDOWS and not appimage:
         return
     workspace = HERE / '.update-old' if WINDOWS else updates.appimage_workspace(appimage)
-    if os.path.lexists(workspace):
+    if not updates.workspace_available(workspace, data=data):
         return
     shutil_rmtree_quiet(data / 'update')
     version = current_version()
@@ -940,7 +862,7 @@ def check_for_update(game_info, data, settings):
             sys.exit(0)
 
         def launch():
-            arguments = sys.argv[1:]
+            arguments = [a for a in sys.argv[1:] if a not in ('--mods', '--choose-game')]
             if '--after' in arguments:
                 index = arguments.index('--after')
                 del arguments[index:index + 2]
@@ -980,6 +902,9 @@ def finish_update(game_info, target):
 
     try:
         updates.install(HERE, target, data=data, launch=launch)
+    except updates.StartupPending as pending:
+        print(pending, file=sys.stderr)
+        return pending.process.wait()
     except (OSError, ValueError) as error:
         from tkinter import messagebox
         recovery = isinstance(error, updates.RecoveryRequired)
@@ -1095,6 +1020,19 @@ def export_text(game_info, data, out):
         root.destroy()
 
 
+def recover_saves(data):
+    try:
+        save_transaction.recover(Path(os.environ.get('VW_USER_DIR', data / 'user')))
+    except save_transaction.RecoveryError as error:
+        from tkinter import messagebox
+        root = tk_root()
+        try:
+            messagebox.showerror('Save recovery', str(error), parent=root)
+        finally:
+            root.destroy()
+        sys.exit(1)
+
+
 def import_switch_saves(data, source=None):
     """--import-switch-save [folder or file]: converts Switch saves into the port's save slots
     (also when the folder is dropped on the program). Asks for the folder when none is given."""
@@ -1109,8 +1047,23 @@ def import_switch_saves(data, source=None):
             if not source:
                 return 0
         try:
+            user = Path(os.environ.get('VW_USER_DIR', data / 'user'))
+            save_transaction.recover(user)
             files = switch_save.switch_files(source)
             records = switch_save.switch_global(source, selected=files)
+            import_progress = bool(records)
+            index = save_transaction.title_dir(user) / save_transaction.GLOBAL
+            if records and index.is_file():
+                start, end = switch_save.RECORDS
+                with index.open('rb') as stream:
+                    desktop = stream.read(end)[start:]
+                if any(desktop) and desktop != records.read_bytes()[start:end]:
+                    import_progress = messagebox.askyesnocancel(
+                        title, 'Replace the desktop clear record (True Zenoiran) and Library with Switch progress?\n'
+                        'Choose No to import slots only, or Cancel to stop.',
+                        default=messagebox.NO, icon='warning', parent=root)
+                    if import_progress is None:
+                        return 0
         except (OSError, ValueError) as error:
             messagebox.showerror(title, str(error), parent=root)
             return 1
@@ -1139,16 +1092,16 @@ def import_switch_saves(data, source=None):
                     return 0
         names = '\n'.join(f'{path.name}  →  {"Auto" if slot == 0 else f"slot {slot:02d}"}'
                           for slot, path in files)
-        if records:
+        if import_progress:
             names += '\nUCGLOBALDATA.DAT  →  clear record (True Zenoiran) and Library'
         if not messagebox.askokcancel(title, f'{names}\n\nThese slots are replaced; close the game first. Your current '
                                       'saves are backed up first (data/user/savedata_backups).',
                                       parent=root):
             return 0
-        user = Path(os.environ.get('VW_USER_DIR', data / 'user'))
         try:
             report = {}
             switch_save.import_all(source, user, report=report, eboot=data / 'out' / 'eboot.elf', selected=files,
+                                   import_progress=bool(import_progress),
                                    game_dir=load_settings(data).get('game_dir'))
         except (ValueError, OSError) as error:
             messagebox.showerror(title, str(error), parent=root)
@@ -1181,7 +1134,12 @@ def main(key):
 
     args = sys.argv[1:]
     if args and args[0] in ('--run', '--script'):
+        if args[0] == '--run':
+            base = packaged_root() if FROZEN else RUNTIME
+            recover_saves(base / os.environ.get('VW_DATA_DIR', RUNTIME))
         sys.exit(run_role(args))
+    import graphics_options
+    graphics_options.restore_safe_launch(os.environ)
     game_info = GAMES[key]
     if '--after' in args:
         stopped = wait_for(int(args[args.index('--after') + 1]))
@@ -1219,6 +1177,7 @@ def main(key):
                                     'You will need to restart the battle from the map.',
                                     default=messagebox.NO, parent=root):
                 user = Path(os.environ.get('VW_USER_DIR', data / 'user'))
+                save_transaction.recover(user)
                 switch_save.recover_stage(user, slot, destination, data / 'out' / 'eboot.elf',
                                           game_dir=load_settings(data).get('game_dir'))
                 messagebox.showinfo(title, f'Load slot {destination} and enter the stage from the map.', parent=root)
@@ -1243,6 +1202,7 @@ def main(key):
                                        f'previously imported Switch slot {slot}?', parent=root):
                 sys.exit(0)
             game_dir = load_settings(data).get('game_dir')
+            save_transaction.recover(user)
             try:
                 changed = switch_save.repair(user, slot, data / 'out' / 'eboot.elf', game_dir=game_dir)
             except switch_save.DamagedSpots as error:
@@ -1287,6 +1247,16 @@ def main(key):
         sys.argv = ['mod_tools.py', *args[idx + 1:]]
         runpy.run_path(str(RUNTIME / 'scripts' / 'mod_tools.py'), run_name='__main__')
         sys.exit(0)
+    try:
+        recover(data / 'game')
+    except OSError as error:
+        from tkinter import messagebox
+        root = tk_root()
+        try:
+            messagebox.showerror(f"{game_info['name']}: installation recovery", str(error), parent=root)
+        finally:
+            root.destroy()
+        sys.exit(1)
     settings = load_settings(data, game_info)
     folder = settings.get('game_dir')
     if '--choose-game' in args or not check_game(game_info, folder)[0]:
@@ -1302,7 +1272,6 @@ def main(key):
                 sys.exit(0)
             folder = installed
         if dump:
-            import graphics_options
             settings.update(dump=dump, text_language=language)
             data.mkdir(parents=True, exist_ok=True)
             graphics_options.write_keys(data / 'vw.ini', {'text_language': language})
@@ -1314,7 +1283,6 @@ def main(key):
                 and english_text(folder) == {'cn'}:
             # Setup chose Simplified Chinese for a patch with its English in Unicorn_CN.CPK only,
             # to show it at all; Game Default now runs it in the game's English mode (#49).
-            import graphics_options
             graphics_options.write_keys(data / 'vw.ini', {'text_language': 'auto'})
             settings.update(text_language='auto')
         settings['english_mode'] = 1
@@ -1340,7 +1308,7 @@ def main(key):
             root.destroy()
     if not safe and '--play' not in args and '--after' not in args:
         import launch_panel
-        import graphics_options
+        recover_saves(data)
         root = tk_root()
         try:
             command = [os.environ['APPIMAGE']] if FROZEN and os.environ.get('APPIMAGE') else start_command()
@@ -1365,6 +1333,7 @@ def main(key):
     os.environ['VW_START_COMMAND'] = (subprocess.list2cmdline if WINDOWS else shlex.join)(start_command())
     data.mkdir(parents=True, exist_ok=True)
     end_leftover_game(game_info)
+    recover_saves(data)
     ready()
     report = {}
     try:

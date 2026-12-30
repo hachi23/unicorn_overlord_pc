@@ -21,6 +21,45 @@ class LaunchOptionsTest(unittest.TestCase):
         self.root = Path(temp.name)
         self.ini = self.root / 'vw.ini'
 
+    def test_snapshot_exchange_conflict_requires_separate_confirmation(self):
+        import save_exchange
+        p = panel.Panel.__new__(panel.Panel)
+        p.data, p.window, p.values = self.root, MagicMock(), {}
+        p.tabs, p.pages = ['Saves'], [[]]
+        tk = MagicMock()
+        folder = self.root / 'exchange'
+        tk.filedialog.askdirectory.return_value = str(folder)
+        with patch.dict(sys.modules, tkinter=tk), patch.dict(panel.os.environ, {}, clear=True):
+            p.refresh_saves()
+            actions = dict((key, choices) for key, _, choices in p.pages[0])['operation']
+            slot = p.user / 'savedata/1/CUSA36381/SAVEDATA0/UCSAVEFILE.DATA'
+            slot.parent.mkdir(parents=True)
+            slot.write_bytes(b'original')
+            p.values['operation'] = next(k for k, v in actions.items() if v == 'Export snapshot (.uosnap)')
+            p.save_action()
+            snapshot, = folder.glob('*.uosnap')
+            self.assertEqual(save_exchange.inspect_snapshot(snapshot)['slots'], ['1/CUSA36381/SAVEDATA0'])
+            slot.write_bytes(b'local')
+            tk.filedialog.askopenfilename.return_value = str(snapshot)
+            p.values['operation'] = next(k for k, v in actions.items() if v == 'Import snapshot (.uosnap)')
+            tk.messagebox.askyesno.side_effect = [False, True, False, True, True]
+            for expected in (b'local', b'local', b'original'):
+                p.save_action()
+                self.assertEqual(slot.read_bytes(), expected)
+            self.assertEqual(tk.messagebox.askyesno.call_count, 5)
+
+    def test_save_recovery_error_blocks_backup(self):
+        import save_transaction
+        p = panel.Panel.__new__(panel.Panel)
+        p.user, p.window = self.root, MagicMock()
+        p.values = dict(operation='backup', slot='-', destination='-', snapshot='-')
+        tk = MagicMock()
+        with patch.dict(sys.modules, tkinter=tk), patch('save_backup.backup') as backup, \
+                patch('save_transaction.recover', side_effect=save_transaction.RecoveryError('blocked')):
+            p.save_action()
+            backup.assert_not_called()
+            tk.messagebox.showerror.assert_called_once()
+
     def display_panel(self):
         p = panel.Panel.__new__(panel.Panel)
         p.tabs, p.pages, p.page = ['Display'], [panel.DISPLAY], 0
@@ -47,6 +86,15 @@ class LaunchOptionsTest(unittest.TestCase):
 
     def rendered(self, p):
         return [call.kwargs['text'] for call in p.canvas.create_text.call_args_list]
+
+    def test_preset_help_is_distinct_from_safe_launch(self):
+        p = self.access_panel()
+        p.switch(1)
+        for key, hint in [('preset', panel.HINT['preset']), ('safe', 'Safe launch uses temporary')]:
+            p.focus = next(i for i, row in enumerate(p.pages[p.page]) if row[0] == key)
+            p.canvas.reset_mock()
+            p.draw()
+            self.assertTrue(any(hint in text for text in self.rendered(p)))
 
     def test_export_template_uses_current_language_and_cancel_does_nothing(self):
         p = self.access_panel()

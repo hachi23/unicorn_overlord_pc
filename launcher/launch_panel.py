@@ -599,6 +599,7 @@ class Panel:
             ('snapshot', 'Backup', backups),
             ('operation', 'Action', {
                 'backup': 'Back up all', 'restore': 'Restore all', 'copy': 'Duplicate',
+                'export_snapshot': 'Export snapshot (.uosnap)', 'import_snapshot': 'Import snapshot (.uosnap)',
                 'export': 'Export slot', 'import': 'Import slot', 'progress': 'Import + progress',
                 'repair': 'Repair import', 'salvage': 'Partial recovery', 'recover': 'Recover battle', 'delete': 'Delete manual'}),
             ('execute', 'Selected action', {'0': 'Run'}),
@@ -609,12 +610,50 @@ class Panel:
                 self.values[key] = next(iter(choices))
         self.confirming = False
 
+    def exchange_snapshot(self, op):
+        from tkinter import filedialog, messagebox
+        import platform
+        import save_exchange
+
+        if op == 'export_snapshot':
+            folder = filedialog.askdirectory(parent=self.window, title='Export snapshot outside the user folder')
+            if folder:
+                path = save_exchange.export_snapshot(self.user, folder, device=platform.system() or 'Desktop')
+                self.message = f'Exported {path.name}'
+            return
+
+        path = filedialog.askopenfilename(parent=self.window, filetypes=[('Save snapshot', '*.uosnap')])
+        if not path:
+            return
+        info = save_exchange.inspect_snapshot(path)
+        title = 'Import snapshot'
+        if not messagebox.askyesno(title, f"{info['device']} · {info['timestamp']} · {len(info['slots'])} slots\n\n"
+                                   "Replace all desktop saves and shared progress with this snapshot?",
+                                   default=messagebox.NO, parent=self.window):
+            return
+        try:
+            save_exchange.import_snapshot(self.user, path, overwrite=False)
+        except save_exchange.ConflictError:
+            if not messagebox.askyesno(title, 'Local saves have diverged. Overwrite all local saves anyway?',
+                                       default=messagebox.NO, icon='warning', parent=self.window):
+                return
+            save_exchange.import_snapshot(self.user, path, overwrite=True)
+        self.message = 'Snapshot imported.'
+
     def save_action(self):
-        from tkinter import filedialog
+        from tkinter import filedialog, messagebox
+        import save_transaction
         import save_backup
         import save_library as library
         import switch_save
         import zipfile
+
+        try:
+            save_transaction.recover(self.user)
+        except save_transaction.RecoveryError as exc:
+            self.confirming = False
+            messagebox.showerror('Save recovery', str(exc), parent=self.window)
+            return
 
         op = self.values['operation']
         source, dest = self.values['slot'], self.values['destination']
@@ -657,7 +696,9 @@ class Panel:
             return
         self.confirming = False
         try:
-            if op == 'backup':
+            if op in ('export_snapshot', 'import_snapshot'):
+                self.exchange_snapshot(op)
+            elif op == 'backup':
                 made = save_backup.backup(self.user)
                 self.message = 'Backup created.' if made else 'No new save changes to back up.'
             elif op == 'delete':
@@ -692,6 +733,8 @@ class Panel:
                 library.copy_to_empty(self.user, int(dest), content, progress if op == 'progress' else None)
                 self.message = f'Slot {dest} created.'
             self.refresh_saves()
+        except save_transaction.RecoveryError as exc:
+            messagebox.showerror('Save recovery', str(exc), parent=self.window)
         except switch_save.DamagedSpots as exc:
             self.message = str(exc).split('.')[0] + '. Reimport or choose Partial recovery.'
         except (OSError, ValueError, zipfile.BadZipFile, RuntimeError) as exc:
@@ -836,7 +879,7 @@ class Panel:
                 if k == 'aspect_ratio':
                     value = ASPECT_LABELS.get(value, value)
             text(413, y, label, 17, muted if k in self.locked else ivory)
-            text(771, y, value, 17, bright, 'center')
+            text(771, y, value, 15 if k == 'operation' else 17, bright, 'center')
             if k in self.locked:
                 target(400, y - half, 900, y + half, lambda i=i: self.change(i, 1))
             elif len(choices) > 1:
@@ -870,7 +913,7 @@ class Panel:
                 except OSError:
                     details = 'Save file unavailable.'
                 text(415, 326, details, 15, ivory, width=455)
-            text(415, 372, 'Close the game before changing saves. Import, duplicate and recovery use an empty slot.',
+            text(415, 372, 'Close the game before changing saves. Snapshot imports replace all saves.',
                  15, muted, width=455)
         elif self.page == 1 and len(rows) < 7:
             text(
@@ -884,7 +927,7 @@ class Panel:
                 help_text = '32:9 Safe requires unlocked aspect ratio, screen fit and display mode.'
             if key in ('feedback', 'test_pad'):
                 help_text = 'Vibration applies to launcher navigation only. Test sends a short pulse even when off.'
-            if key in ('preset', 'safe'):
+            if key == 'safe':
                 help_text = 'Safe launch uses temporary 720p settings at 30 FPS without mods or external patches.'
             if self.tabs[self.page] == 'Saves':
                 help_text = 'Choose a slot and action, then select Run. Back cancels a pending confirmation.'

@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Prepare desktop shaders and manage generated shader and pipeline files."""
+import errno
 import hashlib
 import os
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import re
 import shutil
 import stat
@@ -66,11 +67,51 @@ def can_clear():
     return _PINNED
 
 
-def _scan(data, user, stack):
-    files, dirs = {}, {}
+def _below(root, path):
+    # Keep every component below the first matching ancestor unresolved.
+    for ancestor in reversed(path.parents):
+        if ancestor.resolve() == root:
+            return root / path.relative_to(ancestor)
 
-    def directory(path):
+
+def _scan(data, user, stack):
+    if '..' in data.parts or '..' in user.parts:
+        raise ValueError('Unsafe cache path.')
+    # A user directory inside data is still below the trust boundary.
+    if user.is_relative_to(data):
+        relative = user.relative_to(data)
+        data = data.resolve()
+        user = data / relative
+    elif data.is_relative_to(user):
+        relative = data.relative_to(user)
+        user = user.resolve()
+        data = user / relative
+    else:
+        resolved_data = data.resolve()
+        nested_user = _below(resolved_data, user)
+        if nested_user is not None:
+            data, user = resolved_data, nested_user
+        else:
+            user = user.resolve()
+            data = _below(user, data) or resolved_data
+    files, dirs = {}, {}
+    listed_dirs = set()
+
+    def directory(path, *, listed=False):
         if path in dirs:
+            if _PINNED and listed and path not in listed_dirs:
+                old = dirs[path]
+                fd = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                             dir_fd=dirs[path.parent])
+                try:
+                    if not os.path.samestat(os.fstat(old), os.fstat(fd)):
+                        raise ValueError(_CHANGED)
+                except BaseException:
+                    os.close(fd)
+                    raise
+                dirs[path] = fd
+                os.close(old)
+                listed_dirs.add(path)
             return True
         if '..' in path.parts:
             raise ValueError('Unsafe cache path.')
@@ -80,14 +121,18 @@ def _scan(data, user, stack):
         info = _entry(path, stat.S_ISDIR, parent)
         if not info:
             return False
-        fd = None
         if _PINNED:
+            access = os.O_RDONLY if listed else getattr(os, 'O_PATH', os.O_RDONLY)
             fd = os.open(path if parent is None else path.name,
-                         os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-            stack.callback(os.close, fd)
+                         access | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            dirs[path] = fd
+            stack.callback(lambda: os.close(dirs[path]))
+            if listed:
+                listed_dirs.add(path)
             if not os.path.samestat(info, os.fstat(fd)):
                 raise ValueError(_CHANGED)
-        dirs[path] = fd
+        else:
+            dirs[path] = None
         return True
 
     def names(path):
@@ -95,10 +140,10 @@ def _scan(data, user, stack):
 
     out = data / 'out'
     folders = [(user / 'native_shaders', 'stamp')]
-    if directory(out):
+    if directory(out, listed=True):
         folders.extend((out / name, 'ready') for name in names(out) if _GENERATION.fullmatch(name))
     for folder, marker in folders:
-        if not directory(folder):
+        if not directory(folder, listed=True):
             continue
         fd = dirs[folder]
         if marker == 'ready' and not _entry(folder / marker, stat.S_ISREG, fd):
@@ -116,16 +161,28 @@ def _signature(info):
     return info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino
 
 
+@contextmanager
+def _review():
+    try:
+        with ExitStack() as stack:
+            yield stack
+    except OSError as error:
+        if (isinstance(error, (FileNotFoundError, NotADirectoryError, IsADirectoryError))
+                or error.errno in (errno.ELOOP, errno.ENOTEMPTY, errno.EEXIST)):
+            raise ValueError(_CHANGED) from error
+        raise
+
+
 def inventory(data, user):
     """Snapshot managed files only, without following symlinks or Windows junctions."""
-    with ExitStack() as stack:
+    with _review() as stack:
         return _scan(data, user, stack)[0]
 
 
 def clear(data, user, snapshot):
     if not can_clear():
         raise ValueError('Review only. Safe cache clearing is unavailable on this system.')
-    with ExitStack() as stack:
+    with _review() as stack:
         files, dirs = _scan(data, user, stack)
         if files != snapshot:
             raise ValueError(_CHANGED)
