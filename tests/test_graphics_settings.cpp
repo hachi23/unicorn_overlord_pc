@@ -72,7 +72,8 @@ int main() {
         std::ofstream out(path);
         // renderer= picks the game executable; the shadPS4 renderer's own keys (async_shaders,
         // deferred_readback, ...) are kept unchanged for it.
-        out << "display_mode=borderless\nscreen_fit=stretch\nvsync=0\nfps_limit=240\nasync_shaders=0\nrenderer=shadps4\n"
+        out << "check_updates=1\n  check_updates \t= 0 \n"
+               "display_mode=borderless\nscreen_fit=stretch\nvsync=0\nfps_limit=240\nasync_shaders=0\nrenderer=shadps4\n"
                "render_resolution=1800p\naspect_ratio=21:9\ndeferred_readback=0\nstale_readback=1\n"
                "fsr1=1\nanime4k=1\nrcas=0\nrcas_strength=40\nframes_queued=2\ntext_language=simplified_chinese\n";
     }
@@ -83,6 +84,7 @@ int main() {
     _putenv_s("VW_STICK_DEAD_ZONE", "");
     auto& v = VwSettings::Get();
     VwSettings::Load();
+    assert(!v.check_updates);
     assert(!v.unlock_true_zenoiran && vwgpu_unlock_true_zenoiran() == 0);
     uint32_t live_slot = 0;
     vwgpu_register_true_zenoiran_slot(&live_slot);
@@ -110,6 +112,8 @@ int main() {
 
     VwSettings::Save();
     const std::string saved = Read(path);
+    assert(saved.find("check_updates=0\n") != std::string::npos);
+    assert(saved.find("check_updates", saved.find("check_updates") + 1) == std::string::npos);
     for (const char* line : {"display_mode=borderless\n", "screen_fit=stretch\n", "vsync=0\n", "render_resolution=1800p\n",
                              "aspect_ratio=21:9\n", "fsr1=1\n", "anime4k=1\n", "rcas=0\n", "rcas_strength=40\n",
                              "text_language=simplified_chinese\n", "renderer=shadps4\n", "async_shaders=0\n",

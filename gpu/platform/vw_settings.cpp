@@ -151,7 +151,7 @@ void Set(Values& v, const std::string& key, const std::string& value) {
     if (key == "show_fps") {
         v.show_fps = i != 0;
     } else if (key == "check_updates") {
-        v.check_updates = i != 0;
+        v.check_updates = value != "0";
     } else if (key == "display_mode") {
         v.display_mode = VwGraphics::ParseDisplayMode(value);
     } else if (key == "window_size") {
@@ -318,11 +318,16 @@ void Load() {
         while (std::fgets(line, sizeof(line), file)) {
             std::string text{line};
             text.erase(text.find_last_not_of(" \t\r\n") + 1);
+            text.erase(0, text.find_first_not_of(" \t"));
             const auto eq = text.find('=');
             if (text.empty() || text[0] == '#' || eq == std::string::npos) {
                 continue;
             }
-            Set(v, text.substr(0, eq), text.substr(eq + 1));
+            auto key = text.substr(0, eq);
+            key.erase(key.find_last_not_of(" \t") + 1);
+            auto value = text.substr(eq + 1);
+            value.erase(0, value.find_first_not_of(" \t"));
+            if (!key.empty()) Set(v, key, value);
         }
         std::fclose(file);
         std::printf("Settings: %s\n", Path());
