@@ -41,12 +41,17 @@ Select a source, an empty destination if needed, and an action. Choose **Run**. 
 
 - **Back up all** snapshots changed saves. The ten most recent snapshots are retained. **Restore all** replaces the full set after copying your current saves.
 - **Duplicate** keeps the original. **Export slot** creates a .uosave archive containing one desktop slot and its shared progress block. Treat it as private. **Import slot** keeps local progress. **Import + progress** refuses to replace different global progress. Start the game once to initialize the destination index. Choose an empty slot from 1 to 99.
+- **Tools → Switch saves** searches two levels down and accepts mixed-case filenames. Choose one backup at a time. Duplicate slot numbers and multiple backup folders stop the import. Shared progress comes only from the folder containing the selected slots. The result shows the number of known names before scanning the saves and the number of name keys translated. A zero count can mean that the save has no matching keys.
 - **Repair import** updates an existing converted Switch save. If gathering spots are damaged, prefer reimporting the original. **Partial recovery** discards damaged spots after confirmation and backs up the old slot.
 - **Recover battle** creates a separate map slot for supported imported battle saves. Load the new slot to restart the battle. The original remains available. Direct mid-battle resume may still fail.
 
 ## Mod profiles
 
 Open the Mod Manager with `--mods`. Save a .uomods file to record folder order and enabled states. Profiles contain no mod files. Loading refuses missing folders and disables newly installed mods absent from the profile. **Check conflicts** reviews dependencies, gameplay edits and overlapping file contents. [Read the conflict report](MODDING_GUIDE.md#reading-a-conflict-report) before playing. The check cannot predict every interaction between scripts or merged data.
+
+Select a mod and open **File inventory** to compare paths and sizes against the base and patch archives. An existing path can contain unchanged data. For loose translation JSON the inventory counts distinct numbered entries.
+
+**Tools → Translation template → Export JSON** creates `Translation template/MsgSheet` under the folder you choose. Export refuses to replace an existing sheet folder. Choose a location outside the mods directory while editing. Simplified Chinese uses `Unicorn_CN.CPK`. Other selections use `Unicorn_TW.CPK`. Keep only the entries you want to replace before importing your mod.
 
 Authors can add optional arrays of folder names to mod.json. For example, `{"requires":["Base"],"conflicts":["Alternative"]}` warns if Base is absent or loads later, or if Alternative is enabled.
 

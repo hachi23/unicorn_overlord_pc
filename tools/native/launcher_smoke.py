@@ -93,9 +93,10 @@ def exercise(root, panel, shim, current, target, *, first=False, cancel=False):
                 press(12, 'Down Diagnostics', lambda: panel.focus == 2 and 'Log size: 5 B' in panel.message)
                 require('System summary: Available' in panel.message, 'Missing diagnostics summary')
                 press(1, 'B leave Diagnostics', lambda: panel.focus == -1 and not panel.message)
-                press(11, 'Up to update checks', lambda: panel.focus == 7)
+                press(11, 'Up to update checks', lambda: panel.focus >= 0 and panel.pages[page][panel.focus][0] == 'check_updates')
                 require(panel.values['check_updates'] == '1', 'Update checks should default on')
                 press(13, 'Disable updates', lambda: panel.values['check_updates'] == '0')
+                press(11, 'Up to translation export', lambda: panel.focus >= 0 and panel.pages[page][panel.focus][0] == 'export_text')
         if first:
             press(14, 'Right mono', lambda: panel.values['mono_audio'] == '1')
         press(12, 'Down language', lambda: panel.focus == 1)
@@ -146,6 +147,15 @@ def review_smoke(root):
     require(text['state'] == 'disabled', 'Review should be read-only')
     text.winfo_toplevel().destroy()
     root.update()
+
+    def inventory(name, *, cancelled):
+        return [f'{name}: Menu.json']
+
+    text = show_review(root, SimpleNamespace(inventory=inventory), inventory='Example')
+    wait(lambda: text.get('1.0', 'end-1c') == 'Example: Menu.json')
+    text.winfo_toplevel().destroy()
+    root.update()
+
     def slow_scan(*, cancelled):
         while not cancelled():
             time.sleep(.01)

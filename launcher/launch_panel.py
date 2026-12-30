@@ -97,6 +97,7 @@ def language_hint(language):
 RENDERER = ('renderer', 'Renderer', {'native': 'Native', 'shadps4': 'shadPS4'})
 HINT = {
     'mono_audio': 'Mix left and right channels so you hear both through either ear on stereo output.',
+    'export_text': 'Choose a parent folder for a new Translation template. Existing sheets are never overwritten.',
     'mods': 'Manage installed mods and profiles.',
     'switch': 'Choose the original Switch save folder to start an import.',
     'check_updates': 'Press Play to save for future launches. Off skips the online update check.',
@@ -344,6 +345,7 @@ class Panel:
             ('feedback', 'Launcher vibration', {'0': 'Off', '10': 'Light', '25': 'Medium', '50': 'Strong'}),
             ('cache', 'Shader cache', {'0': 'Review / clear' if shader_cache.can_clear() else 'Review only'}),
             ('test_pad', 'Controller test', {'0': 'Vibrate'}),
+            ('export_text', 'Translation template', {'0': 'Export JSON'}),
             ('check_updates', 'Check for updates', OFF_ON),
         ]
         self.pages.append(tools)
@@ -562,11 +564,21 @@ class Panel:
             elif key == 'diagnostics' and diagnostics.latest_run(self.data) is None:
                 self.message = 'No run logs available'
             else:
-                flag = {'mods': '--mods', 'switch': '--import-switch-save', 'diagnostics': '--export-diagnostics'}[key]
-                args = [*self.command, flag]
+                flags = {'mods': '--mods', 'switch': '--import-switch-save',
+                         'diagnostics': '--export-diagnostics', 'export_text': '--export-text'}
+                args = [*self.command, flags[key]]
+                env = {**os.environ, 'PYINSTALLER_RESET_ENVIRONMENT': '1'}
                 if key == 'mods':
                     args.append('--manage-only')
-                result = subprocess.run(args, env={**os.environ, 'PYINSTALLER_RESET_ENVIRONMENT': '1'})
+                elif key == 'export_text':
+                    from tkinter import filedialog
+                    parent = filedialog.askdirectory(parent=self.window, mustexist=True,
+                                                     title='Choose where to create Translation template')
+                    if not parent:
+                        return
+                    args.append(str(Path(parent) / 'Translation template'))
+                    env['VW_TEXT_LANGUAGE'] = self.access_overrides.get('text_language', self.values['text_language'])
+                result = subprocess.run(args, env=env)
                 if result.returncode:
                     self.message = 'Tool exited with an error. Check the log.'
                 self.refresh_saves()

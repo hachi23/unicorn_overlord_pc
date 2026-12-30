@@ -48,6 +48,25 @@ class LaunchOptionsTest(unittest.TestCase):
     def rendered(self, p):
         return [call.kwargs['text'] for call in p.canvas.create_text.call_args_list]
 
+    def test_export_template_uses_current_language_and_cancel_does_nothing(self):
+        p = self.access_panel()
+        p.values['text_language'] = 'simplified_chinese'
+        p.key('Prior')
+        p.key('Up')
+        p.key('Up')
+        p.key('Up')
+        self.assertEqual(p.pages[p.page][p.focus][0], 'export_text')
+        tk = MagicMock()
+        tk.filedialog.askdirectory.side_effect = ['', str(self.root)]
+        with patch.dict(sys.modules, tkinter=tk), patch.object(panel.subprocess, 'run') as run, \
+                patch.object(p, 'refresh_saves'):
+            p.key('Return')
+            run.assert_not_called()
+            run.return_value.returncode = 0
+            p.key('Return')
+            self.assertEqual(run.call_args.args[0], ['--export-text', str(self.root / 'Translation template')])
+            self.assertEqual(run.call_args.kwargs['env']['VW_TEXT_LANGUAGE'], 'simplified_chinese')
+
     def test_update_toggle_persists_only_on_play(self):
         def tools(env=None):
             p = self.access_panel(env)

@@ -39,8 +39,9 @@ The desktop preview scans enabled mods in the background. Scroll the results to 
 - **[CONFLICT] Gameplay** means two enabled components write different values to at least one shared byte. Disable one component or reconcile the edits before launch. Reordering alone cannot resolve this. The check uses the same supported gameplay translations as launch, including PC `gameplay.json` files and recognized Switch gameplay components.
 - **[DIFFERENT]** means the compared files have different contents. On a recognized CUSA36381 installation, the review groups `Unicorn.CPK`, `UnicornPatch.CPK` and loose data files by their merged destination. Within a mod, loose files take precedence over the patch archive, which takes precedence over the base archive. A loose-only overlap lists the path and load order.
 - **[IDENTICAL]** means matching extracted contents or equal values in the overlapping part of two gameplay sources. Other edits in those sources can still differ.
+- For loose translation JSON, **[CONFLICT]** marks different text written to the same numbered entry. **[IDENTICAL]** marks equal text and **[DISJOINT]** means the files share no entry numbers. The report compares successive writers in load order and lists up to eight example numbers per group. Keys such as `01` and `1` address the same entry. An unchanged line in a full export still replaces earlier edits. Use Validate to check compatibility with the installed game.
 - **[SHARED SHEET]** marks a potential overlap when translation archives or loose JSON and FMS files target the same text sheet. The mods may edit different strings.
-- **[UNVERIFIED]** means the review could not compare an archive or entry. The comparison limits stored and decompressed data to 16 MiB per entry.
+- **[UNVERIFIED]** means the review could not compare an archive or entry. The comparison limits stored and decompressed data to 16 MiB per archive entry. Loose JSON review allows 16 MiB per file and 32 MiB combined per sheet. Invalid or oversized inputs remain unverified.
 
 Arrows show load order. The check compares source content before texture conversion and language selection. External XML patches, native hooks and runtime compatibility still require separate validation.
 
@@ -97,7 +98,9 @@ python3 scripts/mod_tools.py new "My First Text Mod" --mods-dir data/mods --auth
 ```sh
 python3 scripts/mod_tools.py export-text path/to/CUSA36381 vanilla_text
 ```
-This fills `vanilla_text/MsgSheet/` with UTF-8 JSON files (e.g. `UcSysMsg.json`, `UcOption.json`, `UcScriptMsgConv.json`).
+You can also select **Tools → Translation template → Export JSON** in the desktop launcher. Choose a parent folder outside `data/mods`. It creates `Translation template/MsgSheet`. Both methods require a fresh sheet folder to protect earlier edits.
+
+The command fills `vanilla_text/MsgSheet/` with UTF-8 JSON files (e.g. `UcSysMsg.json`, `UcOption.json`, `UcScriptMsgConv.json`).
 
 **3. Edit only the lines you want to change:**
 Find New Game in the exported `UcSysMsg.json`. Confirm its ID on your version. On the tested dump New Game was 1312 and Continue was 1311. Create `data/mods/My First Text Mod/MsgSheet/UcSysMsg.json` with just the edited entry.

@@ -1043,16 +1043,19 @@ def export_text(game_info, data, out):
     """--export-text [FOLDER]: the game's text as JSON sheets in a new translation mod
     (scripts/fms.py; default data/mods/My translation), from the archive the text language binds."""
     import fms
+    import graphics_options
     from tkinter import messagebox
     settings = load_settings(data, game_info)
     folder = Path(out[0]) if out else data / 'mods' / 'My translation'
-    archive = 'Unicorn_CN.CPK' if settings.get('text_language') == 'simplified_chinese' else 'Unicorn_TW.CPK'
+    language = (os.environ.get('VW_TEXT_LANGUAGE') or graphics_options.read_ini(data / 'vw.ini').get('text_language')
+                or settings.get('text_language'))
+    archive = 'Unicorn_CN.CPK' if language == 'simplified_chinese' else 'Unicorn_TW.CPK'
     root = tk_root()
     try:
         count = fms.export(settings.get('game_dir', ''), folder, archive)
         messagebox.showinfo(game_info['name'], f'{count} text sheets from {archive} written to\n'
-                            f'{folder / "MsgSheet"}\n\nEdit the texts there (UTF-8 JSON); the mod is '
-                            'used at the next start. docs/MODS.md (Translations) explains the format.',
+                            f'{folder / "MsgSheet"}\n\nKeep only the entries you edit. Install the folder '
+                            'under data/mods to use it. See docs/MODDING_GUIDE.md.',
                             parent=root)
         return 0
     except (OSError, ValueError, KeyError) as error:
@@ -1075,7 +1078,12 @@ def import_switch_saves(data, source=None):
                                              '(UCSAVEFILE00_AUTOSAVE.DAT, UCSAVEFILE01.DAT, ...)')
             if not source:
                 return 0
-        files = switch_save.switch_files(source)
+        try:
+            files = switch_save.switch_files(source)
+            records = switch_save.switch_global(source, selected=files)
+        except (OSError, ValueError) as error:
+            messagebox.showerror(title, str(error), parent=root)
+            return 1
         if not files or any(slot is None for slot, _ in files):
             messagebox.showerror(title, f'No Switch save (UCSAVEFILE00_AUTOSAVE.DAT, '
                                  f'UCSAVEFILE01.DAT, ...) was found in\n{source}', parent=root)
@@ -1101,7 +1109,7 @@ def import_switch_saves(data, source=None):
                     return 0
         names = '\n'.join(f'{path.name}  →  {"Auto" if slot == 0 else f"slot {slot:02d}"}'
                           for slot, path in files)
-        if switch_save.switch_global(source):
+        if records:
             names += '\nUCGLOBALDATA.DAT  →  clear record (True Zenoiran) and Library'
         if not messagebox.askokcancel(title, f'{names}\n\nThese slots are replaced; close the game first. Your current '
                                       'saves are backed up first (data/user/savedata_backups).',
@@ -1109,12 +1117,16 @@ def import_switch_saves(data, source=None):
             return 0
         user = Path(os.environ.get('VW_USER_DIR', data / 'user'))
         try:
-            switch_save.import_all(source, user, eboot=data / 'out' / 'eboot.elf', selected=files,
+            report = {}
+            switch_save.import_all(source, user, report=report, eboot=data / 'out' / 'eboot.elf', selected=files,
                                    game_dir=load_settings(data).get('game_dir'))
         except (ValueError, OSError) as error:
             messagebox.showerror(title, str(error), parent=root)
             return 1
-        messagebox.showinfo(title, 'Done. They are in Load Game.', parent=root)
+        translated = sum(report['translated'].values())
+        messagebox.showinfo(title, f'Imported {len(files)} saves into Load Game.\n'
+                            f'Known names before scanning saves: {report["known_names"]}\n'
+                            f'Name keys translated: {translated}', parent=root)
         return 0
     finally:
         root.destroy()
