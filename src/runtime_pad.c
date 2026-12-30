@@ -697,6 +697,14 @@ static ABI int32_t pad_info(int32_t handle, ControllerInfo *info) {
     pthread_mutex_unlock(&lock);
     return 0;
 }
+/* Rebinding must use the controller whose profile is currently selected. */
+int runtime_pad_matches(uint32_t id) {
+    pthread_mutex_lock(&lock);
+    int matches=id && gamepad && SDL_GamepadConnected(gamepad) && SDL_GetGamepadID(gamepad)==id;
+    pthread_mutex_unlock(&lock);
+    return matches;
+}
+
 /* Overlay feedback targets the active controller only. Zero intensity cancels a pulse. */
 int runtime_pad_pulse(uint32_t id, int percent, int duration_ms) {
     if (percent<0 || percent>100 || duration_ms<0 || duration_ms>250) return 0;

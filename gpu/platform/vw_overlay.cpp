@@ -24,6 +24,7 @@ void runtime_restart_with(const char* name); // the same with another command (V
 void runtime_pad_capture_mouse(void);
 void runtime_pad_mouse_release(uint32_t mask);
 // src/runtime_pad.c: button remapping (Controls tab).
+int runtime_pad_matches(uint32_t id);
 int runtime_pad_pulse(uint32_t id, int percent, int duration_ms);
 int runtime_pad_button_count(void);
 const char* runtime_pad_button_name(int i);
@@ -491,6 +492,7 @@ bool HandleBindingEvent(const SDL_Event& event) {
         return true;
     }
     if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+        if (!runtime_pad_matches(event.gbutton.which)) return true;
         if (!binding_keyboard && event.gbutton.button != SDL_GAMEPAD_BUTTON_BACK) {
             ProposeBinding(event.gbutton.button);
         }

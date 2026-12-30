@@ -102,6 +102,10 @@ int main(void) {
     SDL_UpdateGamepads();
     assert(pad_read_state(1,&data)==0);
     assert(selected_guid[0]);
+    SDL_JoystickID other_id=SDL_AttachVirtualJoystick(&desc);
+    assert(other_id && other_id!=id);
+    assert(runtime_pad_matches(id) && !runtime_pad_matches(other_id) && !runtime_pad_matches(0));
+    assert(SDL_DetachVirtualJoystick(other_id));
     assert(runtime_pad_pulse(id,25,32));
     assert(pulses && motor_low==16383 && motor_high==16383);
     assert(!runtime_pad_pulse(id+1,100,32));
@@ -179,11 +183,13 @@ int main(void) {
     char original_guid[33];
     memcpy(original_guid,selected_guid,sizeof(original_guid));
     assert(SDL_DetachVirtualJoystick(id));
+    assert(!runtime_pad_matches(id));
     assert(!current_gamepad() && !selected_guid[0]);
     assert(!runtime_pad_pulse(id,25,32));
     id=SDL_AttachVirtualJoystick(&desc);
     assert(id!=0 && current_gamepad() && !strcmp(original_guid,selected_guid));
     assert(SDL_DetachVirtualJoystick(id));
+    assert(!runtime_pad_matches(id));
     assert(!current_gamepad() && !selected_guid[0]);
     /* Scripted mouse motion arrives once, in window points, with the scripted window's size; a
      * nudge tilts the left stick toward the motion for two reads, then lets go. */

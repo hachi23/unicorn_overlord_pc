@@ -21,6 +21,7 @@ void runtime_restart() { std::abort(); }
 void runtime_restart_with(const char*) { std::abort(); }
 void runtime_pad_capture_mouse() {}
 void runtime_pad_mouse_release(uint32_t) {}
+int runtime_pad_matches(uint32_t) { return 0; }
 int runtime_pad_pulse(uint32_t, int, int) { return 0; }
 int runtime_pad_button_count() { return 0; }
 const char* runtime_pad_button_name(int) { return ""; }
