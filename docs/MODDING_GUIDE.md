@@ -37,13 +37,18 @@ The manager compares components numerically, so `1.10.0` exceeds `1.2.0`. It war
 The desktop preview scans enabled mods in the background. Scroll the results to see every finding. Cancel stops the review at the next checkpoint. A file being read or decompressed can take a moment to finish. Close the review to change the mod list.
 
 - **[CONFLICT] Gameplay** means two enabled components write different values to at least one shared byte. Disable one component or reconcile the edits before launch. Reordering alone cannot resolve this. The check uses the same supported gameplay translations as launch, including PC `gameplay.json` files and recognized Switch gameplay components.
+- **[CONFLICT] Gameplay/XML** blocks launch. Disable either the gameplay edit or the external XML patch. Even one shared byte with the same value triggers this rule.
+- **[CONFLICT] XML** means two selected external patches write different bytes at the same address. The later XML write wins. **[IDENTICAL] XML** means their shared bytes match. The review respects the installed version, patch defaults and selections in `patches.json`. **[SKIPPED]** identifies a patch or file the loader cannot use.
+- **[OVERRIDE]** shows a native setting changing in load order. Within each mod, `mod.json` takes precedence over translated hooks. Later mods take precedence over earlier mods. An explicit environment setting wins last. **[IDENTICAL]** marks repeated values.
 - **[DIFFERENT]** means the compared files have different contents. On a recognized CUSA36381 installation, the review groups `Unicorn.CPK`, `UnicornPatch.CPK` and loose data files by their merged destination. Within a mod, loose files take precedence over the patch archive, which takes precedence over the base archive. A loose-only overlap lists the path and load order.
 - **[IDENTICAL]** means matching extracted contents or equal values in the overlapping part of two gameplay sources. Other edits in those sources can still differ.
 - For loose translation JSON, **[CONFLICT]** marks different text written to the same numbered entry. **[IDENTICAL]** marks equal text and **[DISJOINT]** means the files share no entry numbers. The report compares successive writers in load order and lists up to eight example numbers per group. Keys such as `01` and `1` address the same entry. An unchanged line in a full export still replaces earlier edits. Use Validate to check compatibility with the installed game.
 - **[SHARED SHEET]** marks a potential overlap when translation archives or loose JSON and FMS files target the same text sheet. The mods may edit different strings.
 - **[UNVERIFIED]** means the review could not compare an archive or entry. The comparison limits stored and decompressed data to 16 MiB per archive entry. Loose JSON review allows 16 MiB per file and 32 MiB combined per sheet. Invalid or oversized inputs remain unverified.
 
-Arrows show load order. The check compares source content before texture conversion and language selection. External XML patches, native hooks and runtime compatibility still require separate validation.
+Arrows show load order. The check compares source content before texture conversion and language selection. A native hook can affect code touched by XML. The report marks this combination **[UNVERIFIED]** because it cannot predict runtime behavior.
+
+The XML review allows 256 files and 4 MiB combined, including the selection file, plus 16,384 decoded lines and 256 KiB of writes. If a limit is reached, the report marks the scan **[UNVERIFIED]**. These limits apply only to the review. Checking conflicts leaves your files and selections unchanged.
 
 ### Option B — Manual Drag-and-Drop
 

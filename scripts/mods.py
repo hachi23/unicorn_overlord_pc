@@ -104,6 +104,16 @@ def read_manifest(folder, *, strict=False):
         return {}
 
 
+def manifest_hooks(meta, name):
+    hooks = meta.get('native_env', {})
+    if not isinstance(hooks, dict):
+        return {}
+    for key, value in hooks.items():
+        if value not in NATIVE_VALUES.get(key, ()):
+            raise ValueError(f'{name}: unsupported native hook or value for {key}')
+    return hooks
+
+
 def _has_native_env_manifest(folder):
     hooks = read_manifest(folder).get('native_env')
     return isinstance(hooks, dict) and bool(hooks)
@@ -818,7 +828,8 @@ def write_slots(overlay, merge, sources, pictures=None, loose=()):
 
 
 def translated_components(patches, gameplay_seen):
-    """Use the same gameplay component order and deduplication for review and launch."""
+    """Gameplay edits deduplicate globally, native translations once per mod."""
+    native_seen = set()
     for patch in patches:
         translation = switch_mods.match_known_exefs(patch)
         if translation and translation.get('gameplay'):
@@ -826,6 +837,10 @@ def translated_components(patches, gameplay_seen):
             if signature in gameplay_seen:
                 continue
             gameplay_seen.add(signature)
+        elif translation:
+            if translation['id'] in native_seen:
+                continue
+            native_seen.add(translation['id'])
         yield patch, translation
 
 
@@ -863,7 +878,6 @@ def build_overlay(game, out, mods, languages=None, text_language=None):
             print(f'Mods: {name}: Switch Atmosphere cheat file {cf.name} '
                   f'(ARM64 memory codes — not supported on PS4)', file=sys.stderr)
         exefs_patches = switch_mods.discover_exefs_patches(root)
-        seen_exefs_ids = set()
         custom = Path(root) / 'gameplay.json'
         gameplay_data = custom.is_file()
         if gameplay_data:
@@ -877,8 +891,7 @@ def build_overlay(game, out, mods, languages=None, text_language=None):
                     gameplay_data = True
                     gameplay_paths.append(str(patch.path.resolve()))
                     print(f'Mods: {name}: {switch_mods.component_name(patch)}: {tr["name"]}', file=sys.stderr)
-                elif tr['id'] not in seen_exefs_ids:
-                    seen_exefs_ids.add(tr['id'])
+                else:
                     TRANSLATED_ENV.update(tr['env'])
                     print(f'Mods: {name}: translated Switch exefs patch {patch.path.name} -> '
                           f'{tr["name"]} (PS4 native hook)', file=sys.stderr)
@@ -896,12 +909,9 @@ def build_overlay(game, out, mods, languages=None, text_language=None):
                     raise ValueError(f'{name}: expected a mod.json object')
                 for component in meta.get('skipped_switch_patches') or []:
                     print(f'Mods: {name}: skipped {component}', file=sys.stderr)
-                if isinstance(meta.get('native_env'), dict):
-                    for k, v in meta['native_env'].items():
-                        if v not in NATIVE_VALUES.get(k, ()):
-                            raise ValueError(f'{name}: unsupported native hook or value for {k}')
-                        TRANSLATED_ENV[k] = v
-                        has_native_env = True
+                hooks = manifest_hooks(meta, name)
+                TRANSLATED_ENV.update(hooks)
+                has_native_env = bool(hooks)
             except (OSError, json.JSONDecodeError):
                 pass
         if not content_roots(root, names) and (exefs_patches or has_native_env or gameplay_data):

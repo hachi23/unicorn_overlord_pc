@@ -14,6 +14,12 @@ Local checks on 30 December 2026 covered changes since v1.9.2 through desktop co
 | Updates and recovery | Simulated failed copies, locked moves, interrupted installs, unsuccessful relaunches, incomplete restorations and cross-volume Linux downloads. The original audit covered recovery through process creation. See the launcher follow-up below. |
 | Mods and cache | Tested archive limits, cancellation, gameplay edits and conflicts, translated patches, load order, damaged manifests, shader cache replacement and safe clearing. External hook interactions and translation conflicts within a sheet remain incomplete. |
 
+## Phase 7 desktop conflict review
+
+The desktop suite passed 417 Python tests and the launcher smoke check. Windows Python under Wine passed 53 focused tests. Coverage includes disabled patches, duplicate patch names, invalid selection data, native setting precedence and partial results when the review reaches its limits.
+
+A read-only scan against CUSA36381 version 01.04 detected a synthetic XML patch writing the same bytes as a gameplay edit. Disabling the XML patch cleared the finding. The scan produced no prepared game output. This check did not launch the game or verify runtime interactions between XML and native hooks.
+
 ## Verification sequence
 
 The [extended suite](../../tools/native/README.md#unattended-verification-on-linux) passed 13 checks on the starting native binary. It ran six battles through victory and normal exit. All 180 selection and cancellation cycles completed over about 31 minutes. None of 360 selection samples showed overflow. Process resident memory was 3,476.87 MiB at cycle 30 and 3,476.84 MiB at cycle 180. Eleven of twelve paused-map windows averaged 60 FPS. One averaged 59.6 FPS, with a worst frame of 47.2 ms. These samples cover one battle and map.

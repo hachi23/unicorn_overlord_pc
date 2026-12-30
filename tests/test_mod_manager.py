@@ -65,6 +65,141 @@ class ModManagerModelTests(unittest.TestCase):
         path.write_text(json.dumps(dict(version=1, edits=[edit])))
         return path
 
+    def _hook(self, name, value):
+        folder = self.mods_dir / name
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / 'mod.json').write_text(json.dumps({'native_env': {'VW_BATTLE_TIMER_FREEZE': value}}))
+
+    def test_native_hook_order_matches_launch_without_mutating_environment(self):
+        self._hook('A', '0')
+        self._hook('B', '1')
+        self._hook('C', '1')
+        exefs = self.mods_dir / 'A/exefs'
+        exefs.mkdir()
+        for name in ('a', 'b'):
+            (exefs / f'{name}.pchtxt').write_text(
+                '@nsobid-C841FFE2717FF03A13990480C51DA73F091C04FA\n'
+                '@flag offset_shift 0x100\n@enabled\n00269740 1F2003D5\n')
+        with patch.dict(mods.TRANSLATED_ENV, {'sentinel': 'keep'}, clear=True), patch.dict(mods.os.environ, clear=True):
+            expected = [
+                '[OVERRIDE] VW_BATTLE_TIMER_FREEZE — A/exefs/a.pchtxt (1) → A/mod.json (0)',
+                '[OVERRIDE] VW_BATTLE_TIMER_FREEZE — A/mod.json (0) → B/mod.json (1)',
+                '[IDENTICAL] VW_BATTLE_TIMER_FREEZE — B/mod.json (1) → C/mod.json (1)']
+            self.assertEqual(self.model.check_order(), expected)
+            self.assertEqual(self.model.check_order(), expected)
+            self.assertEqual(mods.TRANSLATED_ENV, {'sentinel': 'keep'})
+            self.model.toggle('C')
+            mods.os.environ['VW_BATTLE_TIMER_FREEZE'] = '0'
+            self.assertEqual(self.model.check_order()[-1],
+                             '[OVERRIDE] VW_BATTLE_TIMER_FREEZE — B/mod.json (1) → environment (0)')
+            game = self.root / 'game'
+            game.mkdir()
+            with patch.object(mods, 'TEXT_LANGUAGE', 'auto'):
+                mods.build_overlay(game, self.root / 'out', [(n, self.mods_dir / n) for n in ('A', 'B')])
+            self.assertEqual(mods.TRANSLATED_ENV['VW_BATTLE_TIMER_FREEZE'], '1')
+
+    def test_xml_review_honors_selection_and_rejects_even_identical_gameplay_overlap(self):
+        import gameplay
+        import patches
+        game = self.root / 'game'
+        game.mkdir()
+        self.model.game_dir = game
+        edit = self._gear('Balance', 671)
+        at, data = gameplay.read_json(edit)[0]
+        xml = self.root / 'patches'
+        xml.mkdir()
+        def write(name, byte, *, version='01.04', title='CUSA36381', extra=''):
+            (xml / f'{name}.xml').write_text(
+                f'<Patch><ID>{title}</ID><Metadata Name="Test" AppVer="{version}" isEnabled="true">'
+                f'<Line Address="{hex(at + patches.EBOOT_BASE + 1)}" Type="bytes" Value="{byte}"/>'
+                f'{extra}</Metadata></Patch>')
+        write('A', data[1:].hex())
+        write('B', 'FF')
+        write('C', 'FF')
+        write('D', '00', extra='<Line Type="bytes" Value="00" Address="0"/>')
+        write('Disabled', '00')
+        write('Wrong', '00', title='OTHER')
+        write('Version', '00', version='01.00')
+        (self.root / 'patches.json').write_text('{"disabled":["Disabled.xml/Test"]}')
+        with patch.dict(mods.os.environ, clear=True), patch.object(patches, 'game_title_id', return_value='CUSA36381'), \
+                patch.object(patches, 'game_app_version', return_value='01.04'), \
+                patch.object(patches, 'eboot_supported', return_value=True), \
+                patch.object(patches, 'game_segments', return_value=[(0, at + 2)]):
+            report = self.model.check_order()
+            self.assertCountEqual(report, [
+                *[f'[CONFLICT] Gameplay/XML — Balance/gameplay.json → {name}.xml/Test' for name in 'ABC'],
+                '[CONFLICT] XML — A.xml/Test → B.xml/Test',
+                '[IDENTICAL] XML — B.xml/Test → C.xml/Test',
+                '[SKIPPED] D.xml/Test — address 0 is outside the eboot'])
+            self.assertEqual(report, self.model.check_order())
+            self.assertFalse((self.root / 'out').exists())
+
+    def test_xml_only_and_native_review_respect_custom_paths_and_safe_mode(self):
+        import patches
+        self._hook('Clock', '1')
+        self.model.game_dir = self.root / 'game'
+        self.model.game_dir.mkdir()
+        xml = self.root / 'custom'
+        xml.mkdir()
+        meta = ('<Metadata Name="Edit" AppVer="01.04">'
+                '<Line Address="0x400010" Type="bytes" Value="01"/></Metadata>')
+        (xml / 'One.xml').write_text('<Patch>' + meta + '</Patch>')
+        config = self.root / 'other.json'
+        config.write_text('{"enabled":["One.xml/Edit"]}')
+        with patch.dict(mods.os.environ, VW_PATCHES_DIR=str(xml), VW_PATCHES_CONFIG=str(config), clear=True), \
+                patch.object(patches, 'game_title_id', return_value='CUSA36381'), \
+                patch.object(patches, 'game_app_version', return_value='01.04'), \
+                patch.object(patches, 'eboot_supported', return_value=True) as support, \
+                patch.object(patches, 'game_segments', return_value=[(0, 32)]):
+            self.assertEqual(self.model.check_order(), [
+                '[UNVERIFIED] XML and native hook interactions — VW_BATTLE_TIMER_FREEZE'])
+            support.return_value = False
+            self.assertIn('[UNVERIFIED] XML', self.model.check_order()[0])
+            support.return_value = True
+            mods.os.environ['VW_SAFE_MODE'] = '1'
+            self.assertEqual(self.model.check_order(), ['[SKIPPED] Safe launch disables mods and external patches'])
+            del mods.os.environ['VW_SAFE_MODE']
+            mods.os.environ['VW_MODS_ENABLED'] = '0'
+            self.assertEqual(self.model.check_order(), ['[SKIPPED] Mods disabled by VW_MODS_ENABLED'])
+            (xml / 'One.xml').write_text('<Patch>' + meta + meta.replace('01"', '02"') + '</Patch>')
+            self.assertTrue(any('[CONFLICT] XML' in row for row in self.model.check_order()))
+
+    def test_xml_review_caps_and_unknown_hook_values_are_not_silent(self):
+        import patches
+        self.model.game_dir = self.root / 'game'
+        self.model.game_dir.mkdir()
+        xml = self.root / 'patches'
+        xml.mkdir()
+        path = xml / 'One.xml'
+        line = '<Line Address="0x400000" Type="bytes" Value="FF"/>'
+        meta = '<Metadata Name="Large" AppVer="01.04" isEnabled="true">{}</Metadata>'
+        with patch.dict(mods.os.environ, VW_BATTLE_PREVIEW='private-invalid-value', clear=True), \
+                patch.object(patches, 'game_title_id', return_value='CUSA36381'), \
+                patch.object(patches, 'game_app_version', return_value='01.04'), \
+                patch.object(patches, 'eboot_supported', return_value=True), \
+                patch.object(patches, 'game_segments', return_value=[(0, 4096)]):
+            path.write_text(meta.format(line))
+            report = self.model.check_order()
+            self.assertNotIn('private-invalid-value', str(report))
+            self.assertTrue(any('unsupported environment value' in row for row in report))
+            self.assertTrue(any('native hook interactions' in row for row in report))
+            for body in (' ' * (4 * 1024 * 1024), line * 16385, line.replace('FF', 'FF' * 4096) * 65):
+                path.write_text(meta.format(body))
+                self.assertTrue(any('[UNVERIFIED] XML — review limit' in row for row in self.model.check_order()))
+            path.write_text('<Patch>' + meta.format(line) * 2 + meta.format(line * 16385) + '</Patch>')
+            report = self.model.check_order()
+            self.assertTrue(any('[IDENTICAL] XML' in row for row in report))
+            self.assertTrue(any('review limit' in row for row in report))
+            path.write_text(meta.format(line))
+            config = self.root / 'patches.json'
+            for bad in ('[]', '{"enabled":"One.xml/Large"}', '{"disabled":[1]}'):
+                config.write_text(bad)
+                self.assertTrue(any('[UNVERIFIED] XML' in row and 'patches.json' in row
+                                    for row in self.model.check_order()))
+            config.unlink()
+            path.write_text('<broken>')
+            self.assertTrue(any('[SKIPPED] One.xml' in row for row in self.model.check_order()))
+
     def test_gameplay_review_matches_launch_and_is_read_only(self):
         import gameplay
         first = self._gear('Base', 671)

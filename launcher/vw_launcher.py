@@ -1274,7 +1274,7 @@ def main(key):
         mods_dir = Path(os.environ.get('VW_MODS_DIR', data / 'mods'))
         config_path = Path(os.environ.get('VW_MODS_CONFIG', data / 'mods.json'))
         launched = mod_manager.run_gui(
-            mods_dir, config_path, game_dir=game_dir,
+            mods_dir, config_path, game_dir=game_dir, data_dir=data,
             title=f'{game_info["name"]} — Mod Manager',
             on_launch=None if '--manage-only' in args else lambda: None,
         )

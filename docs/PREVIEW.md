@@ -53,7 +53,7 @@ Select a source, an empty destination if needed, and an action. Choose **Run**. 
 
 ## Mod profiles
 
-Open the Mod Manager with `--mods`. Save a .uomods file to record folder order and enabled states. Profiles contain no mod files. Loading refuses missing folders and disables newly installed mods absent from the profile. **Check conflicts** reviews dependencies, gameplay edits and overlapping file contents. [Read the conflict report](MODDING_GUIDE.md#reading-a-conflict-report) before playing. The check cannot predict every interaction between scripts or merged data.
+Open the Mod Manager with `--mods`. Save a .uomods file to record folder order and enabled states. Profiles contain no mod files. Loading refuses missing folders and disables newly installed mods absent from the profile. **Check conflicts** reviews dependencies, gameplay edits, selected external XML patches, native setting overrides and overlapping file contents. [Read the conflict report](MODDING_GUIDE.md#reading-a-conflict-report) before playing. The check cannot predict every interaction between scripts or merged data.
 
 Select a mod and open **File inventory** to compare paths and sizes against the base and patch archives. An existing path can contain unchanged data. For loose translation JSON the inventory counts distinct numbered entries.
 

@@ -146,18 +146,63 @@ def patch_requirements(xml, names, app_version):
     return dmem,vblank
 
 
-def external_patches(directory, app_version, exclude, ids):
+def game_segments(game):
+    """Read a verified game directly so review never relies on a stale prepared image."""
+    from prepare import parse_self
+    elf, *_ = parse_self((Path(game) / 'eboot.bin').read_bytes())
+    return eboot_segments(elf)
+
+
+class ReviewLimit(Exception):
+    """A load order scan stopped before comparing every patch."""
+
+
+class ReviewBudget:
+    """Bound the interactive review independently of the runtime compiler."""
+
+    def __init__(self):
+        self.files = 256
+        self.input_bytes = 4 * 1024 * 1024
+        self.lines = 16384
+        self.writes = 256 * 1024
+
+    def read(self, path):
+        self.files -= 1
+        if self.files < 0:
+            raise ReviewLimit('256 files')
+        if not path.is_file():
+            raise OSError(f'Not a regular file: {path.name}')
+        with path.open('rb') as stream:
+            data = stream.read(self.input_bytes + 1)
+        self.input_bytes -= len(data)
+        if self.input_bytes < 0:
+            raise ReviewLimit('4 MiB of input')
+        return data
+
+    def charge(self, size):
+        self.lines -= 1
+        self.writes -= size
+        if self.lines < 0 or self.writes < 0:
+            raise ReviewLimit('16,384 lines or 256 KiB of writes')
+
+
+def external_patches(directory, app_version, exclude, ids, *, skipped=None, cancelled=None, budget=None):
     """[(key, file, metadata)] of eboot patches for this version in directory/*.xml (third-party
     shadPS4/GoldHEN files in the data directory's patches/ folder).
     key is "<file name>/<patch name>" (the launcher's selection, patches.json)."""
     found=[]
     directory=Path(directory)
     for path in sorted(directory.glob('*.xml')) if directory.is_dir() else []:
+        if cancelled and cancelled():
+            return []
         if exclude and path.resolve()==Path(exclude).resolve(): continue  # the built-in file (patches/ in a checkout)
         try:
-            root=ET.parse(path).getroot()
+            root = ET.fromstring(budget.read(path)) if budget else ET.parse(path).getroot()
         except ET.ParseError as error:
-            print(f'Patches: {path.name}: {error}',file=sys.stderr)
+            if skipped:
+                skipped(path.name, error)
+            else:
+                print(f'Patches: {path.name}: {error}',file=sys.stderr)
             continue
         file_ids={e.text.strip() for e in root.iter('ID') if e.text}
         if file_ids and not file_ids&ids: continue
@@ -167,34 +212,53 @@ def external_patches(directory, app_version, exclude, ids):
     return found
 
 
-def external_selection(found, config):
+def external_selection(found, config, *, budget=None):
     """Selected external patches: patches.json {"enabled": [...], "disabled": [...]} overrides
     each file's isEnabled."""
     settings={}
     if config and Path(config).is_file():
-        settings=json.loads(Path(config).read_text())
+        text = budget.read(Path(config)) if budget else Path(config).read_bytes()
+        settings = json.loads(text.decode('utf-8-sig'))
+        if not isinstance(settings, dict):
+            raise ValueError('Expected an object in patches.json')
+        for field in ('enabled', 'disabled'):
+            names = settings.get(field, [])
+            if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+                raise ValueError(f'Expected a list of patch names for {field} in patches.json')
     enabled,disabled=set(settings.get('enabled',[])),set(settings.get('disabled',[]))
     return [(key,path,meta) for key,path,meta in found
             if key in enabled or (key not in disabled and meta.get('isEnabled','false').lower()=='true')]
 
 
-def compile_external(selected, segments):
-    """Writes of the selected external patches; a patch with unsupported lines is skipped whole."""
-    writes=[]
+def external_writes(selected, segments, *, skipped=None, cancelled=None, budget=None):
+    """Yield complete patches with their source labels. Never emit a partially valid patch."""
     for key,_,meta in selected:
         try:
             ours=[]
             for line in meta.iter('Line'):
+                if cancelled and cancelled():
+                    return
                 offset=int(line.get('Address') or '',0)-EBOOT_BASE
                 data=encode(line)
+                if budget:
+                    budget.charge(len(data))
                 if not any(start<=offset and offset+len(data)<=end for start,end in segments):
                     raise ValueError(f'address {line.get("Address")} is outside the eboot')
                 if not 1 <= len(data) <= 4096:
                     raise ValueError('expected 1 to 4096 bytes per line')
                 ours.append((offset,data))
         except (ValueError, OverflowError, TypeError, AttributeError, struct.error) as error:
-            print(f'Patches: skipped {key}: {error}',file=sys.stderr)
+            if skipped:
+                skipped(key, error)
+            else:
+                print(f'Patches: skipped {key}: {error}',file=sys.stderr)
             continue
+        yield key, ours
+
+
+def compile_external(selected, segments):
+    writes = []
+    for key, ours in external_writes(selected, segments):
         writes+=ours
         print(f'Patches: external {key} ({len(ours)} writes)')
     return writes

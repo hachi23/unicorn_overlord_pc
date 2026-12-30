@@ -23,6 +23,7 @@ import sys
 import gameplay
 import mod_tools
 import mods
+import patches
 import switch_mods
 
 
@@ -51,14 +52,36 @@ def _check_requirements(name, refs, minimums, earlier, warnings):
                 warnings.append(f'{message} (installed {earlier[ref]}).')
 
 
-def _gameplay_sources(folder, seen):
+def _components(folder, seen, meta):
     custom = folder / 'gameplay.json'
     if custom.is_file():
-        yield custom, gameplay.read_json(custom)
-    patches = switch_mods.discover_exefs_patches(folder)
-    for patch, translation in mods.translated_components(patches, seen):
+        yield custom, gameplay.read_json(custom), {}
+    components = switch_mods.discover_exefs_patches(folder)
+    for patch, translation in mods.translated_components(components, seen):
         if translation and translation.get('gameplay'):
-            yield patch.path, gameplay.translate(patch)
+            yield patch.path, gameplay.translate(patch), {}
+        elif translation:
+            yield patch.path, (), translation['env']
+    hooks = mods.manifest_hooks(meta, folder.name)
+    if hooks:
+        yield folder / 'mod.json', (), hooks
+
+
+def _hook_review(assignments, env, warnings, identical):
+    for key, allowed in mods.NATIVE_VALUES.items():
+        if key in env:
+            sources = assignments.setdefault(key, [])
+            if env[key] in allowed:
+                sources.append(('environment', env[key]))
+            else:
+                warnings.append(f'[UNVERIFIED] {key} — unsupported environment value')
+    for key, sources in assignments.items():
+        for (before, old), (after, new) in zip(sources, sources[1:]):
+            detail = f'{key} — {before} ({old}) → {after} ({new})'
+            if old == new:
+                identical.append(f'[IDENTICAL] {detail}')
+            else:
+                warnings.append(f'[OVERRIDE] {detail}')
 
 
 REVIEW_LIMIT = 16 * 1024 * 1024
@@ -120,12 +143,71 @@ def _translation_overlaps(owners, cancelled):
     return overlaps
 
 
+def _xml_review(data, game, env, gameplay_writers, hooks, conflicts, warnings, identical, cancelled):
+    directory = Path(env.get('VW_PATCHES_DIR', data / 'patches'))
+    if not directory.is_dir() or not any(directory.glob('*.xml')) or cancelled():
+        return
+    if not game or patches.game_title_id(game) != 'CUSA36381':
+        warnings.append('[UNVERIFIED] XML — choose a supported Unicorn Overlord folder')
+        return
+
+    def skipped(key, error):
+        warnings.append(f'[SKIPPED] {key} — {error}')
+
+    version = patches.game_app_version(game)
+    if not version:
+        warnings.append('[UNVERIFIED] XML — unknown game version')
+        return
+    if gameplay_writers and version != '01.04':
+        conflicts.append('[CONFLICT] Gameplay edits require version 01.04')
+        return
+    if not patches.eboot_supported(game, gameplay=bool(gameplay_writers)):
+        warnings.append('[UNVERIFIED] XML — unsupported or missing executable')
+        return
+    budget = patches.ReviewBudget()
+    found = patches.external_patches(directory, version, None, {'CUSA36381'}, skipped=skipped,
+                                     cancelled=cancelled, budget=budget)
+    config = Path(env.get('VW_PATCHES_CONFIG', data / 'patches.json'))
+    selected = patches.external_selection(found, config, budget=budget)
+    if not selected or cancelled():
+        return
+    segments = patches.game_segments(game)
+    owners, mixed, overlaps = {}, {}, {}
+    try:
+        for ordinal, (label, writes) in enumerate(patches.external_writes(
+                selected, segments, skipped=skipped, cancelled=cancelled, budget=budget), 1):
+            key = (ordinal, label)
+            for at, raw in writes:
+                if cancelled():
+                    return
+                for index in range(at, at + len(raw)):
+                    if index in gameplay_writers:
+                        mixed[gameplay_writers[index][0], key] = None
+                for previous, differs in gameplay.track_write(owners, key, at, raw):
+                    pair = previous, key
+                    overlaps[pair] = differs or overlaps.get(pair, False)
+    except patches.ReviewLimit as error:
+        warnings.append(f'[UNVERIFIED] XML — review limit reached ({error})')
+    for source, (_, key) in mixed:
+        conflicts.append(f'[CONFLICT] Gameplay/XML — {source} → {key}')
+    for ((i, first), (j, second)), differs in overlaps.items():
+        if first == second:
+            first, second = f'{first} (#{i})', f'{second} (#{j})'
+        if differs:
+            conflicts.append(f'[CONFLICT] XML — {first} → {second}')
+        else:
+            identical.append(f'[IDENTICAL] XML — {first} → {second}')
+    if owners and hooks:
+        warnings.append('[UNVERIFIED] XML and native hook interactions — ' + ', '.join(sorted(hooks)))
+
+
 class ModManagerModel:
     """Headless state & operations for the Mod Manager (fully unit-testable without a display)."""
 
-    def __init__(self, mods_dir, config_path, game_dir=None):
+    def __init__(self, mods_dir, config_path, game_dir=None, *, data_dir=None):
         self.mods_dir = Path(mods_dir)
         self.config_path = Path(config_path)
+        self.data_dir = Path(data_dir) if data_dir else self.config_path.parent
         self.game_dir = Path(game_dir) if game_dir else None
 
     def list_mods(self):
@@ -158,6 +240,13 @@ class ModManagerModel:
         mod_tools._save_mods_config(self.config_path, order + extra, disabled + extra)
 
     def check_order(self, *, cancelled=lambda: False):
+        if cancelled():
+            return []
+        env = os.environ.copy()
+        for key in env.pop('VW_DERIVED', '').split(','):
+            env.pop(key, None)
+        if env.get('VW_SAFE_MODE') == '1':
+            return ['[SKIPPED] Safe launch disables mods and external patches']
         names = mod_tools._names_for(self.game_dir)
         merge = (mods.archive_merge(self.game_dir) or {}) if self.game_dir else {}
         destination = merge.get('data_into', '').casefold()
@@ -170,15 +259,21 @@ class ModManagerModel:
         merged.update(item.casefold() for item in merge.get('slots', {}).values())
         targets, warnings, unreadable = {}, [], {}
         writers, overlaps, seen = {}, {}, set()
-        enabled = {r['name']: r['version'] for r in self.list_mods() if r['enabled']}
+        assignments = {}
+        if env.get('VW_MODS_ENABLED', '1') == '1':
+            enabled = {r['name']: r['version'] for r in self.list_mods() if r['enabled']}
+        else:
+            enabled = {}
+            warnings.append('[SKIPPED] Mods disabled by VW_MODS_ENABLED')
+        if 'VW_GAMEPLAY_FILES' in env:
+            warnings.append('[UNVERIFIED] VW_GAMEPLAY_FILES overrides managed gameplay edits')
         earlier = {}
         for name, version in enabled.items():
             if cancelled():
                 return []
             folder = self.mods_dir / name
-            manifest = folder / 'mod.json'
-            if manifest.is_file():
-                meta = mods.read_manifest(folder, strict=True)
+            meta = mods.read_manifest(folder, strict=True)
+            if meta:
                 for field in ('requires', 'conflicts'):
                     refs = meta.get(field, [])
                     if not isinstance(refs, list) or not all(isinstance(r, str) for r in refs):
@@ -190,10 +285,14 @@ class ModManagerModel:
                             if ref in enabled:
                                 warnings.append(f'{name} conflicts with {ref}.')
             earlier[name] = version
-            has_gameplay = False
-            for path, changes in _gameplay_sources(folder, seen):
-                has_gameplay = True
+            has_components = False
+            for path, changes, hooks in _components(folder, seen, meta):
+                has_components = True
                 source_name = path.relative_to(self.mods_dir).as_posix()
+                for key, value in hooks.items():
+                    assignments.setdefault(key, []).append((source_name, value))
+                if 'VW_GAMEPLAY_FILES' in env:
+                    continue
                 for at, data in changes:
                     if cancelled():
                         return []
@@ -201,7 +300,7 @@ class ModManagerModel:
                         pair = previous, source_name
                         overlaps[pair] = differs or overlaps.get(pair, False)
             if not mods.content_roots(folder, names):
-                if has_gameplay:
+                if has_components:
                     continue
                 warnings.append(f'{name} has no PC files to compare.')
                 continue
@@ -240,6 +339,15 @@ class ModManagerModel:
                 conflicts.append(f'[CONFLICT] Gameplay — {first} → {second}')
             else:
                 identical.append(f'[IDENTICAL] Gameplay overlap — {first} → {second}')
+        _hook_review(assignments, env, warnings, identical)
+        try:
+            _xml_review(self.data_dir, self.game_dir, env, writers, assignments, conflicts, warnings, identical, cancelled)
+        except patches.ReviewLimit as error:
+            warnings.append(f'[UNVERIFIED] XML — review limit reached ({error})')
+        except (OSError, ValueError, struct.error, RecursionError) as error:
+            warnings.append(f'[UNVERIFIED] XML — {error}')
+        if cancelled():
+            return []
         for sheet, sources in sheets.items():
             if len(set(sources.values())) > 1:
                 warnings.append(f"[SHARED SHEET] {sheet} — {' → '.join(sources)}")
@@ -433,12 +541,12 @@ def show_review(root, model, *, inventory=None):
 
 
 def run_gui(mods_dir, config_path, game_dir=None, title='Unicorn Overlord — Mod Manager',
-            on_launch=None):
+            on_launch=None, *, data_dir=None):
     """Launch the Tkinter Mod Manager window. Returns True if the user clicked 'Launch Game'."""
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
 
-    model = ModManagerModel(mods_dir, config_path, game_dir)
+    model = ModManagerModel(mods_dir, config_path, game_dir, data_dir=data_dir)
     launch_requested = {'value': False}
 
     root = tk.Tk()
