@@ -77,6 +77,19 @@ class SaveBackupTest(unittest.TestCase):
         self.assertFalse((self.save.parent / 'extra.bin').exists())
         self.assertEqual((safety / self.save.relative_to(self.user / 'savedata')).read_text(), 'new')
 
+    def test_restore_after_clock_rollback_keeps_the_safety_copy(self):
+        earlier = self.clock
+        for n in range(save_backup.KEEP):
+            write(self.save, f'old-{n}')
+            snapshot = save_backup.backup(self.user, now=self.tick())
+        write(self.save, 'latest progress')
+        safety = save_backup.restore(self.user, snapshot.name, now=earlier)
+        self.assertTrue(safety.is_dir())
+        self.assertEqual(save_backup.list_backups(self.user)[0], safety.name)
+        self.assertEqual(len(save_backup.list_backups(self.user)), save_backup.KEEP)
+        save_backup.restore(self.user, safety.name, now=earlier)
+        self.assertEqual(self.save.read_text(), 'latest progress')
+
     def test_restore_oldest_when_full(self):
         write(self.save, 'oldest')
         oldest = save_backup.backup(self.user, now=self.tick())

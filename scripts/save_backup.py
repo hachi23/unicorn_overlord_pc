@@ -49,14 +49,16 @@ def _copy(user_dir, now):
     root = backups_dir(user_dir)
     root.mkdir(parents=True, exist_ok=True)
     base = (now or datetime.datetime.now()).strftime(STAMP)
-    target, n = root / base, 2
-    for name in list_backups(user_dir):
-        if name == base or name.startswith(base + '-'):
-            suffix = int(name[len(base) + 1:] or 1) + 1
-            target = root / f'{base}-{suffix}'
-            break
+    # The retention order must survive clock corrections, including during restore.
+    newest = next(iter(list_backups(user_dir)), '')
+    n = 1
+    if newest[:15] >= base:
+        base = newest[:15]
+        n = int(newest[16:] or 1) + 1
+    target = root / (base if n == 1 else f'{base}-{n}')
     while target.exists() or target.is_symlink():
-        target, n = root / f'{base}-{n}', n + 1
+        n += 1
+        target = root / f'{base}-{n}'
     with tempfile.TemporaryDirectory(prefix='.backup-', dir=user_dir) as staging:
         incoming = Path(staging) / 'incoming'
         shutil.copytree(savedata, incoming)
