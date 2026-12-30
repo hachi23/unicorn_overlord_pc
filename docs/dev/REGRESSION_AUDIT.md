@@ -2,6 +2,28 @@
 
 Local checks on 30 December 2026 covered changes since v1.9.2 through desktop commit `3407756` and Android pre32 commit `c8b0539`. No release was created. The desktop runs used Linux, a Ryzen 5 2500U, RADV Polaris 11, virtual KWin displays and disposable copies of an English CUSA36381 v01.04 battle autosave.
 
+## Wave 1–2 hardening follow-up (31 December 2026)
+
+**102 focused Linux Python tests passed** on the working tree with the
+system interpreter. The initial PATH interpreter skipped six tests.
+The command below completed with zero skips.
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=tests /usr/bin/python3 -m unittest test_native_verify test_rc_evidence test_map_measurement test_pan_analysis test_save_transaction test_save_exchange test_switch_save test_stage_import test_mod_manager test_patches test_switch_mods
+```
+
+| Area | Regression coverage |
+| --- | --- |
+| Verification | Partial RSS observations without DRM data, optional versus required skips, blocked prerequisites, pan analysis and capture options, missing RC rows, revision checks and artifact integrity. |
+| Saves | Batch conversion, slot and Load list consistency, optional global progress, interrupted directory swaps, snapshot validation and divergent local saves. |
+| Mods | Gameplay compatibility without XML, attribution of multiple writers, repeated patch names, duplicate Switch translations and unsafe or oversized archive inputs. |
+
+This run exercised test fixtures and simulated failures. It did not rebuild
+the native runtime, run a live pan or battle, or repeat the earlier packaging
+trials. Full campaign completion, final-stage stability, DLC gameplay and all
+five physical targets remain **BLOCKED** in the [RC checklist](RC_CHECKLIST.md).
+The results below belong to earlier revisions.
+
 ## Fixes and regression coverage
 
 | Area | Finding and verification |

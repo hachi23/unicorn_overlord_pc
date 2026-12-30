@@ -65,7 +65,7 @@ Measured on the test system above, 1080p, with the renderer of v1.6.0 (`VW_VSYNC
 - 720p and 900p render resolutions lower the GPU's work: they help weak GPUs.
 - The first start translates the game's shaders (a few seconds). A shader's first use in a scene
   compiles it, which can stutter once; later runs use the driver's cache in
-  `user/native_shaders/pipelines.bin`.
+  `user/native_shaders/pipelines-v1-*.bin`.
 - Starting the game: about 1 second until the game's own code runs (the image preparation is
   cached), then the game's warning and logo screens.
 - With VSync on, KWin (KDE) slows a window it thinks is hidden to 20 FPS. That is the desktop,
@@ -105,7 +105,9 @@ Measured on the test system above, 1080p, with the renderer of v1.6.0 (`VW_VSYNC
   pad, and for the keyboard (the game has no keyboard icons). The icons are chosen when the game
   starts; a prompt already on screen keeps its icon after a change, and whether new prompts follow
   a change without a restart has not been checked. Restart the game after changing it.
-- On Linux with AMD GPUs, `RADV_DEBUG=nohiz` is set automatically to avoid rendering errors.
+- On Linux the launcher sets `RADV_DEBUG=nohiz` only for selected older RADV chips
+  (GCN, including Polaris and Vega) to avoid rendering errors. It respects an existing
+  `RADV_DEBUG` value. Set `VW_AUTO_NOHIZ=0` to disable the workaround.
 - On laptops with two GPUs the port picks the discrete one.
 - **NVIDIA and Intel:** not tested by the developer (no such hardware). Reports are very welcome,
   with the `Native:` lines of the log.
@@ -122,8 +124,9 @@ Measured on the test system above, 1080p, with the renderer of v1.6.0 (`VW_VSYNC
   `Runtime: audio device N ch` shows what the device reported. `VW_AUDIO_DOWNMIX=0` restores
   the old behaviour.
 - In the desktop preview, choose **Access → Mono audio** to hear both sides in either ear.
-  This averages the left and right channels on mono or stereo devices. Surround output stays
-  unchanged. For 7.1 sources, mono on stereo or mono devices takes priority over `VW_AUDIO_DOWNMIX=0`. Set `mono_audio=1` in
+  This averages the left and right channels on mono or stereo devices. On outputs with more
+  than two channels the log reports `VW_MONO_AUDIO=1 skipped for N-channel output to preserve surround audio`.
+  Normal 7.1 downmix still applies to 3–5 channels. Outputs with six or more channels keep surround. For 7.1 sources, mono on stereo or mono devices takes priority over `VW_AUDIO_DOWNMIX=0`. Set `mono_audio=1` in
   `vw.ini` or use `VW_MONO_AUDIO=1` to force it on. `VW_MONO_AUDIO=0` forces it off.
 - [Fast-forward music](https://github.com/hachi23/unicorn_overlord_pc/issues/133) may sound
   quieter or muffled. The tested encounter exposed a combined mix. Separating music from

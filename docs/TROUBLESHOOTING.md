@@ -24,10 +24,12 @@ has a valid data/game folder. On Linux, the program folder is the folder contain
 ## Setup refuses the game folder
 
 - The folder must contain `eboot.bin`, `sce_module/` and `sce_sys/` directly.
-- It must be **CUSA36381 version 01.04**: the base game with the 1.04 update applied on top
-  (update files replace base files). The base game alone is app version 01.00 and is refused. The
-  official Asia version and the fan English patch both work (setup asks which one you have).
-- To choose another folder later: in-game menu (**Insert**) → Overlay → **Change game folder**,
+- For **CUSA36381 version 01.04**, merge the 1.04 update into the base game and replace
+  matching files. Both the official Asia version and the fan English patch work.
+- The **Hong Kong 1.05 package** (`HP0177-CUSA36381_00-UNICORNOVERLORD0-A0100-V0105`)
+  also works. It reports app version 01.00 and master version 1.05. The original 01.00 base
+  game alone is unsupported.
+- To choose another folder later, open the in-game menu (**Insert**) → **Extras** → **Change game folder**,
   or start the program with `--choose-game`.
 - Installing needs about 7 GB free in the data directory when the dump is on another drive (on
   the same drive the files are hard-linked and need no space). A cancelled or failed install

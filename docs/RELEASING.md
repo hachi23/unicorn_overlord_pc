@@ -9,7 +9,7 @@
 | Linux | Ubuntu 22.04, GCC 14 | `Unicorn-Overlord-x86_64.AppImage` (runs on glibc 2.35 and newer: Ubuntu 22.04+, Debian 12+, SteamOS 3.5+) |
 | Windows | MSYS2 CLANG64 | `Unicorn-Overlord-PC-windows.zip` (the start program, `_internal/`, licenses and help) |
 | Regression | Ubuntu | Save and mod regression suites |
-| Prepare draft | Manual version tag dispatch only | Unified draft after the three required jobs succeed |
+| Prepare draft | Manual version tag dispatch only | Draft waits for Linux, Windows and Regression |
 
 Every run keeps both files as workflow artifacts (Actions tab → the run → Artifacts), so a pull
 request can be tested before it is merged. Both packages store their version (`git describe`) in
@@ -19,7 +19,7 @@ The Vulkan headers and glslang versions are pinned in the workflow's `env:`
 block. The static libraries (FFmpeg, SDL3, ...) are pinned in `packaging/deps.sh`. Both are
 cached; changing a pin rebuilds it.
 
-Both jobs run the C++ tests and platform-specific native tests via
+The Linux and Windows jobs run the C++ tests and platform-specific native tests via
 `packaging/test-native.sh`, then Python unittest discovery. Linux also runs `build.sh --test`,
 whose shader translator test needs `spirv-val` (the `spirv-tools` package). Linux also runs the C runtime
 and loader tests. The Vulkan cache test runs with Mesa lavapipe on Linux. Windows builds
@@ -32,7 +32,8 @@ dependencies, update `packaging/licenses/` too. Inspect both final archives afte
 changes. The AppImage contains its notices; the Windows ZIP keeps them beside the executable.
 
 Matching native debug symbols (`*-symbols-<commit>.tar.gz`) and source
-(`*-source-<commit>.tar.gz`) are retained in CI artifacts and attached to the latest build.
+(`*-source-<commit>.tar.gz`) stay in CI artifacts. The draft workflow attaches both to the
+versioned draft release. They remain available when the maintainer publishes it.
 Keep the symbols for each versioned release too: `addr2line -e vwport.debug <module-offset>`
 can resolve the native offsets from a crash log. The source archive includes checked-out
 submodules and downloaded static dependency archives, with build recipes in the port source.
@@ -46,7 +47,7 @@ Locally: `python3 packaging/package.py unicorn` then `bash packaging/linux/appim
 
 - no direct pushes: every change goes through a pull request, admins included
 - every change needs a PR and all review threads must be resolved
-- the `Linux` and `Windows` build jobs must pass against an up-to-date base
+- `Linux` and `Windows` must pass against an up-to-date base. `Regression` also gates draft creation and is outside the branch ruleset
 - no force-push, no deletion
 
 Apply it with the GitHub CLI (needs admin rights on the repository):

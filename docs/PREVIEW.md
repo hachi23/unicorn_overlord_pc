@@ -1,6 +1,12 @@
 # Desktop development preview
 
-These changes follow v1.9.2. Close the game before editing any saves. Keep a separate copy of the entire user folder when moving between versions.
+The 2.0 development preview follows v1.9.2. Close the game before editing any saves. Keep a separate copy of the entire user folder when moving between versions.
+
+## Installation and save recovery
+
+Setup stages the game in `game.install/game.partial` beside `game/`. It can resume a matching copy. Once the copy is ready, setup moves the previous installation aside and renames the staged folder into place. On restart, the launcher restores the previous installation if the swap stopped between renames. If verification fails, keep both folders and the manifest.
+
+The launcher checks for interrupted desktop save transactions before play and save operations. It restores the previous title directory if the replacement never reached its final location. If recovery reports ambiguous or unsafe files, keep the game closed and preserve the entire user folder, including `savedata/1/.CUSA36381-import`. The launcher blocks play and save changes until recovery succeeds.
 
 ## Launch recovery and performance
 
@@ -24,7 +30,9 @@ Startup is confirmed when the launcher constructs the options panel, initializes
 
 If startup remains unconfirmed after 30 seconds or the updater cannot determine whether the replacement is still running, it keeps the backup in the recovery folder. It will not overwrite a potentially running program or start a second copy. On Linux the original process continues to wait for the replacement so Steam can track it.
 
-If power loss interrupts an update or restoration fails, close the game and launcher. Keep the installation, the recovery folder and a copy of your data directory, including any custom `VW_DATA_DIR`. A pending recovery folder blocks another installation.
+After startup confirmation, the updater writes `COMMITTED` with the value `confirmed` in the recovery folder before cleaning it up. If cleanup fails, the updater can retry it later. A missing or invalid marker leaves the backup protected. Never create the marker manually.
+
+If power loss interrupts an update or restoration fails, close the game and launcher. Keep the installation, the recovery folder and a copy of your data directory, including any custom `VW_DATA_DIR`. An unconfirmed recovery folder blocks another update.
 
 - **Windows** — Look beside the launcher for `.update-old`. The file `plan.json` lists incoming entries and which ones existed before the update. The `original` folder holds entries moved out of the installation. The `staged` folder contains incoming files. For a mixed installation, extract a known working release into a **fresh folder** and copy your saved data directory there. Keep the old installation until you confirm that saves load.
 - **Linux** — Show hidden files beside the AppImage. For `Game.AppImage`, the backup is `.Game.AppImage.update-old/original`. Keep the current image separately and copy a complete, verified backup back to its original name with executable permission. If the backup is missing or incomplete, use a known working release instead.
@@ -47,9 +55,16 @@ Select a source, an empty destination if needed, and an action. Choose **Run**. 
 
 - **Back up all** snapshots changed saves. The ten most recent snapshots are retained. **Restore all** replaces the full set after copying your current saves.
 - **Duplicate** keeps the original. **Export slot** creates a .uosave archive containing one desktop slot and its shared progress block. Treat it as private. **Import slot** keeps local progress. **Import + progress** refuses to replace different global progress. Start the game once to initialize the destination index. Choose an empty slot from 1 to 99.
-- **Tools → Switch saves** searches two levels down and accepts mixed-case filenames. Choose one backup at a time. Duplicate slot numbers and multiple backup folders stop the import. Shared progress comes only from the folder containing the selected slots. The result shows the number of known names before scanning the saves and the number of name keys translated. A zero count can mean that the save has no matching keys.
+- **Tools → Switch saves** searches two levels down and accepts mixed-case filenames. Choose one backup at a time. Duplicate slot numbers and multiple backup folders stop the import. Shared progress comes only from the folder containing the selected slots. If the desktop clear record or Library already contains different progress, choose **Yes** to replace it, **No** to keep it and import only slots, or **Cancel** to stop. The result shows the number of known names before scanning the saves and the number of name keys translated. A zero count can mean that the save has no matching keys.
 - **Repair import** updates an existing converted Switch save. If gathering spots are damaged, prefer reimporting the original. **Partial recovery** discards damaged spots after confirmation and backs up the old slot.
 - **Recover battle** creates a separate map slot for supported imported battle saves. Load the new slot to restart the battle. The original remains available. Direct mid-battle resume may still fail.
+
+### Move all saves between desktops
+
+1. In **Saves → Action**, select **Export snapshot (.uosnap)** and choose **Run**. Pick a separate exchange folder outside the user directory. The launcher creates a uniquely named file.
+2. Copy the private `.uosnap` file to a separate exchange folder on the other desktop. Close the game there.
+3. Choose **Saves → Action → Import snapshot (.uosnap)** and **Run**. Select the file and review the source, time and slot count. Import replaces all saves, including shared progression. The importer verifies a safety backup of existing saves before replacement.
+4. If local saves have diverged, the launcher asks again before overwriting them. Choose **No** to keep them. Export those saves separately before retrying if you want both versions.
 
 ## Mod profiles
 
@@ -70,6 +85,10 @@ Use **LB/RB** to switch files and the **D-pad** to scroll by line (up/down) or p
 Launcher vibration is optional. Choose a strength to feel a short pulse while navigating with a controller. **Vibrate** sends a test pulse even if navigation feedback is off. This setting applies only to the launcher.
 
 The Saves tab shows the recorded date and format when available. **Delete manual** requires confirmation, snapshots the save set and refuses autosaves or an inconsistent index. It needs an existing empty record as a template. Restore the snapshot to undo deletion. Restoring replaces the entire save set.
+
+## Toggle R2
+
+By default, hold R2 to fast-forward. Enable **Controls → Toggle fast-forward (R2)** in the overlay to press once to hold R2 and again to release it. This applies to every R2 binding, including other uses of R2. The setting is `fast_forward_toggle=1` in `vw.ini`, with `VW_FAST_FORWARD_TOGGLE=1` as an override.
 
 ## Automatic controller profiles
 
@@ -94,3 +113,7 @@ This preview does not generate combat impacts or vibrate in the game's own menus
 Open the overlay with Insert or R3 + L2, then open **Controls → Stick response and triggers**. The original 15% dead zone applies to both sticks until you unlink them. Raise the affected stick’s dead zone just enough to stop unwanted movement. Negative response values slow fine movements near the center, while positive values speed them up. Full travel is preserved. Use **Reset stick and trigger settings** to restore linked dead zones, linear response and 12% trigger activation.
 
 If Steam Input produces unwanted mouse movement, try **Controls → Battle map mouse → Cursor speed** at zero. This keeps mouse clicks active. The normal value is 100%. Mouse speed and keyboard mappings remain shared.
+
+## Verification status
+
+The [2.0 release gates](dev/ROADMAP.md#20-release-evidence) require reports from the same clean commit with verified artifact hashes. Automated checks cover the workflows above. Full campaign, DLC and physical hardware coverage remain open.

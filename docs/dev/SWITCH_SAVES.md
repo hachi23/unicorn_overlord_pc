@@ -18,6 +18,42 @@ Limits:
   (0x10..0x1010: the clear flag and the Library) and writes the Load list entries of the slots
   it fills. Settings are not copied.
 
+## Import and recovery
+
+Reach the title screen once to initialize desktop saves, then close the game.
+Keep launches and save operations serialized. `scripts/switch_save.py` validates
+unique destinations (0–99) and converts the whole selection before writing.
+A slot override requires one source. `scripts/save_transaction.py` backs up
+the current saves and stages a copy of the title directory. For each destination
+it rewrites `data[0x10] = slot` before copying the first 0x48 bytes into the
+Load list. It checks that the live index is unchanged before swapping directories.
+
+Make progression an explicit opt-in in calling code. Pass
+`import_all(source, user_dir, import_progress=False)` for slots only.
+Pass `import_progress=True` only when the user wants the matching Switch
+global record to replace desktop clear and Library data (bytes `[0x10:0x1010]`).
+**Omitting the argument currently defaults to True.** This choice does not
+suppress the required Load list updates.
+
+After interruption, keep the game closed and call
+`from scripts import save_transaction` then `save_transaction.recover(user_dir)`
+before launch. A new commit also runs recovery. If the live title is missing,
+recovery restores the validated `previous` directory. Otherwise it keeps the
+live title and clears recognized staging debris. On `RecoveryError`, preserve
+the live tree and sibling `.CUSA36381-import` for inspection.
+
+## Portable desktop saves
+
+Use a `.uosave` archive for one slot. For the entire desktop savedata tree,
+use `scripts/save_exchange.py` with the game closed. Transfer the `.uosnap`
+returned by `export_snapshot(user_dir, exchange_dir, device="desktop")`.
+Validate it with `inspect_snapshot(snapshot)` before calling
+`import_snapshot(user_dir, snapshot)`. Hashes detect damage but cannot
+authenticate the sender. Import replaces the tree with a verified safety
+backup for existing saves. There is no merge. On `ConflictError`, compare
+local progress and confirm replacement before retrying with `overwrite=True`.
+Do not automatically retry other errors.
+
 ## The files
 
 Both are the game's save struct as it is in memory: no compression, no wrapper.

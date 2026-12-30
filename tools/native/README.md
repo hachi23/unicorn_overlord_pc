@@ -28,6 +28,16 @@ both `complete` and `passed` for the selected profile. Missing required inputs a
 checks give a nonzero exit. Keep results private because logs and screenshots may include
 game content or personal paths. Reruns need a fresh directory.
 
+**SKIP != PASS.** Only an explicitly optional SKIP (such as quick's integration
+row) permits a successful suite. A required SKIP, any BLOCKED prerequisite or
+a FAIL makes verification unsuccessful. A timeout or missing expected output
+after launch is a failure. A missing tool before launch is BLOCKED.
+
+For release review, use the [RC checklist](../../docs/dev/RC_CHECKLIST.md).
+`rc_evidence.py` exposes `aggregate()` to verify hashed artifacts against one
+clean revision. Missing or skipped mandatory gates become BLOCKED. A suite
+summary alone cannot certify campaign or physical hardware coverage.
+
 The launcher check uses a temporary home, private D-Bus, virtual KWin, Xwayland and Bubblewrap.
 An SDL3 virtual controller navigates the real Tk window, changes audio and language settings,
 saves them and checks persistence on reopen. The test also verifies that cancel preserves
@@ -275,7 +285,7 @@ Run the [battle replay](#headless-battle-replay-on-linux) with `--resolution nat
 
 After combat appears, the runner waits one second, then records eight seconds without screenshots or input. It checks both animated flags afterward. Require `completed` and `combat_profile.scene_confirmed` in the final report. The byte offsets delimit the sampled portion of game.log. The profiler compares total flip time to the measured duration, rejecting discrepancies over 250 ms. Each stream has its own count and percentiles. GPU timestamps may be unavailable. Loading, the transition into combat and the remainder of the fight fall outside this window.
 
-The latest renderer sample at each checkpoint appears in `resource_checkpoints`. The renderer reports every 30 frames during profiling. Peak texture and target bytes track allocations since startup. These counters exclude other graphics allocations. On Linux, `drm_resident_mib` records separately sampled resident VRAM and GTT for the game client when the driver exposes both. Missing observations are null. Avoid adding these values to renderer totals.
+The latest renderer sample at each checkpoint appears in `resource_checkpoints`. The renderer reports every 30 frames during profiling. Peak texture and target bytes track allocations since startup. These counters exclude other graphics allocations. On Linux, `drm_resident_mib` records separately sampled resident VRAM and GTT for the game client when available. Treat this as a partial observation. A readable `process_rss` (MiB) survives missing or inaccessible DRM `fdinfo`. Missing GPU readings are unknown, never zero. RSS measures host process memory. Avoid adding these values to renderer totals.
 
 ### Repeated unit selection
 
@@ -289,7 +299,7 @@ The route holds the unit menu and the cancelled state for at least five seconds 
 
 ## Camera motion comparison
 
-Run the pan probe separately from timing tests. Use the same fixtures as the battle replay. It takes four native 1280×720 captures per run, then closes its isolated game session. The analysis needs NumPy and Pillow.
+Run the pan probe separately from timing tests. Use the same fixtures as the battle replay. It takes four native captures (1280×720 by default) per run, then closes its isolated game session. The analysis needs NumPy and Pillow.
 
 ```bash
 for blur in original fast; do
@@ -297,5 +307,11 @@ for blur in original fast; do
 done
 python3 -m tools.native.pan_analysis "$RESULTS/original" "$RESULTS/fast"
 ```
+
+`--resolution` controls the capture target (720p, native for 1080p, or 1440p).
+Independently, `--display WIDTH HEIGHT` sets the virtual KWin display and requests
+borderless presentation. For example, append `--resolution 720p --display 1920 1080`
+to **both** capture commands for 720p frames on a 1080p display. Use fresh output
+directories for each pair.
 
 Inspect the stationary, moving, just-released and settled frames. The comparison uses castle details on the Defeat Hodrick map. Check `comparable` before interpreting the moving sharpness ratio. It requires both runs to show displacement, the stationary controls to agree and multiple moving patches to match across runs. A ratio near one means similar edge energy on those patches. It cannot establish that the shaders look identical across the game.

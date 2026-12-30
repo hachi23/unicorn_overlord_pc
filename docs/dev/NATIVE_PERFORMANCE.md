@@ -18,7 +18,7 @@
 
 Use title blur, a fixed world-map pan, a busy battle and repeated army selection. Keep game version, save, camera, mods, display mode and power settings fixed. On Deck record LCD/OLED, SteamOS, Mesa, refresh, TDP and Gamescope limit. [Valve specifies a 4–15 W APU](https://www.steamdeck.com/en/tech). Compare the same device at steady temperatures. First test the reported configuration, then isolate variables.
 
-- Start with a single 60 Hz game clock and no external cap. Disable Anime4K, FSR and sharpening for the control. Use [Insert → Performance](../../README.md) to compare native and shadPS4 after restart. Compare 1080p and 720p at fixed 16:9, then independently test 16:10. 720p removes 56% of pixels at fixed aspect. Record actual target sizes.
+- Start with a single 60 Hz game clock and no external cap. Disable Anime4K, FSR and sharpening for the control. Only legacy v1.8.0 builds offer the **Insert → Performance** switch to compare native and shadPS4 after restart. Compare 1080p and 720p at fixed 16:9, then independently test 16:10. 720p removes 56% of pixels at fixed aspect. Record actual target sizes.
 - For a diagnostic run use these Steam launch options with the Linux build. Change one option per comparison.
 
 ```

@@ -169,6 +169,28 @@ mod.
 - With the text language `japanese` or `korean` neither archive is read, so the translation has
   no effect.
 
+## Gameplay compatibility and ZIP import
+
+Even without XML, **Check conflicts** checks enabled gameplay edits against
+the game folder, executable and version. Resolve **[CONFLICT] Gameplay** by
+selecting a supported installation or disabling incompatible edits. Invalid
+`VW_GAMEPLAY_FILES` also triggers a conflict.
+
+**[CONFLICT] Gameplay/XML** identifies each gameplay writer sharing a byte
+with each selected XML patch, even when the values agree. Disable all
+remaining overlaps and rerun the check. Repeated XML labels get scan ordinals
+such as `(#2)` in the report. Keep the original keys in `patches.json`.
+
+Recognized Switch `exefs` gameplay translations apply once across enabled
+mods and native translations once per mod. Duplicate copies do not stack.
+Unrecognized ARM64 patches cannot run directly.
+
+ZIP extraction allows 65,536 entries, 1 GiB per entry and 4 GiB total
+uncompressed. Each path allows 4,096 characters and 128 components.
+The cumulative budget counts every path prefix against 16,777,216 characters.
+Remove symlinks, traversal paths, duplicate entries and case or Unicode
+normalization collisions before repacking.
+
 ## Third-party patches (shadPS4 XML)
 
 Put shadPS4/GoldHEN patch XML files in `patches/` in the data directory. Only the `Metadata`

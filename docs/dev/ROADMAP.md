@@ -2,6 +2,12 @@
 
 Desktop development starts from v1.9.2. Android pre32 builds on experimental pre31. Relative to their shared ancestor fb110cc, the released branches changed 111 and 174 paths respectively. Review shared save conversion, mod tools, Vulkan presentation and settings changes individually. Keep Android lifecycle, ARM64 compilation and desktop packaging separate.
 
+## 2.0 release evidence
+
+Automated tests cover the opt-in R2 toggle, portable `.uosnap` export and import with conflict confirmation, staged game installation, interrupted save recovery and updater cleanup after a confirmed `COMMITTED` marker. Physical device checks and a complete campaign remain open.
+
+[`rc_evidence.py`](../../tools/native/rc_evidence.py) requires a clean candidate, no unresolved campaign blockers and a passing report for every campaign gate (C01–C12) and hardware target (Linux AMD, Windows NVIDIA, Windows Intel, Steam Deck OLED and Android pre32). Each pass must match the full candidate commit, record a clean tree and supply artifacts whose SHA-256 hashes verify. Missing or skipped mandatory checks block release.
+
 The [regression audit](REGRESSION_AUDIT.md) records tested builds, fixes, gameplay results and the remaining hardware checks.
 
 | Phase | Development preview | Remaining acceptance work |

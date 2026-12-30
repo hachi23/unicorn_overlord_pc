@@ -50,6 +50,28 @@ Arrows show load order. The check compares source content before texture convers
 
 The XML review allows 256 files and 4 MiB combined, including the selection file, plus 16,384 decoded lines and 256 KiB of writes. If a limit is reached, the report marks the scan **[UNVERIFIED]**. These limits apply only to the review. Checking conflicts leaves your files and selections unchanged.
 
+### Gameplay compatibility and ZIP import
+
+Even without XML, **Check conflicts** checks enabled gameplay edits against
+the game folder, executable and version. Resolve **[CONFLICT] Gameplay** by
+selecting a supported installation or disabling incompatible edits. Invalid
+`VW_GAMEPLAY_FILES` also triggers a conflict.
+
+**[CONFLICT] Gameplay/XML** identifies each gameplay writer sharing a byte
+with each selected XML patch, even when the values agree. Disable all
+remaining overlaps and rerun the check. Repeated XML labels get scan ordinals
+such as `(#2)` in the report. Keep the original keys in `patches.json`.
+
+Recognized Switch `exefs` gameplay translations apply once across enabled
+mods and native translations once per mod. Duplicate copies do not stack.
+Unrecognized ARM64 patches cannot run directly.
+
+ZIP extraction allows 65,536 entries, 1 GiB per entry and 4 GiB total
+uncompressed. Each path allows 4,096 characters and 128 components.
+The cumulative budget counts every path prefix against 16,777,216 characters.
+Remove symlinks, traversal paths, duplicate entries and case or Unicode
+normalization collisions before repacking.
+
 ### Option B — Manual Drag-and-Drop
 
 Extract one mod per folder under `data/mods/<Mod Name>/` (or `mods/<Mod Name>/` when running from source). Examples include
