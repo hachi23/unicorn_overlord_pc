@@ -30,12 +30,9 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - uses: android-actions/setup-android@v3
-      - name: Install Android platform and NDK
-        run: sdkmanager "platforms;android-36" "build-tools;35.0.0" "ndk;27.2.12479018"
       - name: Compile ARM64 API 31 tests
         run: |
-          compiler="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang++"
+          compiler="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/27.2.12479018}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang++"
           for suite in thermal_limit display_refresh; do
             "$compiler" -std=c++17 -Wall -Wextra -Werror -c "tests/test_$suite.cpp" -o "$RUNNER_TEMP/$suite.o"
           done
