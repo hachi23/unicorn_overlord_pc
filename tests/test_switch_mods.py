@@ -406,6 +406,16 @@ class ZipBudgets(unittest.TestCase):
                     switch_mods.safe_extract_zip(archive, dest)
                 self.assertFalse(dest.exists())
 
+    def test_rejects_unsupported_compression_and_mismatched_stored_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / 'bzip.zip'
+            dest = Path(tmp) / 'out'
+            with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_BZIP2) as z:
+                z.writestr('a.txt', b'hello')
+            with self.assertRaisesRegex(ValueError, 'compression'):
+                switch_mods.safe_extract_zip(archive, dest)
+            self.assertFalse(dest.exists())
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1020,9 +1020,25 @@ def export_text(game_info, data, out):
         root.destroy()
 
 
+def normalize_user_dir(data, env=None):
+    env = os.environ if env is None else env
+    raw = env.get('VW_USER_DIR')
+    if raw:
+        path = Path(raw)
+        if not path.is_absolute():
+            base = packaged_root() if FROZEN else RUNTIME
+            path = (base / path).resolve()
+        env['VW_USER_DIR'] = str(path)
+        return path
+    return Path(data) / 'user'
+
+
 def recover_saves(data):
+    import save_exchange
     try:
-        save_transaction.recover(Path(os.environ.get('VW_USER_DIR', data / 'user')))
+        user = normalize_user_dir(data)
+        save_exchange.recover(user)
+        save_transaction.recover(user)
     except save_transaction.RecoveryError as error:
         from tkinter import messagebox
         root = tk_root()

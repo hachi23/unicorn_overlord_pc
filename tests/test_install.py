@@ -129,6 +129,14 @@ class InstallTest(unittest.TestCase):
             vw_launcher.install_files(self.source, self.target, progress=change)
         self.assertTrue((self.target / 'old').exists())
 
+    def test_concurrent_install_lock_blocks_second_installer(self):
+        import game_install
+        with game_install._install_lock(self.target):
+            with self.assertRaisesRegex(OSError, 'already in progress'):
+                game_install.install_files(self.source, self.target)
+            with self.assertRaisesRegex(OSError, 'already in progress'):
+                game_install.recover(self.target)
+
     def test_same_size_other_dump_cannot_resume_old_bytes(self):
         import shutil
         other = self.source.with_name('other')

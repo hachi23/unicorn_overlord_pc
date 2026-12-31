@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Resume a dump copy and publish it by same-volume directory renames."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 
 from patches import game_title_id
 
@@ -41,7 +43,48 @@ def install_plan(source):
 
 
 def _linked(path):
-    return path.is_symlink() or (hasattr(path, 'is_junction') and path.is_junction())
+    if path.is_symlink() or (hasattr(path, 'is_junction') and path.is_junction()):
+        return True
+    if os.name == 'nt':
+        try:
+            return bool(os.lstat(path).st_file_attributes & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0))
+        except OSError:
+            return False
+    return False
+
+
+@contextmanager
+def _install_lock(target):
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = target.with_name(target.name + '.install.lock')
+    if _linked(lock_path):
+        raise OSError(f'Linked installation lock: {lock_path}')
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if os.name == 'nt':
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as error:
+        os.close(fd)
+        raise OSError(f'Another installation is already in progress for {target}') from error
+    try:
+        yield
+    finally:
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def _directory(path):
@@ -65,7 +108,7 @@ def _cleanup(work):
         pass
 
 
-def recover(target):
+def _recover_unlocked(target):
     """The second rename commits. Before it, always put the previous game back."""
     target = Path(target)
     work = target.with_name(target.name + '.install')
@@ -87,6 +130,12 @@ def recover(target):
     except (ValueError, TypeError, OSError) as error:
         raise OSError(f'Cannot verify the replacement. Backup retained at {previous}') from error
     _cleanup(work)
+
+
+def recover(target):
+    """The second rename commits. Before it, always put the previous game back."""
+    with _install_lock(target):
+        _recover_unlocked(target)
 
 
 def _manifest(source, plan):
@@ -180,46 +229,47 @@ def install_files(source, target, progress=None, cancelled=lambda: False, *, val
     for path in (target.resolve(), work.resolve()):
         if dump.is_relative_to(path) or path.is_relative_to(dump):
             raise OSError(f'Dump overlaps installation: {path}')
-    recover(target)
-    if _directory(work / 'previous'):
-        raise OSError(f'Previous installation still in use: {work}')
-    plan = install_plan(source)
-    if not any(dest == Path('eboot.bin') for _, dest, _ in plan):
-        raise OSError('Missing eboot.bin in game dump')
-    manifest = _manifest(source, plan)
-    _prepare(work, partial, manifest)
-    total = sum(size for _, _, size in plan) or 1
-    done, linked = 0, True
+    with _install_lock(target):
+        _recover_unlocked(target)
+        if _directory(work / 'previous'):
+            raise OSError(f'Previous installation still in use: {work}')
+        plan = install_plan(source)
+        if not any(dest == Path('eboot.bin') for _, dest, _ in plan):
+            raise OSError('Missing eboot.bin in game dump')
+        manifest = _manifest(source, plan)
+        _prepare(work, partial, manifest)
+        total = sum(size for _, _, size in plan) or 1
+        done, linked = 0, True
 
-    def copying(copied):
-        if progress:
-            progress(done + copied, total, False)
+        def copying(copied):
+            if progress:
+                progress(done + copied, total, False)
 
-    try:
-        for relative, installed, size in plan:
+        try:
+            for relative, installed, size in plan:
+                if cancelled():
+                    return False
+                if not _stage_file(source / relative, partial / installed, size, cancelled, copying):
+                    linked = False
+                done += size
+                if progress:
+                    progress(done, total, linked)
             if cancelled():
                 return False
-            if not _stage_file(source / relative, partial / installed, size, cancelled, copying):
-                linked = False
-            done += size
-            if progress:
-                progress(done, total, linked)
+            expected = {dest for _, dest, _ in plan}
+            actual = {p.relative_to(partial) for p in partial.rglob('*') if p.is_file()}
+            if actual != expected or not all(_matches(source / src, partial / dest, size, cancelled)
+                                             for src, dest, size in plan):
+                raise OSError('Staged game does not match the selected dump')
+        except _Cancelled:
+            return False
+        if manifest != _manifest(source, install_plan(source)):
+            raise OSError('Game dump changed during installation')
+        if validate:
+            ok, message = validate(partial)
+            if not ok:
+                raise OSError(message)
         if cancelled():
             return False
-        expected = {dest for _, dest, _ in plan}
-        actual = {p.relative_to(partial) for p in partial.rglob('*') if p.is_file()}
-        if actual != expected or not all(_matches(source / src, partial / dest, size, cancelled)
-                                         for src, dest, size in plan):
-            raise OSError('Staged game does not match the selected dump')
-    except _Cancelled:
-        return False
-    if manifest != _manifest(source, install_plan(source)):
-        raise OSError('Game dump changed during installation')
-    if validate:
-        ok, message = validate(partial)
-        if not ok:
-            raise OSError(message)
-    if cancelled():
-        return False
-    _promote(partial, target)
-    return True
+        _promote(partial, target)
+        return True

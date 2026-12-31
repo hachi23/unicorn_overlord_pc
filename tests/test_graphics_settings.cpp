@@ -9,6 +9,7 @@
 #include "vw_graphics.h"
 #include "vw_settings.h"
 #include "../vwgpu.h"
+extern "C" int vwgpu_fast_forward_toggle(void);
 #ifndef _WIN32
 static int _putenv_s(const char* name, const char* value) {
     return value[0] ? setenv(name, value, 1) : unsetenv(name);
@@ -247,7 +248,7 @@ int main() {
     assert(!v.fast_forward_toggle);
     _putenv_s("VW_FAST_FORWARD_TOGGLE", "1");
     VwSettings::Load();
-    assert(v.fast_forward_toggle);
+    assert(v.fast_forward_toggle && vwgpu_fast_forward_toggle() == 1);
     _putenv_s("VW_FAST_FORWARD_TOGGLE", "");
     v.map_mouse_speed = 175;
     v.trigger_threshold = 60;
@@ -259,7 +260,12 @@ int main() {
     v.map_mouse_speed = 100;
     v.trigger_threshold = 12;
     VwSettings::Load();
-    assert(v.fast_forward_toggle && vwgpu_map_mouse_speed() == 175);
+    assert(!v.fast_forward_toggle && vwgpu_fast_forward_toggle() == 0 && vwgpu_map_mouse_speed() == 175);
+    v.fast_forward_toggle = true;
+    VwSettings::Save();
+    v.fast_forward_toggle = false;
+    VwSettings::Load();
+    assert(v.fast_forward_toggle && vwgpu_fast_forward_toggle() == 1 && vwgpu_map_mouse_speed() == 175);
     const auto saved_pad = vwgpu_pad_tuning();
     assert(saved_pad.left_zone == 19 && saved_pad.right_zone == 7);
     assert(saved_pad.left_curve == -45 && saved_pad.right_curve == 80 && saved_pad.trigger_threshold == 60);

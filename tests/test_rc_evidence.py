@@ -50,3 +50,15 @@ class Evidence(unittest.TestCase):
                 self.rows['C12'] = original
         (self.root / 'log').write_bytes(b'changed')
         self.assertFalse(self.summary()['release_eligible'])
+
+    def test_rejects_escaped_symlink_and_hashes_without_file_digest(self):
+        with tempfile.TemporaryDirectory() as other:
+            outside = Path(other) / 'outside.log'
+            outside.write_bytes(b'proof')
+            (self.root / 'link').symlink_to(outside)
+            self.rows['C12'] = dict(status='PASS', git_sha='a'*40, clean_tree=True,
+                                    artifacts={'link': hashlib.sha256(b'proof').hexdigest()})
+            result = self.summary()
+            self.assertEqual(result['checks']['C12']['status'], 'FAIL')
+            self.assertFalse(result['release_eligible'])
+        self.assertEqual(rc._sha256(self.root / 'log'), hashlib.sha256(b'proof').hexdigest())

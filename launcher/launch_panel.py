@@ -626,22 +626,24 @@ class Panel:
         if not path:
             return
         info = save_exchange.inspect_snapshot(path)
+        expected_digest = save_exchange.manifest_digest(info)
         title = 'Import snapshot'
         if not messagebox.askyesno(title, f"{info['device']} · {info['timestamp']} · {len(info['slots'])} slots\n\n"
                                    "Replace all desktop saves and shared progress with this snapshot?",
                                    default=messagebox.NO, parent=self.window):
             return
         try:
-            save_exchange.import_snapshot(self.user, path, overwrite=False)
+            save_exchange.import_snapshot(self.user, path, overwrite=False, expected_digest=expected_digest)
         except save_exchange.ConflictError:
             if not messagebox.askyesno(title, 'Local saves have diverged. Overwrite all local saves anyway?',
                                        default=messagebox.NO, icon='warning', parent=self.window):
                 return
-            save_exchange.import_snapshot(self.user, path, overwrite=True)
+            save_exchange.import_snapshot(self.user, path, overwrite=True, expected_digest=expected_digest)
         self.message = 'Snapshot imported.'
 
     def save_action(self):
         from tkinter import filedialog, messagebox
+        import save_exchange
         import save_transaction
         import save_backup
         import save_library as library
@@ -649,6 +651,7 @@ class Panel:
         import zipfile
 
         try:
+            save_exchange.recover(self.user)
             save_transaction.recover(self.user)
         except save_transaction.RecoveryError as exc:
             self.confirming = False

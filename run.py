@@ -246,7 +246,7 @@ def launch(before_safe=None):
     if getattr(sys, 'frozen', False):
         from portable_paths import program_root
         beside = program_root(Path(sys.executable).resolve().parent, os.environ.get('APPIMAGE'))
-        for key in ('VW_GAME_DIR', 'VW_DATA_DIR'):
+        for key in ('VW_GAME_DIR', 'VW_DATA_DIR', 'VW_USER_DIR'):
             if os.environ.get(key) and not Path(os.environ[key]).is_absolute():
                 os.environ[key] = str((beside / os.environ[key]).resolve())
     # Relative paths (VW_GAME_DIR, VW_DATA_DIR) are from the port.
@@ -430,11 +430,19 @@ def launch(before_safe=None):
         user_dir = Path(env.get('VW_USER_DIR', data / 'user')).resolve()
         user_dir.mkdir(parents=True, exist_ok=True)
         env.setdefault('VW_GPU_USER_DIR', str(user_dir))
+        import save_exchange
+        import save_transaction
+        try:
+            save_exchange.recover(user_dir)
+            save_transaction.recover(user_dir)
+        except save_transaction.RecoveryError as error:
+            LOG.write(f'Save recovery failed: {error}')
+            return 1
         from save_backup import backup
         try:
             if made := backup(user_dir):
                 LOG.write(f'Saves backed up to {made}')
-        except OSError as error:
+        except (OSError, ValueError) as error:
             LOG.write(f'Save backup failed, starting anyway: {error}')
         this = ['--run'] if getattr(sys, 'frozen', False) else [str(Path(__file__).resolve())]
         restart = [sys.executable, *this, '--after', str(os.getpid()), *args]

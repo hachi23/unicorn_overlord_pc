@@ -100,6 +100,13 @@ class MeasurementTests(unittest.TestCase):
                 self.assertEqual(game_residency(1, proc), dict(process_rss=4, vram=1, gtt=0))
                 (proc / '4/fdinfo/7').symlink_to('closed')
                 self.assertEqual(game_residency(1, proc), dict(process_rss=4, vram=1, gtt=0))
+                read_text = Path.read_text
+                def deny_fd7(self, *args, **kwargs):
+                    if self.name == '7':
+                        raise PermissionError('denied')
+                    return read_text(self, *args, **kwargs)
+                with patch.object(Path, 'read_text', deny_fd7):
+                    self.assertEqual(game_residency(1, proc), dict(process_rss=4))
                 (proc / '4/status').unlink()
                 self.assertEqual(game_residency(1, proc), dict(vram=1, gtt=0))
                 (proc / '4/status').write_text('VmRSS: 4096 kB')

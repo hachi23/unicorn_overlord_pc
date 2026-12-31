@@ -22,6 +22,8 @@ def _read_entry(archive, name, limit):
     info = archive.getinfo(name)
     if info.flag_bits & 1 or info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
         raise ValueError('Encrypted or unsupported save archive.')
+    if info.compress_type == zipfile.ZIP_STORED and info.compress_size != info.file_size:
+        raise ValueError('Mismatched stored save entry size.')
     if info.file_size > limit:
         raise ValueError('Oversized save entry.')
     with archive.open(info) as stream:

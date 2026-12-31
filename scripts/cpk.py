@@ -3,9 +3,11 @@
 """CRI CPK archives (Unicorn Overlord's Unicorn*.CPK): read the file table and write a merged
 archive. Files are copied as stored, CRILAYLA-compressed or not."""
 import argparse
+import os
 from pathlib import Path
 import struct
 import sys
+import tempfile
 
 # @UTF column types: struct format and size.
 TYPES = {0: 'B', 1: 'b', 2: 'H', 3: 'h', 4: 'I', 5: 'i', 6: 'Q', 7: 'q', 8: 'f'}
@@ -340,15 +342,28 @@ def write(out, files):
         'DpkItoc': 0}])
     head = chunk(header, b'CPK ')
     head += b'\0' * (ALIGN - 6 - len(head)) + b'(c)CRI'
-    with open(out, 'wb') as f:
-        f.write(head + table + b'\0' * (content - ALIGN - len(table)))
-        for name in names:
-            source, original = files[name]
-            size = source.files[original][1]
-            data = source.read(original)
-            if len(data) != size:
-                raise ValueError(f'{original} is cut short')
-            f.write(data + b'\0' * (-size % ALIGN))
+    for name in names:
+        source, original = files[name]
+        size = source.files[original][1]
+        if not 0 <= size <= MAX_ENTRY_BYTES:
+            raise ValueError('CPK entry too large')
+    out = Path(out)
+    fd, tmp_name = tempfile.mkstemp(prefix='.cpk-write-', dir=out.parent)
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(head + table + b'\0' * (content - ALIGN - len(table)))
+            for name in names:
+                source, original = files[name]
+                size = source.files[original][1]
+                data = source.read(original)
+                if len(data) != size:
+                    raise ValueError(f'{original} is cut short')
+                f.write(data + b'\0' * (-size % ALIGN))
+        os.replace(tmp, out)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def main():

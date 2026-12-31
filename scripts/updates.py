@@ -224,6 +224,31 @@ def _sync_directory(path):
             os.close(fd)
 
 
+def _has_commit_marker(directory):
+    marker = directory / 'COMMITTED'
+    return not _linked(marker) and marker.is_file() and marker.read_bytes() == b'confirmed'
+
+
+def _remove_committed(cleanup):
+    """Delete retired update contents while keeping COMMITTED until everything else is gone."""
+    if not cleanup.is_dir():
+        return False
+    entries = list(cleanup.iterdir())
+    if entries and not _has_commit_marker(cleanup):
+        return False
+    marker = cleanup / 'COMMITTED'
+    for entry in entries:
+        if entry == marker:
+            continue
+        if _linked(entry) or not entry.is_dir():
+            entry.unlink()
+        else:
+            shutil.rmtree(entry)
+    marker.unlink(missing_ok=True)
+    cleanup.rmdir()
+    return True
+
+
 def workspace_available(work, *, data=None):
     """A missing plan proves nothing. Only marked or retired work may be deleted."""
     cleanup = _cleanup_path(work)
@@ -233,16 +258,16 @@ def workspace_available(work, *, data=None):
         if data is not None and Path(data).resolve().is_relative_to(path.resolve()):
             return False
     try:
-        if os.path.lexists(cleanup):
-            shutil.rmtree(cleanup)
+        if os.path.lexists(cleanup) and not _remove_committed(cleanup):
+            return False
         if os.path.lexists(work):
-            marker = work / 'COMMITTED'
-            if _linked(marker) or not marker.is_file() or marker.read_bytes() != b'confirmed':
+            if not _has_commit_marker(work):
                 return False
             # Keep the completion evidence even if deletion stops halfway.
             work.rename(cleanup)
             _sync_directory(work.parent)
-            shutil.rmtree(cleanup)
+            if not _remove_committed(cleanup):
+                return False
     except OSError:
         return False
     return True

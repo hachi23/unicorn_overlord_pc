@@ -114,3 +114,10 @@ class SaveTransaction(unittest.TestCase):
         with self.assertRaises(tx.RecoveryError):
             tx.recover(self.user)
         self.assertEqual(note.read_bytes(), b'keep')
+
+    def test_concurrent_user_lock_blocks_recovery_and_commit(self):
+        with tx.user_lock(self.user):
+            with self.assertRaisesRegex(tx.RecoveryError, 'already in progress'):
+                tx.recover(self.user)
+            with self.assertRaisesRegex(tx.RecoveryError, 'already in progress'):
+                tx.commit(self.user, [(0, self.data)])

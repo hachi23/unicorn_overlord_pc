@@ -7,17 +7,39 @@ The caller supplies the candidate's full git SHA and clean-tree observation.
 Missing evidence blocks release. Artifact bytes are verified under artifact_root.
 """
 import hashlib
+import os
 from pathlib import Path
 import re
+import stat
 
 CAMPAIGN = tuple(f'C{i:02d}' for i in range(1, 13))
 HARDWARE = ('Linux AMD', 'Windows NVIDIA', 'Windows Intel', 'Steam Deck OLED', 'Android pre32')
 MANDATORY = CAMPAIGN + HARDWARE
 
 
+def _linked(path):
+    if path.is_symlink() or (hasattr(path, 'is_junction') and path.is_junction()):
+        return True
+    if os.name == 'nt':
+        try:
+            return bool(os.lstat(path).st_file_attributes & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0))
+        except OSError:
+            return False
+    return False
+
+
+def _sha256(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        while chunk := stream.read(1 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _verify(root, artifacts):
     if not isinstance(artifacts, dict) or not artifacts:
         return 'BLOCKED', 'Missing artifact hashes'
+    resolved_root = root.resolve()
     for name, expected in artifacts.items():
         if (not isinstance(name, str) or not name or '\\' in name or ':' in name
                 or any(part in ('', '.', '..') for part in name.split('/'))):
@@ -25,13 +47,14 @@ def _verify(root, artifacts):
         path = root
         for part in name.split('/'):
             path /= part
-            if path.is_symlink():
+            if _linked(path):
                 return 'FAIL', 'Linked artifact'
         try:
             if not path.is_file():
                 return 'BLOCKED', 'Missing artifact'
-            with path.open('rb') as stream:
-                digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+            if not path.resolve().is_relative_to(resolved_root):
+                return 'FAIL', 'Linked artifact'
+            digest = _sha256(path)
         except OSError:
             return 'BLOCKED', 'Unreadable artifact'
         if digest != expected:

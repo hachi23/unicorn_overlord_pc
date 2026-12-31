@@ -129,3 +129,51 @@ class Exchange(unittest.TestCase):
         (self.pc / self.progress).write_bytes(data)
         manifest = exchange.inspect_snapshot(self.export())
         self.assertEqual(manifest['global_progress_hash'], hashlib.sha256(b'p'*4096).hexdigest())
+
+    def test_interrupted_snapshot_import_recovers_previous_saves(self):
+        import shutil
+        work = self.pc / '.exchange-import-interrupted'
+        (work / 'previous' / '1/CUSA36381/SAVEDATA0').mkdir(parents=True)
+        (work / 'previous' / '1/CUSA36381/SAVEDATA0/UCSAVEFILE.DATA').write_bytes(b'preserved')
+        (work / exchange.TX_MARKER).write_bytes(exchange.TX_TOKEN)
+        shutil.rmtree(self.pc / 'savedata')
+        self.assertTrue(exchange.recover(self.pc))
+        self.assertEqual((self.pc / self.slot).read_bytes(), b'preserved')
+        self.assertFalse(work.exists())
+
+    def test_unmarked_exchange_import_dir_is_preserved(self):
+        work = self.pc / '.exchange-import-user'
+        (work / 'previous').mkdir(parents=True)
+        (work / 'previous' / 'note.txt').write_bytes(b'keep')
+        with self.assertRaises(exchange.save_transaction.RecoveryError):
+            exchange.recover(self.pc)
+        self.assertEqual((work / 'previous' / 'note.txt').read_bytes(), b'keep')
+
+    def test_expected_digest_rejects_swapped_snapshot(self):
+        info = exchange.inspect_snapshot(self.snapshot)
+        digest = exchange.manifest_digest(info)
+        (self.pc / self.slot).write_bytes(b'other')
+        other = self.export()
+        with self.assertRaisesRegex(ValueError, 'changed after inspection'):
+            exchange.import_snapshot(self.deck, other, overwrite=True, expected_digest=digest)
+
+    def test_rejects_case_variant_reserved_path_and_mixed_dir_case(self):
+        with self.assertRaises(ValueError):
+            exchange._name('1/.cusa36381-IMPORT/incoming/a')
+        with self.assertRaises(ValueError):
+            exchange._name('.EXCHANGE-IMPORT-abc/previous/a')
+        with self.assertRaises(ValueError):
+            exchange._validate([
+                dict(path='1/CUSA36381/a.bin', size=1, sha256='0' * 64),
+                dict(path='1/cusa36381/b.bin', size=1, sha256='0' * 64),
+            ])
+
+    def test_overwrite_backs_up_nonstandard_local_files(self):
+        extra = self.deck / 'savedata/1/OTHER/file.bin'
+        extra.parent.mkdir(parents=True)
+        extra.write_bytes(b'keepme')
+        exchange.import_snapshot(self.deck, self.snapshot, overwrite=True)
+        backups = exchange.save_backup.list_backups(self.deck)
+        self.assertTrue(backups)
+        saved = exchange.save_backup.backups_dir(self.deck) / backups[0] / '1/OTHER/file.bin'
+        self.assertEqual(saved.read_bytes(), b'keepme')

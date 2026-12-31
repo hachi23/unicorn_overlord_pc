@@ -51,6 +51,17 @@ MAX_ZIP_TOTAL_BYTES = 4 * 1024 ** 3
 MAX_ZIP_PATH_CHARS = 16 * 1024 ** 2
 
 
+def _is_link(path):
+    if path.is_symlink() or (hasattr(path, 'is_junction') and path.is_junction()):
+        return True
+    if os.name == 'nt':
+        try:
+            return bool(os.lstat(path).st_file_attributes & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0))
+        except OSError:
+            return False
+    return False
+
+
 def safe_extract_zip(zip_path, dest_dir):
     """Preflight sizes and portable path identities before creating any files."""
     root = Path(dest_dir).resolve()
@@ -61,6 +72,10 @@ def safe_extract_zip(zip_path, dest_dir):
         paths, explicit, targets = {}, set(), []
         path_budget = MAX_ZIP_PATH_CHARS
         for member in archive.infolist():
+            if member.flag_bits & 1 or member.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                raise ValueError('Encrypted or unsupported mod archive compression')
+            if member.compress_type == zipfile.ZIP_STORED and member.compress_size != member.file_size:
+                raise ValueError('Mismatched stored mod archive entry size')
             total += member.file_size
             if member.file_size > MAX_ZIP_ENTRY_BYTES or total > MAX_ZIP_TOTAL_BYTES:
                 raise ValueError('Mod archive exceeds extraction size limit')
@@ -82,7 +97,7 @@ def safe_extract_zip(zip_path, dest_dir):
                     raise ValueError('Mod archive exceeds path size limit')
                 key = unicodedata.normalize('NFC', spelling).casefold()
                 identity = (spelling, directory)
-                if target.is_symlink() or paths.setdefault(key, identity) != identity:
+                if _is_link(target) or paths.setdefault(key, identity) != identity:
                     raise ValueError(f'Conflicting archive path: {name}')
             if key in explicit:
                 raise ValueError(f'Duplicate archive path: {name}')

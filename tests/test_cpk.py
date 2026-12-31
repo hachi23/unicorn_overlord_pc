@@ -148,6 +148,16 @@ class AllocationBounds(unittest.TestCase):
         with self.assertRaises(ValueError):
             archive.read('test')
 
+    def test_write_preserves_existing_file_on_oversized_entry(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / 'existing.cpk'
+            out.write_bytes(b'original-cpk')
+            archive = object.__new__(cpk.Archive)
+            archive.files = {'huge': (0, cpk.MAX_ENTRY_BYTES + 1, cpk.MAX_ENTRY_BYTES + 1)}
+            with self.assertRaisesRegex(ValueError, 'too large'):
+                cpk.write(out, {'huge': (archive, 'huge')})
+            self.assertEqual(out.read_bytes(), b'original-cpk')
+
 
 if __name__ == '__main__':
     unittest.main()

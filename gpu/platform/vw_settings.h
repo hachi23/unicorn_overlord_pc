@@ -66,6 +66,8 @@ struct Values {
     std::atomic<int> trigger_threshold{12};
     std::atomic<int> map_mouse_speed{100};
     std::atomic<bool> fast_forward_toggle{false};
+    bool configured_fast_forward_toggle = false;
+    bool loaded_fast_forward_toggle = false;
     std::atomic<bool> vibration_enabled{true};
     std::atomic<int> menu_feedback{0};
     /// Offer True Zenoiran difficulty at the New Game prompt without a cleared save (#110).

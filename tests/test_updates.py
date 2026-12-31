@@ -88,6 +88,21 @@ class FilesTest(unittest.TestCase):
         self.assertFalse(updates.workspace_available(work))
         self.assertTrue((work / 'original').exists())
 
+    def test_unmarked_committed_dir_is_never_deleted(self):
+        work = self.root / '.update-old'
+        cleanup = self.root / '.update-old.committed'
+        cleanup.mkdir()
+        (cleanup / 'original').write_text('keep')
+        self.assertFalse(updates.workspace_available(work))
+        self.assertEqual((cleanup / 'original').read_text(), 'keep')
+
+    def test_empty_committed_dir_is_cleaned_up(self):
+        work = self.root / '.update-old'
+        cleanup = self.root / '.update-old.committed'
+        cleanup.mkdir()
+        self.assertTrue(updates.workspace_available(work))
+        self.assertFalse(cleanup.exists())
+
     def test_confirmed_cleanup_retries_after_partial_deletion(self):
         target, new = self.root / 'install', self.root / 'new'
         self.program(target, 'old')

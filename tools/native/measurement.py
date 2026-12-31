@@ -124,17 +124,26 @@ def game_residency(group, proc=None):
             except OSError:
                 pass
 
+            drm_incomplete = False
+
             def entries():
+                nonlocal drm_incomplete
                 try:
                     for path in (games[0] / 'fdinfo').iterdir():
                         try:
                             yield path.read_text(errors='replace')
-                        except OSError:
+                        except (FileNotFoundError, ProcessLookupError):
                             continue
+                        except OSError:
+                            drm_incomplete = True
+                            return
                 except OSError:
+                    drm_incomplete = True
                     return
 
-            data.update(resident_mib(entries()) or {})
+            drm = resident_mib(entries())
+            if drm and not drm_incomplete:
+                data.update(drm)
             return data or None
     except OSError:
         pass
