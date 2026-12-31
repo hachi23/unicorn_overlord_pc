@@ -63,4 +63,11 @@ int main() {
     assert(t.cap == 40);
     for (int sec = 230; sec <= 290; sec += 5) t.sample(0, sec);
     assert(t.apply(60) == 60);
+    // Missing thermal readings must still clamp an existing cap when refresh drops.
+    VwThermal::Limiter missing;
+    missing.sample(2, 0, 90);
+    assert(missing.cap == 45);
+    missing.sample(-1, 5, 60);
+    assert(missing.cap == 30);
+    assert(missing.last == -1);
 }

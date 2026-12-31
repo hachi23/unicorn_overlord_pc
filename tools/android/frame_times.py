@@ -158,10 +158,13 @@ def capture(seconds, samples=None, timing=None):
         raise SystemExit("No initial frame for UnicornActivity")
     last = previous[-1]
     times = []
+    span_ms = 0.0
+    first_interval = True
     start = time.monotonic()
     deadline = start + seconds
     next_sample = start + 5
     now = start
+    final_sampled = False
     while now < deadline:
         wake = min(deadline, next_tick(start, now, 0.5))
         time.sleep(max(0, wake - now))
@@ -171,17 +174,33 @@ def capture(seconds, samples=None, timing=None):
             if 'unfocused' in sample:
                 raise SystemExit("Game lost focus or focus unavailable during capture")
             samples.append(sample)
+            if now >= deadline:
+                final_sampled = True
             next_sample = next_tick(start, time.monotonic(), 5)
         current = presentation_times(history())
+        now = time.monotonic()
         if last not in current:
             raise SystemExit("Lost presentation history during capture")
         for stamp in current[current.index(last) + 1:]:
-            times.append((stamp - last) / 1e6)
+            delta = (stamp - last) / 1e6
+            if first_interval:
+                first_interval = False
+                if delta > max(0.0, (now - start) * 1000):
+                    # Discard stale pre-capture gap and start timing from this fresh frame.
+                    last = stamp
+                    continue
+            times.append(delta)
+            span_ms += delta
             last = stamp
+    if samples is not None and not final_sampled:
+        sample = device_stats()
+        if 'unfocused' in sample:
+            raise SystemExit("Game lost focus or focus unavailable during capture")
+        samples.append(sample)
         now = time.monotonic()
     if timing is not None:
         timing.update(requested_seconds=seconds, elapsed_seconds=now - start,
-                      frame_span_seconds=sum(times) / 1000)
+                      frame_span_seconds=span_ms / 1000)
     return times
 
 

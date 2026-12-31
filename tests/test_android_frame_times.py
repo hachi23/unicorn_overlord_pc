@@ -169,3 +169,39 @@ class CaptureTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "lost focus"):
             frame_times.main(self.args + ["--device-stats"])
         self.assertFalse(self.path.exists())
+
+    def test_stale_initial_timestamp_cannot_validate_incomplete_capture(self):
+        calls = 0
+
+        def stale_history(command):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return history(1)
+            return history(1, 21_000_000_001, 21_490_000_001)
+
+        self.shell.side_effect = stale_history
+        with self.assertRaisesRegex(SystemExit, "Incomplete capture"):
+            frame_times.main(["--report", str(self.path), "--seconds", "1"])
+        self.assertFalse(self.path.exists())
+
+    def test_slow_history_still_runs_final_focus_check(self):
+        stats_calls = 0
+        last = 1
+
+        def adb(command):
+            nonlocal stats_calls, last
+            if "thermalservice" in command:
+                stats_calls += 1
+                return "focused" if stats_calls == 1 else "unfocused"
+            self.clock.now += 0.6
+            stamp = 1 + int(self.clock.now * 1e9)
+            result = history(last, stamp)
+            last = stamp
+            return result
+
+        self.shell.side_effect = adb
+        with self.assertRaisesRegex(SystemExit, "lost focus"):
+            frame_times.main(["--report", str(self.path), "--seconds", "1", "--device-stats"])
+        self.assertEqual(stats_calls, 2)
+        self.assertFalse(self.path.exists())

@@ -11,6 +11,7 @@ permissions:
 
 jobs:
   host:
+    name: Pre32 host verification
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -21,6 +22,7 @@ jobs:
       - run: bash tools/android/check_host.sh
 
   android:
+    name: Pre32 ARM64 verification
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
