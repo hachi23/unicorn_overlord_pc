@@ -89,6 +89,18 @@ static void StartProfileWriter() {
 }
 #endif
 
+static std::atomic<void (*)(void)> shutdown_hook{nullptr};
+static std::atomic<bool> shutdown_ran{false};
+
+extern "C" void vwgpu_register_shutdown(void (*fn)(void)) {
+    shutdown_hook.store(fn, std::memory_order_release);
+}
+
+static void RunShutdownHookOnce() {
+    if (shutdown_ran.exchange(true, std::memory_order_acq_rel)) return;
+    if (auto fn = shutdown_hook.load(std::memory_order_acquire)) fn();
+}
+
 extern "C" int vwgpu_init(const VwGpuConfig* config) {
     using namespace Platform;
     VwSettings::Load();
@@ -113,6 +125,7 @@ extern "C" int vwgpu_init(const VwGpuConfig* config) {
         }
         std::printf("Window closed by user\n");
         std::fflush(stdout);
+        RunShutdownHookOnce();
         std::_Exit(0);
     }).detach();
     {

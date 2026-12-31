@@ -239,6 +239,7 @@ VKAPI_ATTR void VKAPI_CALL test_destroy_buffer(VkDevice dev, VkBuffer buffer, co
 /* These entry points belong to replay or initialization, outside these tests. */
 static uint32_t dropped_present_images;
 void vwgpu_presenter_drop_image(uint64_t vk_image) { (void)vk_image; ++dropped_present_images; }
+void vwgpu_register_shutdown(void (*fn)(void)) { (void)fn; }
 const uint32_t *vwgpu_blur_shader(uint32_t *bytes) {
     static const uint32_t dummy[] = {0x07230203};
     *bytes = sizeof(dummy);
@@ -1281,6 +1282,47 @@ static void test_draw_out_of_range_vertex(void) {
     assert(!vertex_inputs(&packet.draw, inputs) && !vertex_ring.used);
 }
 
+static int flight_timeout_fired;
+static void test_flight_timeout_cb(void *user) {
+    flight_timeout_fired += *(int *)user;
+}
+
+static void test_flight_recorder_and_warm_dedup(void) {
+    reset_state();
+    assert(WARM_HANDLES == 2048);
+    /* Flight recorder ring + first-timeout callback fires exactly once. */
+    flight_count = 0;
+    for (uint64_t f = 1; f <= 10; ++f) {
+        FlightEntry e = {.frame_id = f, .draws = (uint32_t)f * 10, .passes = 3, .batch_breaks = 2,
+                         .target_addr = 0x1000 + f, .target_w = 1920, .target_h = 1080,
+                         .last_vs = 0xaa, .last_ps = 0xbb};
+        flight_record(&e);
+    }
+    assert(flight_count == 10);
+    assert(flight_ring[9 % FLIGHT_FRAMES].frame_id == 10);
+    flight_timeout_fired = 0;
+    int inc = 1;
+    frame_number = 1;
+    fence_timeouts = 4;
+    const VwFenceContext ctx = {10, 8, 0, test_flight_timeout_cb, &inc};
+    assert(vw_wait_fence_context(device, &frames[0].fence, __FILE__, __LINE__, &ctx) == VK_SUCCESS);
+    assert(flight_timeout_fired == 1);
+    flight_dump_on_timeout(NULL);
+    frame_number = 0;
+
+    /* Render thread steals WARM_QUEUED ownership so warm-up worker skips it. */
+    const PipelineKey qk = {77, 88, 99, 15, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+    warmed[warmed_count].key = qk;
+    warmed[warmed_count].handle = VK_NULL_HANDLE;
+    warmed[warmed_count].state = WARM_QUEUED;
+    ++warmed_count;
+    assert(warmed_pipeline(qk) == VK_NULL_HANDLE);
+    assert(warmed[warmed_count - 1].state == WARM_FAILED);
+    /* Idempotent shutdown when no worker threads are running. */
+    native_render_shutdown();
+    native_render_shutdown();
+}
+
 int main(void) {
     test_fence_retry();
     test_target_resize_pressure();
@@ -1326,6 +1368,7 @@ int main(void) {
     test_nvidia_allocation_headroom_and_stale_rt_guard();
     test_upload_overflow_chunks_and_cooldown_reclaim();
     test_texture_soft_budget_and_thrash_guard();
+    test_flight_recorder_and_warm_dedup();
     puts("Native renderer memory tests passed");
     return 0;
 }

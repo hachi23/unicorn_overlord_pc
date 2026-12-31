@@ -403,7 +403,9 @@ public:
     struct Settings {
         u32 srgb_input;
         float sharpen;
+        u32 dither;
     };
+    static_assert(sizeof(Settings) == 12, "PresentPass::Settings must match present.frag push constants");
 
     void Create() {
         sampler = LinearSampler();
@@ -750,7 +752,8 @@ void DrawFrame(VkCommandBuffer cmd, VkImage image, u32 width, u32 height, Displa
     const bool downscaling = size.width > frame.width || size.height > frame.height;
     PresentPass::Settings settings{
         .srgb_input = format == DisplayFormat::Srgb10 ? 1u : 0u,
-        .sharpen = downscaling && rcas ? float(VwGraphics::ParseRcasStrength(s.rcas_strength)) / 100.0f : 0.0f};
+        .sharpen = downscaling && rcas ? float(VwGraphics::ParseRcasStrength(s.rcas_strength)) / 100.0f : 0.0f,
+        .dither = s.sdr_dither.load() ? 1u : 0u};
     if (settings.sharpen > 0.0f) s.rcas_applied = true;
     view = fsr.Render(cmd, view, size, {frame.width, frame.height}, fsr1, rcas,
                       VwGraphics::RcasAttenuation(s.rcas_strength));

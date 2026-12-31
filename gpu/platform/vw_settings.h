@@ -67,15 +67,25 @@ struct Values {
     std::atomic<int> map_mouse_speed{100};
     std::atomic<bool> fast_forward_toggle{false};
     bool configured_fast_forward_toggle = false;
-    bool loaded_fast_forward_toggle = false;
+    std::atomic<int> loaded_fast_forward_toggle{0};
     std::atomic<bool> vibration_enabled{true};
     std::atomic<int> menu_feedback{0};
+    /// Optional subtle triangular SDR dithering in the final present pass (default off).
+    std::atomic<bool> sdr_dither{false};
+    bool configured_sdr_dither = false;
+    std::atomic<int> loaded_sdr_dither{0};
     /// Offer True Zenoiran difficulty at the New Game prompt without a cleared save (#110).
     std::atomic<bool> unlock_true_zenoiran{false};
+    bool configured_unlock_true_zenoiran = false;
+    std::atomic<int> loaded_unlock_true_zenoiran{0}; // -1 once explicitly changed by user
     /// Battle Preview mode: 0 = Exact, 1 = Imperfect (5-run avg), 2 = Hidden (melisand.re, #128).
     std::atomic<int> battle_preview{0};
+    int configured_battle_preview = 0;
+    std::atomic<int> loaded_battle_preview{0}; // -1 once explicitly changed by user
     /// Freeze in-stage battle clock (port of melisand.re Battle Timer Freeze, #128).
     std::atomic<bool> battle_timer_freeze{false};
+    bool configured_battle_timer_freeze = false;
+    std::atomic<int> loaded_battle_timer_freeze{0}; // -1 once explicitly changed by user
     // Startup: run.py turns them into patches and environment variables; "Apply and restart".
     std::atomic<int> render_resolution{0};
     std::atomic<int> aspect_ratio{0};

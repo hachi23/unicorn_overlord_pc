@@ -196,6 +196,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.renderer = value == "shadps4" ? 1 : 0;
     } else if (key == "fps_limit") {
         v.fps_limit = VwGraphics::ParseFpsLimit(i);
+    } else if (key == "sdr_dither") {
+        v.sdr_dither = i != 0;
     } else if (key == "unlock_true_zenoiran") {
         v.unlock_true_zenoiran = i != 0;
     } else if (key == "imperfect_battle_preview" || key == "battle_preview") {
@@ -310,7 +312,19 @@ void Load() {
     };
     v.fast_forward_toggle = false;
     v.configured_fast_forward_toggle = false;
-    v.loaded_fast_forward_toggle = false;
+    v.loaded_fast_forward_toggle.store(0, std::memory_order_relaxed);
+    v.sdr_dither = false;
+    v.configured_sdr_dither = false;
+    v.loaded_sdr_dither.store(0, std::memory_order_relaxed);
+    v.unlock_true_zenoiran = false;
+    v.configured_unlock_true_zenoiran = false;
+    v.loaded_unlock_true_zenoiran.store(0, std::memory_order_relaxed);
+    v.battle_preview = 0;
+    v.configured_battle_preview = 0;
+    v.loaded_battle_preview.store(0, std::memory_order_relaxed);
+    v.battle_timer_freeze = false;
+    v.configured_battle_timer_freeze = false;
+    v.loaded_battle_timer_freeze.store(0, std::memory_order_relaxed);
     v.deck = enabled("VW_DECK");
     if (v.deck) {
         v.render_resolution = VwGraphics::ParseResolution("720p");
@@ -338,9 +352,14 @@ void Load() {
         std::printf("Settings: %s\n", Path());
     }
     v.configured_fast_forward_toggle = v.fast_forward_toggle.load();
+    v.configured_sdr_dither = v.sdr_dither.load();
+    v.configured_unlock_true_zenoiran = v.unlock_true_zenoiran.load();
+    v.configured_battle_preview = v.battle_preview.load();
+    v.configured_battle_timer_freeze = v.battle_timer_freeze.load();
     // Environment overrides (scripts, A/B tests).
     const std::pair<const char*, const char*> env_keys[] = {
         {"VW_FAST_FORWARD_TOGGLE", "fast_forward_toggle"},
+        {"VW_SDR_DITHER", "sdr_dither"},
         {"VW_FSR1", "fsr1"}, {"VW_ANIME4K", "anime4k"}, {"VW_RCAS", "rcas"},
         {"VW_STICK_DEAD_ZONE", "stick_dead_zone"}, {"VW_VSYNC", "vsync"},
         {"VW_ASPECT_RATIO", "aspect_ratio"},
@@ -354,7 +373,11 @@ void Load() {
             Set(v, key, value);
         }
     }
-    v.loaded_fast_forward_toggle = v.fast_forward_toggle.load();
+    v.loaded_fast_forward_toggle.store(int(v.fast_forward_toggle.load()), std::memory_order_relaxed);
+    v.loaded_sdr_dither.store(int(v.sdr_dither.load()), std::memory_order_relaxed);
+    v.loaded_unlock_true_zenoiran.store(int(v.unlock_true_zenoiran.load()), std::memory_order_relaxed);
+    v.loaded_battle_preview.store(v.battle_preview.load(), std::memory_order_relaxed);
+    v.loaded_battle_timer_freeze.store(int(v.battle_timer_freeze.load()), std::memory_order_relaxed);
     SyncTrueZenoiran();
     SyncBattlePreview();
     SyncBattleTimer();
@@ -383,7 +406,7 @@ bool GraphicsNeedRestart() {
 void Save() {
     static std::mutex save_mutex; // the overlay and the game's Options screen both save
     std::scoped_lock save_lock{save_mutex};
-    const auto& v = Get();
+    auto& v = Get();
     const std::string temp = std::string(Path()) + ".tmp";
     FILE* file = std::fopen(temp.c_str(), "w");
     if (!file) {
@@ -426,18 +449,36 @@ void Save() {
                      .data(),
                  int(v.restart_unconfirmed.load()), v.stick_dead_zone.load());
     std::fprintf(file, "vibration_enabled=%d\nmenu_feedback=%d\n", int(v.vibration_enabled.load()), v.menu_feedback.load());
-    const bool save_ff = v.fast_forward_toggle.load() == v.loaded_fast_forward_toggle
-        ? v.configured_fast_forward_toggle : v.fast_forward_toggle.load();
+    const bool cur_ff = v.fast_forward_toggle.load(std::memory_order_relaxed);
+    const int loaded_ff = v.loaded_fast_forward_toggle.load(std::memory_order_relaxed);
+    const bool save_ff = int(cur_ff) == loaded_ff ? v.configured_fast_forward_toggle : cur_ff;
+    if (loaded_ff >= 0 && int(cur_ff) != loaded_ff)
+        v.loaded_fast_forward_toggle.store(-1, std::memory_order_relaxed);
     std::fprintf(file, "fast_forward_toggle=%d\n", int(save_ff));
     std::fprintf(file, "map_mouse_speed=%d\n", v.map_mouse_speed.load());
     std::fprintf(file, "right_stick_dead_zone=%d\nleft_stick_curve=%d\nright_stick_curve=%d\ntrigger_threshold=%d\n",
                  v.right_stick_dead_zone.load(), v.left_stick_curve.load(), v.right_stick_curve.load(),
                  v.trigger_threshold.load());
-    std::fprintf(file, "renderer=%s\nunlock_true_zenoiran=%d\nbattle_preview=%d\nbattle_timer_freeze=%d\n",
+    const bool cur_dither = v.sdr_dither.load(std::memory_order_relaxed);
+    const int loaded_dither = v.loaded_sdr_dither.load(std::memory_order_relaxed);
+    const bool save_dither = int(cur_dither) == loaded_dither ? v.configured_sdr_dither : cur_dither;
+    if (loaded_dither >= 0 && int(cur_dither) != loaded_dither)
+        v.loaded_sdr_dither.store(-1, std::memory_order_relaxed);
+    const bool cur_tz = v.unlock_true_zenoiran.load(std::memory_order_relaxed);
+    const bool save_tz = int(cur_tz) == v.loaded_unlock_true_zenoiran.load(std::memory_order_relaxed)
+        ? v.configured_unlock_true_zenoiran : cur_tz;
+    const int cur_bp = v.battle_preview.load(std::memory_order_relaxed);
+    const int save_bp = cur_bp == v.loaded_battle_preview.load(std::memory_order_relaxed)
+        ? v.configured_battle_preview : cur_bp;
+    const bool cur_bt = v.battle_timer_freeze.load(std::memory_order_relaxed);
+    const bool save_bt = int(cur_bt) == v.loaded_battle_timer_freeze.load(std::memory_order_relaxed)
+        ? v.configured_battle_timer_freeze : cur_bt;
+    std::fprintf(file, "renderer=%s\nsdr_dither=%d\nunlock_true_zenoiran=%d\nbattle_preview=%d\nbattle_timer_freeze=%d\n",
                  v.renderer.load() == 1 ? "shadps4" : "native",
-                 int(v.unlock_true_zenoiran.load()),
-                 v.battle_preview.load(),
-                 int(v.battle_timer_freeze.load()));
+                 int(save_dither),
+                 int(save_tz),
+                 save_bp,
+                 int(save_bt));
     SyncTrueZenoiran();
     SyncBattlePreview();
     SyncBattleTimer();
@@ -553,21 +594,35 @@ static std::atomic<uint32_t*> battle_timer_slot{nullptr};
 
 namespace VwSettings {
 void SyncTrueZenoiran() {
+    auto& v = Get();
+    const int cur = int(v.unlock_true_zenoiran.load(std::memory_order_relaxed));
+    const int loaded = v.loaded_unlock_true_zenoiran.load(std::memory_order_relaxed);
+    if (loaded >= 0 && cur != loaded)
+        v.loaded_unlock_true_zenoiran.store(-1, std::memory_order_relaxed);
     if (uint32_t* slot = true_zenoiran_slot.load(std::memory_order_acquire)) {
-        const uint32_t val = Get().unlock_true_zenoiran.load(std::memory_order_relaxed) ? 5u : 4u;
+        const uint32_t val = cur ? 5u : 4u;
         __atomic_store_n(slot, val, __ATOMIC_RELEASE);
     }
 }
 void SyncBattlePreview() {
+    auto& v = Get();
+    const int mode = v.battle_preview.load(std::memory_order_relaxed);
+    const int loaded = v.loaded_battle_preview.load(std::memory_order_relaxed);
+    if (loaded >= 0 && mode != loaded)
+        v.loaded_battle_preview.store(-1, std::memory_order_relaxed);
     if (uint32_t* slot = battle_preview_slot.load(std::memory_order_acquire)) {
-        const int mode = Get().battle_preview.load(std::memory_order_relaxed);
         const uint32_t val = (mode >= 0 && mode <= 2) ? uint32_t(mode) : 0u;
         __atomic_store_n(slot, val, __ATOMIC_RELEASE);
     }
 }
 void SyncBattleTimer() {
+    auto& v = Get();
+    const int cur = int(v.battle_timer_freeze.load(std::memory_order_relaxed));
+    const int loaded = v.loaded_battle_timer_freeze.load(std::memory_order_relaxed);
+    if (loaded >= 0 && cur != loaded)
+        v.loaded_battle_timer_freeze.store(-1, std::memory_order_relaxed);
     if (uint32_t* slot = battle_timer_slot.load(std::memory_order_acquire)) {
-        const uint32_t val = Get().battle_timer_freeze.load(std::memory_order_relaxed) ? 1u : 0u;
+        const uint32_t val = cur ? 1u : 0u;
         __atomic_store_n(slot, val, __ATOMIC_RELEASE);
     }
 }

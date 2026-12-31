@@ -12,7 +12,15 @@ layout(set = 0, binding = 0) uniform sampler2D source;
 layout(push_constant) uniform Settings {
     uint srgb_input;
     float sharpen;   // 0 off .. 1 strongest
+    uint dither;     // 0 off, 1 subtle triangular SDR dither
 } settings;
+
+float screen_hash(uvec2 p, uint seed) {
+    uint h = p.x * 374761393u + p.y * 668265263u + seed * 1442695041u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    h ^= h >> 16;
+    return float(h & 0x00ffffffu) * (1.0 / 16777216.0);
+}
 
 vec3 encode(vec3 c) {
     return mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, lessThan(c, vec3(0.0031308)));
@@ -61,5 +69,12 @@ void main() {
     } else {
         c = tap(uv);
     }
-    color = vec4(encode(max(c.rgb, 0.0)), 1.0);
+    vec3 rgb = encode(max(c.rgb, 0.0));
+    if (settings.dither != 0u) {
+        const uvec2 px = uvec2(gl_FragCoord.xy);
+        const float u1 = screen_hash(px, 1u);
+        const float u2 = screen_hash(px, 2u);
+        rgb = clamp(rgb + vec3((u1 - u2) / 255.0), 0.0, 1.0);
+    }
+    color = vec4(rgb, 1.0);
 }

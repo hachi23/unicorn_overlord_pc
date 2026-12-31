@@ -99,6 +99,8 @@ int native_present_image(uint64_t address, void **image, uint32_t *width, uint32
 /* Destroys any cached VkImageViews the presenter holds for a native present image before the
  * native renderer destroys that VkImage (e.g. on display resolution change). */
 void vwgpu_presenter_drop_image(uint64_t vk_image);
+/* Registers a once-only normal-exit shutdown hook (e.g. native_render_shutdown). */
+void vwgpu_register_shutdown(void (*fn)(void));
 #ifdef __cplusplus
 }
 #endif

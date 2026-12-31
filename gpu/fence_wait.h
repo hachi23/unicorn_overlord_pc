@@ -10,6 +10,8 @@
 typedef struct {
     uint64_t submitted, completed;
     int slot;
+    void (*on_first_timeout)(void *user);
+    void *user;
 } VwFenceContext;
 
 static inline VkResult vw_wait_fence_context(VkDevice device, const VkFence *fence, const char *file,
@@ -23,14 +25,17 @@ static inline VkResult vw_wait_fence_context(VkDevice device, const VkFence *fen
         ++timeouts;
         if (timeouts != 1 && timeouts != 3 && timeouts != 6 && timeouts != 12) continue;
         const char *status = timeouts == 12 ? "retrying silently" : "retrying";
-        if (context)
+        if (context) {
             fprintf(stderr, "GPU: vkWaitForFences timed out (at least %us) at %s:%d, "
                     "submitted=%llu completed=%llu slot=%d, %s\n", timeouts * 5, file, line,
                     (unsigned long long)context->submitted, (unsigned long long)context->completed,
                     context->slot, status);
-        else
+            if (timeouts == 1 && context->on_first_timeout)
+                context->on_first_timeout(context->user);
+        } else {
             fprintf(stderr, "GPU: vkWaitForFences timed out (at least %us) at %s:%d, %s\n",
                     timeouts * 5, file, line, status);
+        }
     }
 }
 

@@ -266,6 +266,32 @@ int main() {
     v.fast_forward_toggle = false;
     VwSettings::Load();
     assert(v.fast_forward_toggle && vwgpu_fast_forward_toggle() == 1 && vwgpu_map_mouse_speed() == 175);
+    // Env overrides for sdr_dither and gameplay hooks must not overwrite saved vw.ini.
+    _putenv_s("VW_SDR_DITHER", "1");
+    _putenv_s("VW_UNLOCK_TRUE_ZENOIRAN", "1");
+    _putenv_s("VW_BATTLE_PREVIEW", "2");
+    _putenv_s("VW_BATTLE_TIMER_FREEZE", "1");
+    VwSettings::Load();
+    assert(v.sdr_dither && v.unlock_true_zenoiran && v.battle_preview == 2 && v.battle_timer_freeze);
+    _putenv_s("VW_SDR_DITHER", "");
+    _putenv_s("VW_UNLOCK_TRUE_ZENOIRAN", "");
+    _putenv_s("VW_BATTLE_PREVIEW", "");
+    _putenv_s("VW_BATTLE_TIMER_FREEZE", "");
+    VwSettings::Save();
+    VwSettings::Load();
+    assert(!v.sdr_dither && !v.unlock_true_zenoiran && v.battle_preview == 0 && !v.battle_timer_freeze);
+    // Explicit battle_timer_freeze toggle away and back under env override must persist.
+    _putenv_s("VW_BATTLE_TIMER_FREEZE", "1");
+    VwSettings::Load();
+    v.battle_timer_freeze = false;
+    VwSettings::SyncBattleTimer();
+    VwSettings::Save();
+    _putenv_s("VW_BATTLE_TIMER_FREEZE", "");
+    v.battle_timer_freeze = true;
+    VwSettings::Save();
+    v.battle_timer_freeze = false;
+    VwSettings::Load();
+    assert(v.battle_timer_freeze);
     const auto saved_pad = vwgpu_pad_tuning();
     assert(saved_pad.left_zone == 19 && saved_pad.right_zone == 7);
     assert(saved_pad.left_curve == -45 && saved_pad.right_curve == 80 && saved_pad.trigger_threshold == 60);

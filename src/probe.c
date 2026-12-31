@@ -1278,6 +1278,7 @@ static void apply_patches(const char *path, Segment *segments, uint64_t ns, cons
  * ended the process (exit 23) instead of restarting. */
 /* Ends this process and starts the command in the environment variable `name` (set by run.py). */
 void runtime_restart_with(const char *name) {
+    native_render_shutdown();
     fflush(NULL);
     forget_render_scale_env();
 #ifdef _WIN32
@@ -1577,9 +1578,10 @@ int main(int argc, char **argv) {
         protect(stubs, stub_bytes, 5);
     }
     install_unicorn_text_language(app0);
-    if (gpu_enabled) install_unicorn_true_zenoiran(app0, size);
-    if (gpu_enabled) install_unicorn_battle_preview(app0, size);
-    if (gpu_enabled) install_unicorn_battle_timer(app0, size);
+    const int safe_runtime = getenv("VW_SAFE_RUNTIME") && strcmp(getenv("VW_SAFE_RUNTIME"), "1") == 0;
+    if (gpu_enabled && !safe_runtime) install_unicorn_true_zenoiran(app0, size);
+    if (gpu_enabled && !safe_runtime) install_unicorn_battle_preview(app0, size);
+    if (gpu_enabled && !safe_runtime) install_unicorn_battle_timer(app0, size);
     re_watch_start(image);
     if (unicorn_known_build(app0)) install_unicorn_mouse(image, size);
 #ifdef _WIN32

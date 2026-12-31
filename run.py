@@ -315,7 +315,10 @@ def launch(before_safe=None):
     game = Path(env['VW_GAME_DIR'])
     if not (game / 'eboot.bin').is_file():
         fail(f'No eboot.bin in {game} (set VW_GAME_DIR).')
+    import build_profiles
     from patches import eboot_supported
+    support['build'] = build_profiles.identify_build(game)
+    diagnostics.write_summary(LOG.path, support)
     if eboot_supported(game) is False and not env.get('VW_ALLOW_OTHER_EBOOT'):
         fail('eboot.bin is another build than the supported one (another region or update package), '
              'so the port cannot run it. It needs CUSA36381 v01.04 or the Hong Kong 1.05 '
@@ -418,6 +421,12 @@ def launch(before_safe=None):
             derived.append('VW_VBLANK_HZ')
         settings = graphics_options.read_ini(env['VW_CONFIG'])
         apply_audio_settings(env, settings, derived)
+        if safe:
+            for key, value in (('VW_SAFE_RUNTIME', '1'), ('VW_UNLOCK_TRUE_ZENOIRAN', '0'),
+                               ('VW_BATTLE_PREVIEW', '0'), ('VW_BATTLE_TIMER_FREEZE', '0'),
+                               ('VW_FAST_FORWARD_TOGGLE', '0'), ('VW_SDR_DITHER', '0')):
+                env[key] = value
+                derived.append(key)
         env['VW_DERIVED'] = ','.join(derived)
         support['launch_options'] = {key: env[key] for key in diagnostics.LAUNCH_KEYS if key in env}
         support['settings'] = {key: value for key, value in settings.items()

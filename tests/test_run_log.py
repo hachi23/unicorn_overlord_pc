@@ -36,6 +36,10 @@ class RunLogTest(unittest.TestCase):
                 self.assertNotIn('VW_VARIABLE_FPS', child)
                 self.assertIn('--choose-game --after', child['VW_CHOOSE_GAME_COMMAND'])
                 self.assertEqual(child['VW_MODS_ENABLED'], '0')
+                self.assertEqual(child['VW_SAFE_RUNTIME'], '1')
+                for key in ('VW_UNLOCK_TRUE_ZENOIRAN', 'VW_BATTLE_PREVIEW', 'VW_BATTLE_TIMER_FREEZE',
+                            'VW_FAST_FORWARD_TOGGLE', 'VW_SDR_DITHER'):
+                    self.assertEqual(child[key], '0')
                 graphics_options.restore_safe_launch(child)
                 self.assertEqual(child, normal)
                 return 0

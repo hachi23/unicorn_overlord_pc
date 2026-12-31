@@ -82,6 +82,7 @@ typedef struct NativeList {
 /* A frame's lists, oldest first; the renderer owns them and frees them with native_list_free. */
 void native_render_frame(NativeList *lists);
 int native_render_init(void);
+void native_render_shutdown(void);
 /* The CPU reads a render target the native renderer drew (the game detiles it
  * itself, e.g. for save thumbnails): copies columns left..right-1 of rows top..bottom-1 to out
  * (pitch pixels per row) in the target's byte order, as of the last replayed frame. Returns 0

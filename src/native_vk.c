@@ -140,8 +140,49 @@ static void vk_failed(VkResult result, const char *call, const char *file, int l
     abort();
 }
 static uint64_t submitted_frame, completed_frame;
+enum { FLIGHT_FRAMES = 8 };
+typedef struct {
+    uint64_t frame_id;
+    uint32_t draws, passes, batch_breaks;
+    uint64_t target_addr;
+    uint32_t target_w, target_h;
+    uint32_t last_vs, last_ps;
+} FlightEntry;
+static pthread_mutex_t flight_mutex = PTHREAD_MUTEX_INITIALIZER;
+static FlightEntry flight_ring[FLIGHT_FRAMES];
+static uint32_t flight_count;
+static FlightEntry current_flight;
+
+static void flight_record(const FlightEntry *entry) {
+    pthread_mutex_lock(&flight_mutex);
+    flight_ring[flight_count % FLIGHT_FRAMES] = *entry;
+    ++flight_count;
+    pthread_mutex_unlock(&flight_mutex);
+}
+
+static void flight_dump_on_timeout(void *unused) {
+    (void)unused;
+    FlightEntry copy[FLIGHT_FRAMES];
+    uint32_t count;
+    pthread_mutex_lock(&flight_mutex);
+    count = flight_count;
+    memcpy(copy, flight_ring, sizeof(copy));
+    pthread_mutex_unlock(&flight_mutex);
+    const uint32_t n = count < FLIGHT_FRAMES ? count : FLIGHT_FRAMES;
+    if (!n) return;
+    fprintf(stderr, "GPU flight recorder: last %u submitted frame(s):\n", n);
+    const uint32_t first = count - n;
+    for (uint32_t i = 0; i < n; ++i) {
+        const FlightEntry *e = &copy[(first + i) % FLIGHT_FRAMES];
+        fprintf(stderr, "  frame=%llu draws=%u passes=%u breaks=%u target=0x%llx (%ux%u) last_shaders=%08x/%08x\n",
+                (unsigned long long)e->frame_id, e->draws, e->passes, e->batch_breaks,
+                (unsigned long long)e->target_addr, e->target_w, e->target_h, e->last_vs, e->last_ps);
+    }
+    fflush(stderr);
+}
+
 static void wait_fence(VkDevice dev, const VkFence *fence, int slot, const char *file, int line) {
-    const VwFenceContext context = {submitted_frame, completed_frame, slot};
+    const VwFenceContext context = {submitted_frame, completed_frame, slot, flight_dump_on_timeout, NULL};
     const VkResult result = vw_wait_fence_context(dev, fence, file, line, &context);
     if (result != VK_SUCCESS) vk_failed(result, "vkWaitForFences", file, line);
 }
@@ -246,7 +287,8 @@ static void *pipeline_cache_read(FILE *f, const VkPhysicalDeviceProperties *gpu,
 static void pipeline_cache_open(const VkPhysicalDeviceProperties *gpu, int blur) {
     pipeline_cache_path(gpu, blur);
     const char *safe = getenv("VW_SAFE_MODE");
-    pipeline_safe_mode = safe && !strcmp(safe, "1");
+    const char *safe_rt = getenv("VW_SAFE_RUNTIME");
+    pipeline_safe_mode = (safe && !strcmp(safe, "1")) || (safe_rt && !strcmp(safe_rt, "1"));
     void *data = NULL;
     size_t bytes = 0;
     FILE *f = pipeline_safe_mode ? NULL : fopen(pipeline_path, "rb");
@@ -306,36 +348,149 @@ static void pipeline_cache_save(void) {
     }
     if (!saved) __atomic_store_n(&pipeline_cache_dirty, 1, __ATOMIC_RELAXED);
 }
+static pthread_mutex_t cache_save_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cache_save_cond = PTHREAD_COND_INITIALIZER;
+static pthread_t cache_save_thread;
+static int cache_save_running, cache_save_stop_flag;
+static uint64_t cache_save_requested, cache_save_completed;
+
+static void *cache_save_worker(void *unused) {
+    (void)unused;
+    for (;;) {
+        uint64_t target;
+        pthread_mutex_lock(&cache_save_mutex);
+        while (!cache_save_stop_flag && cache_save_completed >= cache_save_requested)
+            pthread_cond_wait(&cache_save_cond, &cache_save_mutex);
+        if (cache_save_stop_flag && cache_save_completed >= cache_save_requested) {
+            pthread_mutex_unlock(&cache_save_mutex);
+            break;
+        }
+        target = cache_save_requested;
+        pthread_mutex_unlock(&cache_save_mutex);
+        pipeline_cache_save();
+        pthread_mutex_lock(&cache_save_mutex);
+        cache_save_completed = target;
+        pthread_mutex_unlock(&cache_save_mutex);
+    }
+    return NULL;
+}
+
+static void cache_save_start(void) {
+    pthread_mutex_lock(&cache_save_mutex);
+    if (!cache_save_running && !pipeline_safe_mode) {
+        cache_save_stop_flag = 0;
+        cache_save_requested = cache_save_completed = 0;
+        if (pthread_create(&cache_save_thread, NULL, cache_save_worker, NULL) == 0)
+            cache_save_running = 1;
+    }
+    pthread_mutex_unlock(&cache_save_mutex);
+}
+
+static void cache_save_request(void) {
+    if (pipeline_safe_mode) return;
+    pthread_mutex_lock(&cache_save_mutex);
+    if (cache_save_running) {
+        ++cache_save_requested;
+        pthread_cond_signal(&cache_save_cond);
+        pthread_mutex_unlock(&cache_save_mutex);
+        return;
+    }
+    pthread_mutex_unlock(&cache_save_mutex);
+    pipeline_cache_save();
+}
+
+static void cache_save_stop(void) {
+    pthread_t to_join;
+    int join = 0;
+    pthread_mutex_lock(&cache_save_mutex);
+    if (cache_save_running) {
+        if (__atomic_load_n(&pipeline_cache_dirty, __ATOMIC_RELAXED) && !pipeline_safe_mode)
+            ++cache_save_requested;
+        cache_save_stop_flag = 1;
+        pthread_cond_signal(&cache_save_cond);
+        to_join = cache_save_thread;
+        cache_save_running = 0;
+        join = 1;
+    }
+    pthread_mutex_unlock(&cache_save_mutex);
+    if (join) pthread_join(to_join, NULL);
+}
 /* A pipeline by what it is made of (shader hashes, the game's blend word and write mask, the
  * Vulkan topology). Every one the renderer makes is appended to <shader dir>/pipelines.txt; at
  * start, those and the port's list (native_pipelines.h, from playthroughs) are compiled into the
  * driver cache on a thread while the logos run, so a scene's first draws do not stutter. */
 typedef struct { uint32_t vs, ps, blend, mask, topology; } PipelineKey;
+static int pipeline_key_eq(PipelineKey a, PipelineKey b) {
+    return a.vs == b.vs && a.ps == b.ps && a.blend == b.blend && a.mask == b.mask && a.topology == b.topology;
+}
 static void pipeline_key_seen(PipelineKey key);
-/* One warm-up writer publishes immutable handles. Only a first-use miss in
- * the regular pipeline map searches these entries. Cap live driver objects
- * even if a local pipelines.txt grows very large. */
-enum { WARM_HANDLES = 256 };
-static struct { PipelineKey key; VkPipeline handle; } warmed[WARM_HANDLES];
+/* Mutex/condvar-protected recipe registry shared by warm-up and render threads.
+ * Single compilation owner per recipe prevents duplicate compiles on first-use misses. */
+enum { WARM_HANDLES = 2048 };
+enum { WARM_EMPTY = 0, WARM_QUEUED = 1, WARM_COMPILING = 2, WARM_READY = 3, WARM_FAILED = 4 };
+static pthread_mutex_t warm_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t warm_cond = PTHREAD_COND_INITIALIZER;
+static pthread_t warm_thread;
+static int warm_thread_running, warm_stop_flag;
+static struct { PipelineKey key; VkPipeline handle; int state; uint32_t waiters; } warmed[WARM_HANDLES];
 static uint32_t warmed_count;
+
+static int warm_find_locked(PipelineKey key) {
+    for (uint32_t i = 0; i < warmed_count; ++i)
+        if (pipeline_key_eq(warmed[i].key, key)) return (int)i;
+    return -1;
+}
+
 static void publish_pipeline(PipelineKey key, VkPipeline handle) {
-    const uint32_t i = __atomic_load_n(&warmed_count, __ATOMIC_RELAXED);
-    if (i == WARM_HANDLES) {
-        vkDestroyPipeline(device, handle, NULL);
+    pthread_mutex_lock(&warm_mutex);
+    int idx = warm_find_locked(key);
+    if (idx >= 0) {
+        if (warmed[idx].state == WARM_READY && warmed[idx].handle && warmed[idx].handle != handle) {
+            pthread_mutex_unlock(&warm_mutex);
+            vkDestroyPipeline(device, handle, NULL);
+            return;
+        }
+        warmed[idx].handle = handle;
+        warmed[idx].state = handle ? WARM_READY : WARM_FAILED;
+        pthread_cond_broadcast(&warm_cond);
+        pthread_mutex_unlock(&warm_mutex);
         return;
     }
-    warmed[i].key = key;
-    warmed[i].handle = handle;
-    __atomic_store_n(&warmed_count, i + 1, __ATOMIC_RELEASE);
-}
-static VkPipeline warmed_pipeline(PipelineKey key) {
-    const uint32_t count = __atomic_load_n(&warmed_count, __ATOMIC_ACQUIRE);
-    for (uint32_t i = 0; i < count; ++i) {
-        const PipelineKey k = warmed[i].key;
-        if (k.vs == key.vs && k.ps == key.ps && k.blend == key.blend && k.mask == key.mask && k.topology == key.topology)
-            return warmed[i].handle;
+    if (warmed_count == WARM_HANDLES) {
+        pthread_mutex_unlock(&warm_mutex);
+        if (handle) vkDestroyPipeline(device, handle, NULL);
+        return;
     }
-    return VK_NULL_HANDLE;
+    warmed[warmed_count].key = key;
+    warmed[warmed_count].handle = handle;
+    warmed[warmed_count].state = handle ? WARM_READY : WARM_FAILED;
+    ++warmed_count;
+    pthread_cond_broadcast(&warm_cond);
+    pthread_mutex_unlock(&warm_mutex);
+}
+
+static VkPipeline warmed_pipeline(PipelineKey key) {
+    pthread_mutex_lock(&warm_mutex);
+    int idx = warm_find_locked(key);
+    if (idx < 0) {
+        pthread_mutex_unlock(&warm_mutex);
+        return VK_NULL_HANDLE;
+    }
+    if (warmed[idx].state == WARM_QUEUED) {
+        /* Render thread steals ownership so warm-up worker skips it. */
+        warmed[idx].state = WARM_FAILED;
+        pthread_mutex_unlock(&warm_mutex);
+        return VK_NULL_HANDLE;
+    }
+    if (warmed[idx].state == WARM_COMPILING) {
+        ++warmed[idx].waiters;
+        while (warmed[idx].state == WARM_COMPILING)
+            pthread_cond_wait(&warm_cond, &warm_mutex);
+        --warmed[idx].waiters;
+    }
+    VkPipeline result = warmed[idx].state == WARM_READY ? warmed[idx].handle : VK_NULL_HANDLE;
+    pthread_mutex_unlock(&warm_mutex);
+    return result;
 }
 static VkDescriptorPool bindless_pool;
 static VkDescriptorSet bindless_set;
@@ -733,13 +888,24 @@ static void finish_draw(void) {
     VkDrawIndexedIndirectCommand *commands = (VkDrawIndexedIndirectCommand *)frame->indirect.mapped;
     commands[batch_first + batch_count - 1] = pending_draw;
 }
-static void flush_draws(void) {
+enum { BB_INDEX = 0, BB_INDIRECT, BB_PASS_END, BB_PIPELINE, BB_VIEWPORT, BB_SCISSOR, BB_COUNT };
+static const char *const batch_break_names[BB_COUNT] = {
+    "index_buf", "indirect_limit", "pass_end", "pipeline", "viewport", "scissor"};
+static uint64_t batch_breaks[BB_COUNT], render_passes_total;
+static int render_stats_log = -1;
+
+static void flush_draws_reason(int reason) {
     if (!batch_count) return;
     finish_draw();
     indirect_draws += batch_count;
+    if (reason >= 0 && reason < BB_COUNT) ++batch_breaks[reason];
+    ++current_flight.batch_breaks;
     vkCmdDrawIndexedIndirect(cmd, frame->indirect.buffer, (VkDeviceSize)batch_first * sizeof(VkDrawIndexedIndirectCommand),
                              batch_count, sizeof(VkDrawIndexedIndirectCommand));
     batch_count = 0;
+}
+__attribute__((unused)) static void flush_draws(void) {
+    flush_draws_reason(-1);
 }
 static void enqueue_draw(uint32_t record, uint32_t index_count, const uint8_t *index_data,
                          uint32_t ib, uint32_t n, uint32_t prim) {
@@ -777,11 +943,11 @@ static void enqueue_draw(uint32_t record, uint32_t index_count, const uint8_t *i
 #undef RAW_IDX
     }
     if (emitted.index_buffer != draw_index_buffer) {
-        flush_draws();
+        flush_draws_reason(BB_INDEX);
         vkCmdBindIndexBuffer(cmd, draw_index_buffer, 0, VK_INDEX_TYPE_UINT32);
         emitted.index_buffer = draw_index_buffer;
     }
-    if (max_draw_indirect && batch_count >= max_draw_indirect) flush_draws();
+    if (max_draw_indirect && batch_count >= max_draw_indirect) flush_draws_reason(BB_INDIRECT);
     if (batch_count) finish_draw();
     else batch_first = record;
     pending_draw = (VkDrawIndexedIndirectCommand){index_count, 1, (uint32_t)(index_at / 4), 0, record};
@@ -792,7 +958,7 @@ static void enqueue_draw(uint32_t record, uint32_t index_count, const uint8_t *i
     ++batch_count;
 }
 static void end_rendering(void) {
-    flush_draws();
+    flush_draws_reason(BB_PASS_END);
     if (state.rendering) { vkCmdEndRendering(cmd); barrier(); }
     state.rendering = NULL;
 }
@@ -815,6 +981,11 @@ static void begin_rendering(Target *target, const VkClearColorValue *clear) {
         .colorAttachmentCount = 1, .pColorAttachments = &color};
     vkCmdBeginRendering(cmd, &info);
     state.rendering = target;
+    ++render_passes_total;
+    ++current_flight.passes;
+    current_flight.target_addr = target->address;
+    current_flight.target_w = target->width;
+    current_flight.target_h = target->height;
 }
 
 static Target *target_of(uint64_t address) {
@@ -1574,8 +1745,8 @@ static VkPipeline pipeline_create(int vs, int ps, VkPrimitiveTopology topology) 
     return p->pipeline;
 }
 /* A pipeline for the converted shaders with the game's blend state and write mask. Any thread. */
-static VkPipeline pipeline_build(VkShaderModule vs, VkShaderModule ps, uint32_t b, uint32_t mask,
-                                 VkPrimitiveTopology topology) {
+static VkResult pipeline_build_try(VkShaderModule vs, VkShaderModule ps, uint32_t b, uint32_t mask,
+                                   VkPrimitiveTopology topology, VkPipeline *out) {
     const VkPipelineShaderStageCreateInfo stages[2] = {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
          .module = vs, .pName = "main"},
@@ -1617,8 +1788,13 @@ static VkPipeline pipeline_build(VkShaderModule vs, VkShaderModule ps, uint32_t 
         .stageCount = 2, .pStages = stages, .pVertexInputState = &input, .pInputAssemblyState = &assembly,
         .pViewportState = &viewport, .pRasterizationState = &raster, .pMultisampleState = &multisample,
         .pDepthStencilState = &depth, .pColorBlendState = &blend, .pDynamicState = &dynamic, .layout = pipeline_layout};
-    VkPipeline pipeline;
-    CHECK(vkCreateGraphicsPipelines(device, pipeline_cache, 1, &info, NULL, &pipeline));
+    *out = VK_NULL_HANDLE;
+    return vkCreateGraphicsPipelines(device, pipeline_cache, 1, &info, NULL, out);
+}
+static VkPipeline pipeline_build(VkShaderModule vs, VkShaderModule ps, uint32_t b, uint32_t mask,
+                                 VkPrimitiveTopology topology) {
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    CHECK(pipeline_build_try(vs, ps, b, mask, topology, &pipeline));
     return pipeline;
 }
 
@@ -1658,7 +1834,19 @@ static void *pipeline_warm_thread(void *unused) {
     static VkShaderModule modules[MAX_PROGRAMS];
     uint32_t loaded = 0, built = 0;
     for (uint32_t i = 0; i < warm_count; ++i) {
+        if (__atomic_load_n(&warm_stop_flag, __ATOMIC_ACQUIRE)) break;
         const PipelineKey k = warm_keys[i];
+        int reg_idx = -1;
+        pthread_mutex_lock(&warm_mutex);
+        reg_idx = warm_find_locked(k);
+        if (reg_idx >= 0) {
+            if (warmed[reg_idx].state != WARM_QUEUED) {
+                pthread_mutex_unlock(&warm_mutex);
+                continue;
+            }
+            warmed[reg_idx].state = WARM_COMPILING;
+        }
+        pthread_mutex_unlock(&warm_mutex);
         VkShaderModule m[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
         const uint32_t want[2] = {k.vs, k.ps};
         for (int s = 0; s < 2; ++s) {
@@ -1669,14 +1857,39 @@ static void *pipeline_warm_thread(void *unused) {
                 modules[loaded++] = m[s];
             }
         }
-        if (!m[0] || !m[1]) continue;
-        VkPipeline handle = pipeline_build(m[0], m[1], k.blend, k.mask, (VkPrimitiveTopology)k.topology);
-        if (low_memory_mode) vkDestroyPipeline(device, handle, NULL);
-        else publish_pipeline(k, handle);
+        if (!m[0] || !m[1]) {
+            if (reg_idx >= 0) publish_pipeline(k, VK_NULL_HANDLE);
+            continue;
+        }
+        VkPipeline handle = VK_NULL_HANDLE;
+        const VkResult r = pipeline_build_try(m[0], m[1], k.blend, k.mask, (VkPrimitiveTopology)k.topology, &handle);
+        if (r == VK_ERROR_DEVICE_LOST) vk_failed(r, "vkCreateGraphicsPipelines", __FILE__, __LINE__);
+        if (r != VK_SUCCESS || !handle) {
+            if (reg_idx >= 0) publish_pipeline(k, VK_NULL_HANDLE);
+            continue;
+        }
+        if (low_memory_mode) {
+            int handoff = 0;
+            pthread_mutex_lock(&warm_mutex);
+            if (reg_idx >= 0 && warmed[reg_idx].waiters > 0) {
+                warmed[reg_idx].handle = handle;
+                warmed[reg_idx].state = WARM_READY;
+                pthread_cond_broadcast(&warm_cond);
+                handoff = 1;
+            }
+            pthread_mutex_unlock(&warm_mutex);
+            if (!handoff) {
+                vkDestroyPipeline(device, handle, NULL);
+                if (reg_idx >= 0) publish_pipeline(k, VK_NULL_HANDLE);
+            }
+        } else {
+            publish_pipeline(k, handle);
+        }
         ++built;
     }
     for (uint32_t j = 0; j < loaded; ++j) vkDestroyShaderModule(device, modules[j], NULL);
     free(warm_keys);
+    warm_keys = NULL;
     __atomic_store_n(&pipeline_cache_dirty, 1, __ATOMIC_RELAXED);
     printf("Native: %u pipelines compiled ahead in %.1f s\n", built, (double)(clock_ns() - start) / 1e9);
     return NULL;
@@ -1692,6 +1905,7 @@ static void pipeline_warm_start(void) {
     uint32_t capacity = shipped + 256;
     warm_keys = malloc(capacity * sizeof(*warm_keys));
     if (!warm_keys) return;
+    warm_count = 0;
     for (uint32_t i = 0; i < shipped; ++i) {
         const PipelineKey k = {native_known_pipelines[i][0], native_known_pipelines[i][1], native_known_pipelines[i][2],
                                native_known_pipelines[i][3], native_known_pipelines[i][4]};
@@ -1711,9 +1925,43 @@ static void pipeline_warm_start(void) {
         warm_keys[warm_count++] = k;
     }
     if (f) fclose(f);
-    pthread_t thread;
-    if (!warm_count || pthread_create(&thread, NULL, pipeline_warm_thread, NULL) != 0) { free(warm_keys); return; }
-    pthread_detach(thread);
+    if (!warm_count) { free(warm_keys); warm_keys = NULL; return; }
+    pthread_mutex_lock(&warm_mutex);
+    for (uint32_t i = 0; i < warm_count && warmed_count < WARM_HANDLES; ++i) {
+        if (warm_find_locked(warm_keys[i]) < 0) {
+            warmed[warmed_count].key = warm_keys[i];
+            warmed[warmed_count].handle = VK_NULL_HANDLE;
+            warmed[warmed_count].state = WARM_QUEUED;
+            ++warmed_count;
+        }
+    }
+    __atomic_store_n(&warm_stop_flag, 0, __ATOMIC_RELEASE);
+    if (pthread_create(&warm_thread, NULL, pipeline_warm_thread, NULL) == 0) {
+        warm_thread_running = 1;
+    } else {
+        free(warm_keys);
+        warm_keys = NULL;
+    }
+    pthread_mutex_unlock(&warm_mutex);
+}
+
+static pthread_mutex_t shutdown_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+void native_render_shutdown(void) {
+    pthread_mutex_lock(&shutdown_mutex);
+    pthread_t to_join;
+    int join_warm = 0;
+    pthread_mutex_lock(&warm_mutex);
+    if (warm_thread_running) {
+        __atomic_store_n(&warm_stop_flag, 1, __ATOMIC_RELEASE);
+        to_join = warm_thread;
+        warm_thread_running = 0;
+        join_warm = 1;
+    }
+    pthread_mutex_unlock(&warm_mutex);
+    if (join_warm) pthread_join(to_join, NULL);
+    cache_save_stop();
+    pthread_mutex_unlock(&shutdown_mutex);
 }
 /* A vertex stream's format as native_input decodes it: 1..4 that many 32-bit floats, 5 four
  * 8-bit unorm; 0 when not handled. */
@@ -1837,23 +2085,26 @@ static void draw(const uint8_t *payload) {
     const VkPipeline pipeline = pipeline_get(vs, ps, topology);
     begin_rendering(state.target, NULL);
     if (!emitted.valid || emitted.pipeline != pipeline) {
-        flush_draws();
+        flush_draws_reason(BB_PIPELINE);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
         emitted.pipeline = pipeline;
     }
     if (!emitted.valid || memcmp(&emitted.viewport, &viewport, sizeof(viewport))) {
-        flush_draws();
+        flush_draws_reason(BB_VIEWPORT);
         vkCmdSetViewport(cmd, 0, 1, &viewport);
         emitted.viewport = viewport;
     }
     if (!emitted.valid || memcmp(&emitted.scissor, &scissor, sizeof(scissor))) {
-        flush_draws();
+        flush_draws_reason(BB_SCISSOR);
         vkCmdSetScissor(cmd, 0, 1, &scissor);
         emitted.scissor = scissor;
     }
     emitted.valid = 1;
     enqueue_draw(record_index, index_count, index_data, ib, n, state.prim);
     ++drawn_draws;
+    ++current_flight.draws;
+    current_flight.last_vs = programs[vs].hash;
+    current_flight.last_ps = programs[ps].hash;
     if (WATCHED()) { ++watch_logged; printf("Native: watch frame %" PRIu64 " vs %08x ps %08x drawn, %u indices\n", frame_number, state.vs, state.ps, index_count); }
 }
 
@@ -2272,7 +2523,9 @@ static void timing_init(uint32_t family, float period) {
 
 static void render_frame(NativeList *lists) {
     ++frame_number;
-    if (__atomic_load_n(&pipeline_cache_dirty, __ATOMIC_RELAXED) && frame_number % 300 == 0) pipeline_cache_save();
+    if (__atomic_load_n(&pipeline_cache_dirty, __ATOMIC_RELAXED) && frame_number % 300 == 0) cache_save_request();
+    memset(&current_flight, 0, sizeof(current_flight));
+    current_flight.frame_id = frame_number;
     /* Wait until the GPU is done with this frame slot's previous use, then reuse it. */
     frame = &frames[frame_number % FRAMES];
     const uint64_t wait_start = clock_ns();
@@ -2338,6 +2591,7 @@ static void render_frame(NativeList *lists) {
     const uint64_t submit_start = phase_log ? clock_ns() : 0;
     queue_submit(&submit, frame->fence);
     submitted_frame = frame_number;
+    flight_record(&current_flight);
     const uint64_t publish_start = phase_log ? clock_ns() : 0;
     present_publish();
     const uint64_t submitted = clock_ns();
@@ -2420,6 +2674,19 @@ static void render_frame(NativeList *lists) {
         memset(skips, 0, sizeof(skips));
         fflush(stdout);
         if (frame_queries) printf("Native: %.0f indirect commands per frame after instancing\n", indirect_draws / 600.0);
+        if (render_stats_log < 0) {
+            const char *opt = getenv("VW_RENDER_STATS");
+            render_stats_log = opt && !strcmp(opt, "1");
+        }
+        if (render_stats_log) {
+            printf("Native stats: passes %.1f/f, indirect %.1f/f, breaks (", render_passes_total / 600.0, indirect_draws / 600.0);
+            for (int i = 0; i < BB_COUNT; ++i)
+                printf("%s%s %.1f", i ? ", " : "", batch_break_names[i], batch_breaks[i] / 600.0);
+            printf(")\n");
+            fflush(stdout);
+        }
+        render_passes_total = 0;
+        memset(batch_breaks, 0, sizeof(batch_breaks));
         drawn_draws = skipped_draws = indirect_draws = 0;
     }
     while (lists) { NativeList *next = lists->next; native_list_free(lists); lists = next; }
@@ -2529,7 +2796,11 @@ static int render_init(uint32_t family) {
     vkCmdClearColorImage(once_cmd, dummy_texture.image, VK_IMAGE_LAYOUT_GENERAL, &white, 1, &range);
     once_end();
     pipeline_cache_open(&properties, fast_blur);
-    if (!pipeline_safe_mode) pipeline_warm_start();
+    vwgpu_register_shutdown(native_render_shutdown);
+    if (!pipeline_safe_mode) {
+        cache_save_start();
+        pipeline_warm_start();
+    }
     printf("Native: renderer on %s (low_memory=%d, rings=%.1f MiB, tex_budget=%llu MiB)\n",
            properties.deviceName, low_memory_mode, (double)ring_bytes / (1 << 20),
            (unsigned long long)(texture_soft_budget >> 20));

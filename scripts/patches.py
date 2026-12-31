@@ -75,7 +75,10 @@ DMEM_RETAIL_MB=5056  # runtime_memory.c POOL_SIZE default
 
 def game_title_id(game):
     try:
-        from prepare import sfo
+        if __package__:
+            from .prepare import sfo
+        else:
+            from prepare import sfo
         return sfo((Path(game) / 'sce_sys/param.sfo').read_bytes()).get('TITLE_ID')
     except (OSError, ValueError, ImportError):
         return None
@@ -97,27 +100,29 @@ def eboot_matches(game, profile):
         return False
 
 
+if __package__:
+    from . import build_profiles
+else:
+    import build_profiles
+
 # sha256 of the eboot.bin builds the port's code hooks (render resolution, aspect ratio, button
 # icons, the Options rows) know (src/unicorn_build.h): v01.04 (the 1.04 update, also under the fan
 # English patch), the Hong Kong base game 01.00 master 1.05 (#33), and v01.04 as the retail update
-# ships it (#95). The first v01.04 file is a backport: 196 PSN web API import stubs (NpCppWebApi,
-# NpWebApi2, Http2), sceGnmGetGpuCoreClockFrequency and one sceSysmoduleLoadModule call return 0
-# without calling. The game code is the same byte for byte, so both use the v01.04 addresses.
-# Any other build is refused (issue #14).
-SUPPORTED_EBOOTS={'CUSA36381':('de8e4970ae6ab39278bd61cd7818d7844adf934e1909e1356476a28d239414c4',
-                               'fff894f5f889c19ba09b4af1cd7b8b403649a85540ff45137728218edc7c8eaf',
-                               '67c1d56190a242720fa73d5061f5c9f49bfea1763091305da1049c95f207db5e')}
+# ships it (#95). Authoritative registry lives in scripts/build_profiles.py.
+SUPPORTED_EBOOTS = build_profiles.SUPPORTED_EBOOTS
 
 
 def eboot_supported(game, *, gameplay=False):
     """True for the eboot.bin the PC features were made for, False for another build, None when
     the game has no known build or eboot.bin cannot be read."""
-    expected=SUPPORTED_EBOOTS.get(game_title_id(game))
+    title_id = game_title_id(game)
+    expected = SUPPORTED_EBOOTS.get(title_id)
     if not expected:
         return None
     if gameplay:
         # Exclude the HK executable even with a mismatched param.sfo.
-        expected = (expected[0], expected[2])
+        expected = tuple(p['sha256'] for p in build_profiles.PROFILES
+                         if p['title_id'] == title_id and p['capabilities']['gameplay_patches'])
     import hashlib
     try:
         return hashlib.sha256((Path(game)/'eboot.bin').read_bytes()).hexdigest() in expected
