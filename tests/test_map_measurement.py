@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
+import os
 import unittest
 from unittest.mock import Mock, patch
 
@@ -79,6 +80,7 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(resources(line)[0]['textures_mib'], 2)
         self.assertEqual(resources(line)[0]['peak_targets_mib'], 3)
 
+    @unittest.skipIf(os.name == 'nt', 'Linux /proc residency')
     def test_nested_launcher_residency_stays_inside_its_process_group(self):
         from tools.native.measurement import game_residency
         from pathlib import Path
