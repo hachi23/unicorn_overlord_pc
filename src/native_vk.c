@@ -389,6 +389,10 @@ static void cache_save_start(void) {
 static void cache_save_request(void) {
     if (pipeline_safe_mode) return;
     pthread_mutex_lock(&cache_save_mutex);
+    if (cache_save_stop_flag) {
+        pthread_mutex_unlock(&cache_save_mutex);
+        return;
+    }
     if (cache_save_running) {
         ++cache_save_requested;
         pthread_cond_signal(&cache_save_cond);

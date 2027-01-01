@@ -452,6 +452,224 @@ class PortableSettings(unittest.TestCase):
             vw_launcher.save_settings(self.data, {'game_dir': str(self.data / 'game')})
             self.assertEqual(self.written(), {'game_dir': str(self.data / 'game')})
 
+    def test_skip_launcher_setting_and_cli_override(self):
+        import launch_panel
+        self.data.mkdir(parents=True)
+        (self.data / 'vw.ini').write_text('skip_launcher=1\n', encoding='utf-8')
+        tk = mock.MagicMock()
+
+        def run_main(argv, panel_choice=True):
+            with mock.patch.dict(sys.modules, tkinter=tk), \
+                    mock.patch.dict(os.environ, {}, clear=False), \
+                    mock.patch.object(sys, 'argv', argv), \
+                    mock.patch.object(vw_launcher, 'tk_root'), \
+                    mock.patch.object(vw_launcher, 'end_leftover_game'), \
+                    mock.patch.object(vw_launcher, 'recover_saves'), \
+                    mock.patch.object(vw_launcher, 'check_game', return_value=(True, '')), \
+                    mock.patch.object(vw_launcher, 'load_settings',
+                                      return_value={'game_dir': str(self.program), 'english_mode': 1}), \
+                    mock.patch.object(launch_panel, 'show', return_value=panel_choice) as show, \
+                    mock.patch.object(vw_launcher, 'run_role', return_value=0) as run_role:
+                with self.assertRaises(SystemExit) as result:
+                    vw_launcher.main('unicorn')
+                return result.exception.code, show, run_role
+
+        code, show, run_role = run_main(['launcher', '--skip-update-check'])
+        self.assertEqual(code, 0)
+        show.assert_not_called()
+        run_role.assert_called_once()
+
+        code, show, run_role = run_main(['launcher', '--skip-update-check', '--launcher'])
+        self.assertEqual(code, 0)
+        show.assert_called_once()
+        run_role.assert_called_once()
+
+    def test_download_update_skips_network_errors_without_blocking_dialog(self):
+        import http.client
+        import time
+        import updates
+
+        release = {
+            'tag': 'v1.9.4',
+            'url': 'https://example.invalid/v1.9.4/Unicorn-Overlord-PC-windows.zip',
+            'sums_url': 'https://example.invalid/v1.9.4/SHA256SUMS',
+            'size': 1024,
+        }
+        for exc, expect_warning in [
+            (OSError('connection timed out'), False),
+            (http.client.IncompleteRead(b'part'), False),
+            (ValueError('the download does not match SHA256SUMS'), True),
+        ]:
+            with self.subTest(exc=type(exc).__name__):
+                tk = mock.MagicMock()
+                tk.TclError = RuntimeError
+                win = tk.Toplevel.return_value
+                destroyed = {'value': False}
+                scheduled = []
+
+                def destroy():
+                    destroyed['value'] = True
+
+                def wait_window():
+                    if destroyed['value']:
+                        raise tk.TclError('bad window path name')
+                    while not destroyed['value']:
+                        pending = list(scheduled)
+                        scheduled.clear()
+                        for fn in pending:
+                            fn()
+                        if not destroyed['value']:
+                            time.sleep(0.005)
+
+                win.destroy.side_effect = destroy
+                win.after.side_effect = lambda _ms, fn: scheduled.append(fn)
+                win.wait_window.side_effect = wait_window
+                with mock.patch.dict(sys.modules, tkinter=tk), \
+                        mock.patch.object(vw_launcher, 'tk_root', return_value=tk.Tk.return_value), \
+                        mock.patch.object(updates, 'fetch_text',
+                                          return_value=('a' * 64) + '  Unicorn-Overlord-PC-windows.zip\n'), \
+                        mock.patch.object(updates, 'download', side_effect=exc):
+                    ok = vw_launcher.download_update(vw_launcher.GAMES['unicorn'], release, self.data / 'out.zip')
+                self.assertFalse(ok)
+                tk.messagebox.showerror.assert_not_called()
+                if expect_warning:
+                    tk.messagebox.showwarning.assert_called_once()
+                else:
+                    tk.messagebox.showwarning.assert_not_called()
+
+    def test_download_update_skip_returns_immediately_while_blocked(self):
+        import threading
+        import updates
+
+        release = {
+            'tag': 'v1.9.4',
+            'url': 'https://example.invalid/v1.9.4/Unicorn-Overlord-PC-windows.zip',
+            'sums_url': 'https://example.invalid/v1.9.4/SHA256SUMS',
+            'size': 1024,
+        }
+        blocked = threading.Event()
+        entered = threading.Event()
+        self.addCleanup(blocked.set)
+
+        def slow_fetch(_url):
+            entered.set()
+            blocked.wait(5.0)
+            return ''
+
+        tk = mock.MagicMock()
+        tk.TclError = RuntimeError
+        win = tk.Toplevel.return_value
+        cancel_cmd = {}
+
+        def capture_button(_parent, **kwargs):
+            if kwargs.get('text') == 'Skip update':
+                cancel_cmd['fn'] = kwargs['command']
+            return mock.MagicMock()
+
+        tk.ttk.Button.side_effect = capture_button
+
+        def wait_window():
+            self.assertTrue(entered.wait(2.0))
+            cancel_cmd['fn']()
+
+        win.wait_window.side_effect = wait_window
+        with mock.patch.dict(sys.modules, tkinter=tk), \
+                mock.patch.object(vw_launcher, 'tk_root', return_value=tk.Tk.return_value), \
+                mock.patch.object(updates, 'fetch_text', side_effect=slow_fetch):
+            ok = vw_launcher.download_update(vw_launcher.GAMES['unicorn'], release, self.data / 'out.zip')
+        self.assertFalse(ok)
+        self.assertFalse(blocked.is_set())
+        tk.messagebox.showerror.assert_not_called()
+        tk.messagebox.showwarning.assert_not_called()
+
+    def test_direct_launch_and_leftover_prompt_confirm_updater_ready(self):
+        self.data.mkdir(parents=True)
+        (self.data / 'vw.ini').write_text('skip_launcher=1\n', encoding='utf-8')
+        marker = self.data / ('ready-' + 'a' * 32)
+        tk = mock.MagicMock()
+        seen = {}
+
+        def check_ready_in_run(_args, report=None):
+            seen['run'] = marker.is_file()
+            return 0
+
+        with mock.patch.dict(sys.modules, tkinter=tk), \
+                mock.patch.dict(os.environ, {'VW_UPDATE_READY': str(marker)}, clear=False), \
+                mock.patch.object(sys, 'argv', ['launcher', '--skip-update-check']), \
+                mock.patch.object(vw_launcher, 'tk_root'), \
+                mock.patch.object(vw_launcher, 'end_leftover_game'), \
+                mock.patch.object(vw_launcher, 'recover_saves'), \
+                mock.patch.object(vw_launcher, 'check_game', return_value=(True, '')), \
+                mock.patch.object(vw_launcher, 'load_settings',
+                                  return_value={'game_dir': str(self.program), 'english_mode': 1}), \
+                mock.patch.object(vw_launcher, 'run_role', side_effect=check_ready_in_run):
+            with self.assertRaises(SystemExit) as result:
+                vw_launcher.main('unicorn')
+        self.assertEqual(result.exception.code, 0)
+        self.assertTrue(seen.get('run'))
+
+        ready_called = []
+        tk = mock.MagicMock()
+        tk.messagebox.askyesno.side_effect = lambda *a, **k: (ready_called.append('prompt'), False)[1]
+        with mock.patch.dict(sys.modules, tkinter=tk), \
+                mock.patch.object(vw_launcher, 'WINDOWS', True), \
+                mock.patch.object(vw_launcher, 'tk_root'), \
+                mock.patch.object(vw_launcher.subprocess, 'run') as sub:
+            sub.return_value.stdout = '"vwport.exe","1234","Console","1","100 K"\n'
+            vw_launcher.end_leftover_game(vw_launcher.GAMES['unicorn'], ready=lambda: ready_called.append('ready'))
+        self.assertEqual(ready_called, ['ready', 'prompt'])
+
+    def test_windows_update_preserves_launch_mode_arguments(self):
+        import updates
+        target = self.program.parent / 'installed'
+        target.mkdir()
+        self.program.mkdir()
+        (target / 'game.exe').write_text('old')
+        (self.program / 'game.exe').write_text('new')
+        with mock.patch.object(updates, 'install') as install:
+            def run_install(_src, _dst, data=None, launch=None):
+                launch()
+            install.side_effect = run_install
+            with mock.patch.object(updates, 'launch_checked') as launch:
+                self.assertEqual(vw_launcher.finish_update(vw_launcher.GAMES['unicorn'], target, ['--launcher']), 0)
+        self.assertEqual(launch.call_args.args[0][-1], '--launcher')
+
+    def test_safe_mode_ignores_corrupt_vw_ini(self):
+        self.data.mkdir(parents=True)
+        (self.data / 'vw.ini').write_bytes(b'\xff\xfe\xfd')
+        tk = mock.MagicMock()
+        with mock.patch.dict(sys.modules, tkinter=tk), \
+                mock.patch.dict(os.environ, {}, clear=False), \
+                mock.patch.object(sys, 'argv', ['launcher', '--safe-mode', '--skip-update-check']), \
+                mock.patch.object(vw_launcher, 'tk_root'), \
+                mock.patch.object(vw_launcher, 'end_leftover_game'), \
+                mock.patch.object(vw_launcher, 'recover_saves'), \
+                mock.patch.object(vw_launcher, 'check_game', return_value=(True, '')), \
+                mock.patch.object(vw_launcher, 'load_settings',
+                                  return_value={'game_dir': str(self.program), 'english_mode': 1}), \
+                mock.patch.object(vw_launcher, 'run_role', return_value=0) as run_role:
+            with self.assertRaises(SystemExit) as result:
+                vw_launcher.main('unicorn')
+        self.assertEqual(result.exception.code, 0)
+        run_role.assert_called_once()
+
+    def test_failed_download_does_not_persist_skipped_update(self):
+        import updates
+        self.data.mkdir(parents=True)
+        app = self.program / 'game.AppImage'
+        app.write_text('old')
+        settings = {}
+        release = {'tag': 'v1.9.4', 'url': 'https://example.invalid/v1.9.4/app',
+                   'sums_url': 'https://example.invalid/v1.9.4/SHA256SUMS', 'size': 10, 'notes': ''}
+        with mock.patch.dict(os.environ, APPIMAGE=str(app), VW_UPDATES='1'), \
+                mock.patch.multiple(vw_launcher, WINDOWS=False, ask_update=lambda *a: 'update',
+                                    download_update=lambda *a: False), \
+                mock.patch.multiple(updates, fetch_releases=lambda: [], pick_release=lambda *a: release), \
+                mock.patch.object(vw_launcher, 'save_settings') as save_settings:
+            vw_launcher.check_for_update(vw_launcher.GAMES['unicorn'], self.data, settings)
+        self.assertNotIn('skipped_update', settings)
+        save_settings.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()

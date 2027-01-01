@@ -132,6 +132,29 @@ class FilesTest(unittest.TestCase):
         self.assertFalse(updates.download(source.as_uri(), target, good, cancelled=lambda: True))
         self.assertFalse(target.exists())
 
+    def test_download_truncated_content_length_raises_oserror(self):
+        class TruncatedResponse:
+            headers = {'Content-Length': '1000'}
+
+            def __init__(self):
+                self._chunks = [b'short', b'']
+
+            def read(self, _size):
+                return self._chunks.pop(0) if self._chunks else b''
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        target = self.root / 'truncated.bin'
+        with mock.patch.object(updates, '_open', return_value=TruncatedResponse()):
+            with self.assertRaises(OSError):
+                updates.download('https://example.invalid/truncated.bin', target, '0' * 64)
+        self.assertFalse(target.exists())
+        self.assertFalse(target.with_name(target.name + '.part').exists())
+
     def test_unpack(self):
         archive = self.root / ZIP
         with zipfile.ZipFile(archive, 'w') as z:

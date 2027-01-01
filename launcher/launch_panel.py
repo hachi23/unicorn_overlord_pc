@@ -101,6 +101,7 @@ HINT = {
     'mods': 'Manage installed mods and profiles.',
     'switch': 'Choose the original Switch save folder to start an import.',
     'check_updates': 'Press Play to save for future launches. Off skips the online update check.',
+    'skip_launcher': 'Press Play to save. On launches straight into the game next time (use --launcher to reopen).',
     'diagnostics': 'Review the latest log before exporting a diagnostics archive.',
     'folder': 'Open the active desktop save folder.',
     'cache': 'Review generated shaders and Vulkan pipelines. Clearing them forces a rebuild.',
@@ -186,8 +187,9 @@ def save(path, values, original, renderer, access_changes=()):
     for key, choices in ACCESS_OPTIONS.items():
         if key not in access_changes or values.get(key) not in choices:
             changes.pop(key, None)
-    if values.get('check_updates') == original.get('check_updates'):
-        changes.pop('check_updates', None)
+    for key in ('check_updates', 'skip_launcher'):
+        if values.get(key) == original.get(key):
+            changes.pop(key, None)
     if 'deck_eco' in ini:
         changes.update(render_resolution=values['render_resolution'], deck_eco=None)
     if not renderer:
@@ -347,12 +349,14 @@ class Panel:
             ('test_pad', 'Controller test', {'0': 'Vibrate'}),
             ('export_text', 'Translation template', {'0': 'Export JSON'}),
             ('check_updates', 'Check for updates', OFF_ON),
+            ('skip_launcher', 'Skip launcher on start', OFF_ON),
         ]
         self.pages.append(tools)
         self.tabs.append('Access')
         self.pages.append(ACCESS)
         self.values.update({k: '0' for k, _, _ in tools})
         self.values['check_updates'] = self.original['check_updates'] = '0' if ini.get('check_updates') == '0' else '1'
+        self.values['skip_launcher'] = self.original['skip_launcher'] = '1' if ini.get('skip_launcher') == '1' else '0'
         self.feedback_path = self.data / 'launcher-input.ini'
         self.values['feedback'] = graphics.read_ini(self.feedback_path).get('launcher_vibration', '0')
         if self.values['feedback'] not in ('0', '10', '25', '50'):
@@ -481,7 +485,7 @@ class Panel:
             return
         if k not in ('execute', 'cache'):
             self.confirming = False
-        if self.tabs[self.page] == 'Tools' and k not in ('feedback', 'check_updates'):
+        if self.tabs[self.page] == 'Tools' and k not in ('feedback', 'check_updates', 'skip_launcher'):
             self.tool_action(k)
         elif k in ACCESS_OPTIONS:
             keys = list(opts)

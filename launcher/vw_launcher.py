@@ -21,7 +21,8 @@ installation:
                         out/ (generated), logs/
 
 Arguments: --skip-update-check bypasses the network check for this launch only.
---play uses saved settings without opening launch options. --choose-game asks for the game folder again; --after PID first waits for that
+--play uses saved settings without opening launch options; --launcher opens launch options even
+when skip_launcher=1 is saved in vw.ini. --choose-game asks for the game folder again; --after PID first waits for that
 process to end (the in-game "Change game folder" restart); --export-diagnostics only saves a
 diagnostics ZIP of the newest run (works while the game is still running); --export-text
 [FOLDER] writes the game's text as a translation mod to edit (docs/MODS.md); --mods opens the GUI
@@ -629,7 +630,7 @@ def parse_tasklist(output):
     return pids
 
 
-def end_leftover_game(game_info):
+def end_leftover_game(game_info, ready=lambda: None):
     """Windows: a game process still running (closed with Alt+F4 but not gone) keeps its 6 GB, and
     the next start then fails for memory (issue #35). Offers to end it."""
     if not WINDOWS:
@@ -646,6 +647,7 @@ def end_leftover_game(game_info):
     from tkinter import messagebox
     root = tk_root()
     try:
+        ready()
         end = messagebox.askyesno(
             game_info['name'], 'The game from an earlier start is still running in the background '
             f'(vwport.exe, process {", ".join(map(str, pids))}). It holds the memory the game needs, '
@@ -767,12 +769,25 @@ def ask_update(game_info, release, version):
     return choice['value']
 
 
+def update_relaunch_args(argv):
+    """Launch-mode arguments to preserve across an in-place update restart."""
+    arguments = [a for a in argv if a not in ('--mods', '--choose-game')]
+    if '--after' in arguments:
+        index = arguments.index('--after')
+        del arguments[index:index + 2]
+        if '--play' not in arguments and '--launcher' not in arguments:
+            arguments.append('--play')
+    return arguments
+
+
 def download_update(game_info, release, destination):
     """The download with a progress window; True when it finished and its SHA-256 matched."""
+    import http.client
     import threading
     import tkinter as tk
     from tkinter import messagebox, ttk
     import updates
+    destination = Path(destination)
     root = tk_root()
     try:
         window = tk.Toplevel(root)
@@ -783,40 +798,88 @@ def download_update(game_info, release, destination):
         ttk.Label(window, textvariable=text, padding=(16, 12, 16, 4)).pack(fill='x')
         bar = ttk.Progressbar(window, length=420, maximum=1000)
         bar.pack(padx=16, pady=8)
-        state = {'done': 0, 'total': release['size'], 'result': False, 'error': None}
+        state = {'done': 0, 'total': release['size'], 'result': False, 'error': None, 'finished': False}
         stop = threading.Event()
+        stage_lock = threading.Lock()
+        staged = destination.with_name(f'{destination.name}.{os.getpid()}.{id(stop)}.staged')
 
         def work():
             try:
+                if stop.is_set():
+                    return
                 name = release['url'].rsplit('/', 1)[1]
                 sha = updates.expected_sha256(updates.fetch_text(release['sums_url']), name)
+                if stop.is_set():
+                    return
                 if not sha:
                     raise ValueError(f'{name} is not in {updates.SUMS}')
-                state['result'] = updates.download(release['url'], destination, sha,
+                state['result'] = updates.download(release['url'], staged, sha,
                                                    lambda d, t: state.update(done=d, total=t or state['total']),
                                                    stop.is_set)
-            except (OSError, ValueError) as error:
+            except (OSError, ValueError, http.client.HTTPException) as error:
                 state['error'] = error
-        ttk.Button(window, text='Cancel', command=stop.set).pack(pady=(0, 12))
-        window.protocol('WM_DELETE_WINDOW', stop.set)
+            finally:
+                with stage_lock:
+                    state['finished'] = True
+                    if stop.is_set():
+                        staged.unlink(missing_ok=True)
+
+        def cancel():
+            with stage_lock:
+                stop.set()
+                if state['finished']:
+                    staged.unlink(missing_ok=True)
+            try:
+                window.destroy()
+            except tk.TclError:
+                pass
+
+        ttk.Button(window, text='Skip update', command=cancel).pack(pady=(0, 12))
+        window.protocol('WM_DELETE_WINDOW', cancel)
         worker = threading.Thread(target=work, daemon=True)
         worker.start()
 
         def poll():
+            if stop.is_set():
+                return
             total = max(state['total'], 1)
             bar['value'] = 1000 * state['done'] / total
             text.set(f"Downloading {release['tag']}: {state['done'] / 2**20:.0f} of {total / 2**20:.0f} MB")
             if worker.is_alive():
                 window.after(200, poll)
             else:
-                window.destroy()
-        poll()
+                try:
+                    window.destroy()
+                except tk.TclError:
+                    pass
+        window.after(0, poll)
         window.wait_window()
+        if stop.is_set():
+            with stage_lock:
+                if state['finished']:
+                    staged.unlink(missing_ok=True)
+            return False
         worker.join()
         if state['error']:
-            messagebox.showerror(f"{game_info['name']}: update", f"The update could not be downloaded: "
-                                 f"{state['error']}\n\nThe game starts with the current version.", parent=root)
-        return state['result'] and not state['error']
+            print(f"Update download skipped: {state['error']}", file=sys.stderr)
+            if isinstance(state['error'], ValueError):
+                messagebox.showwarning(
+                    f"{game_info['name']}: update",
+                    f"The update could not be verified: {state['error']}\n\n"
+                    "The game starts with the current version.",
+                    parent=root,
+                )
+            return False
+        if not state['result']:
+            staged.unlink(missing_ok=True)
+            return False
+        try:
+            os.replace(staged, destination)
+        except OSError as error:
+            staged.unlink(missing_ok=True)
+            print(f'Update download skipped: {error}', file=sys.stderr)
+            return False
+        return True
     finally:
         root.destroy()
 
@@ -824,6 +887,7 @@ def download_update(game_info, release, destination):
 def check_for_update(game_info, data, settings):
     """Packaged builds: offers a newer release and applies it. Returns only when the game should
     start as it is (no update, declined, offline, failed)."""
+    import http.client
     import updates
     if not FROZEN or not updates.setting_enabled(data / 'vw.ini'):
         return
@@ -837,7 +901,7 @@ def check_for_update(game_info, data, settings):
     version = current_version()
     try:
         release = updates.pick_release(updates.fetch_releases(), version, settings.get('skipped_update', ''))
-    except (OSError, ValueError) as error:  # offline, rate limited: try next time
+    except (OSError, ValueError, http.client.HTTPException) as error:  # offline, rate limited: try next time
         print(f'Update check: {error}', file=sys.stderr)
         return
     if not release:
@@ -849,7 +913,11 @@ def check_for_update(game_info, data, settings):
     if choice != 'update':
         return
     folder = data / 'update'
-    folder.mkdir(parents=True, exist_ok=True)
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        print(f'Update staging: {error}', file=sys.stderr)
+        return
     download = folder / release['url'].rsplit('/', 1)[1]
     if not download_update(game_info, release, download):
         return
@@ -857,18 +925,13 @@ def check_for_update(game_info, data, settings):
         if WINDOWS:
             program = updates.unpack(download, folder / release['tag'])
             exe = program / Path(sys.executable).name
-            subprocess.Popen([str(exe), '--finish-update', str(HERE), '--after', str(os.getpid())],
+            extra = [a for a in update_relaunch_args(sys.argv[1:]) if a in ('--launcher', '--play', '--safe-mode')]
+            subprocess.Popen([str(exe), '--finish-update', str(HERE), '--after', str(os.getpid()), *extra],
                              cwd=str(program))
             sys.exit(0)
 
         def launch():
-            arguments = [a for a in sys.argv[1:] if a not in ('--mods', '--choose-game')]
-            if '--after' in arguments:
-                index = arguments.index('--after')
-                del arguments[index:index + 2]
-                if '--play' not in arguments:
-                    arguments.append('--play')
-            return updates.launch_checked([appimage, *arguments], workspace)
+            return updates.launch_checked([appimage, *update_relaunch_args(sys.argv[1:])], workspace)
 
         process = updates.replace_appimage(download, appimage, launch=launch)
     except updates.StartupPending as pending:
@@ -888,14 +951,14 @@ def check_for_update(game_info, data, settings):
     sys.exit(process.wait())
 
 
-def finish_update(game_info, target):
+def finish_update(game_info, target, extra_args=()):
     """Windows, run from the unpacked update: copies it over the program in `target`, then
     starts it there."""
     import updates
     target = Path(target)
     data = target / os.environ.get('VW_DATA_DIR', 'data')
 
-    command = [str(target / Path(sys.executable).name)]
+    command = [str(target / Path(sys.executable).name), *extra_args]
 
     def launch():
         return updates.launch_checked(command, target / '.update-old', cwd=str(target))
@@ -1169,7 +1232,9 @@ def main(key):
                 root.destroy()
             sys.exit(1)
     if '--finish-update' in args:
-        sys.exit(finish_update(game_info, args[args.index('--finish-update') + 1]))
+        idx = args.index('--finish-update')
+        extra = [a for a in args if a in ('--launcher', '--play', '--safe-mode')]
+        sys.exit(finish_update(game_info, args[idx + 1], extra))
     data = data_dir(game_info)
     if '--export-diagnostics' in args:  # also while the game hangs: run a second copy with it
         root = tk_root()
@@ -1322,7 +1387,12 @@ def main(key):
                                         parent=root)
         finally:
             root.destroy()
-    if not safe and '--play' not in args and '--after' not in args:
+    if not safe and '--after' not in args and (
+        '--launcher' in args or (
+            '--play' not in args
+            and graphics_options.read_ini(data / 'vw.ini').get('skip_launcher') != '1'
+        )
+    ):
         import launch_panel
         recover_saves(data)
         root = tk_root()
@@ -1348,7 +1418,7 @@ def main(key):
     # run.py turns it into VW_CHOOSE_GAME_COMMAND for the in-game menu.
     os.environ['VW_START_COMMAND'] = (subprocess.list2cmdline if WINDOWS else shlex.join)(start_command())
     data.mkdir(parents=True, exist_ok=True)
-    end_leftover_game(game_info)
+    end_leftover_game(game_info, ready=ready)
     recover_saves(data)
     ready()
     report = {}

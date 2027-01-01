@@ -68,7 +68,7 @@ def read_ini(path):
     values = {}
     try:
         lines = Path(path).read_text(encoding='utf-8').splitlines()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return values
     for line in lines:
         if '=' in line and not line.lstrip().startswith('#'):

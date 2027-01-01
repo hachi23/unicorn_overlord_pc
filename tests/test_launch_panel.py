@@ -103,6 +103,7 @@ class LaunchOptionsTest(unittest.TestCase):
         p.key('Up')
         p.key('Up')
         p.key('Up')
+        p.key('Up')
         self.assertEqual(p.pages[p.page][p.focus][0], 'export_text')
         tk = MagicMock()
         tk.filedialog.askdirectory.side_effect = ['', str(self.root)]
@@ -119,6 +120,7 @@ class LaunchOptionsTest(unittest.TestCase):
         def tools(env=None):
             p = self.access_panel(env)
             p.key('Prior')
+            p.key('Up')
             p.key('Up')
             p.key('Up')
             self.assertEqual(p.pages[p.page][p.focus][0], 'check_updates')
@@ -148,6 +150,38 @@ class LaunchOptionsTest(unittest.TestCase):
         p.key('Left')
         p.play()
         self.assertEqual(graphics.read_ini(self.ini)['check_updates'], '1')
+
+    def test_skip_launcher_toggle_persists_only_on_play(self):
+        def tools():
+            p = self.access_panel()
+            p.key('Prior')
+            p.key('Up')
+            p.key('Up')
+            self.assertEqual(p.pages[p.page][p.focus][0], 'skip_launcher')
+            return p
+
+        p = tools()
+        self.assertEqual(p.values['skip_launcher'], '0')
+        p.key('Right')
+        p.cancel()
+        self.assertFalse(self.ini.exists())
+        p = tools()
+        p.key('Right')
+        p.values['safe'] = '1'
+        p.play()
+        self.assertFalse(self.ini.exists())
+        self.ini.write_text('preserve=42\n')
+        p = tools()
+        p.key('Return')
+        p.play()
+        saved = graphics.read_ini(self.ini)
+        self.assertEqual(saved['preserve'], '42')
+        self.assertEqual(saved['skip_launcher'], '1')
+        p = tools()
+        self.assertEqual(p.values['skip_launcher'], '1')
+        p.key('Left')
+        p.play()
+        self.assertEqual(graphics.read_ini(self.ini)['skip_launcher'], '0')
 
     def test_diagnostics_focus_and_export(self):
         p = self.access_panel()

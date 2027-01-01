@@ -138,6 +138,10 @@ def download(url, destination, sha256, progress=None, cancelled=lambda: False, t
                 done += len(chunk)
                 if progress:
                     progress(done, total)
+        if cancelled():
+            raise InterruptedError
+        if total and done < total:
+            raise OSError(f'Incomplete download: {done} of {total} bytes')
         if digest.hexdigest() != sha256:
             raise ValueError(f'the download does not match {SUMS}')
         os.replace(partial, destination)

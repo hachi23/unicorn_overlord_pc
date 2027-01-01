@@ -14,11 +14,13 @@ Select **Image → Safe launch** or use `--safe-mode`. The launcher offers this 
 
 Choose a preset under **Image** and review the individual options before Play. On Steam Deck try the 40 FPS preset at 40 or 80 Hz, 45 FPS at 90 Hz, or Battery at 30 FPS. Open the controller overlay with R3 + L2. Hardware and driver overrides may lock individual options.
 
-## Skipping update checks
+## Skipping the launcher and update checks
+
+To launch straight into the game without opening launch options, select **Tools → Skip launcher on start → On** and press **Play** (this writes `skip_launcher=1` to `vw.ini`). Pass `--launcher` to open launch options again, or `--play` for a one-time direct launch.
 
 For one desktop launch, add `--skip-update-check` to the launcher command. This bypasses the online check even with `--play`. A Steam launch option stays active until you remove it.
 
-To disable future checks, select **Tools → Check for updates → Off** and press **Play**. The current startup check runs before the panel opens. Cancel and Safe launch leave the saved choice alone. The in-game **Check for updates at start** option uses the same `check_updates` key in `vw.ini`. Set `VW_UPDATES=0` to override the preference without changing it. **Skip this version** still checks for later versions.
+To disable future checks, select **Tools → Check for updates → Off** and press **Play**. The current startup check runs before the panel opens. Cancel and Safe launch leave the saved choice alone. The in-game **Check for updates at start** option uses the same `check_updates` key in `vw.ini`. Set `VW_UPDATES=0` to override the preference without changing it. **Skip this version** still checks for later versions. If an update download fails on a poor connection, click **Skip update** or wait for the error to auto-skip and launch the current version.
 
 ## Update recovery
 
