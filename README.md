@@ -1,6 +1,6 @@
 # Unicorn Overlord · PC, Steam Deck & Android
 
-[**Release notes · v1.9.2**](https://github.com/hachi23/unicorn_overlord_pc/releases/tag/v1.9.2) · [Setup](#requirements) · [Switch saves](#switch-save-recovery) · [Renderer changes](#retired-support) · [Development preview](#in-development) · [Report an issue](https://github.com/hachi23/unicorn_overlord_pc/issues/new/choose)
+[**Release notes · v1.9.3**](https://github.com/hachi23/unicorn_overlord_pc/releases/tag/v1.9.3) · [Setup](#requirements) · [Switch saves](#switch-save-recovery) · [Renderer changes](#retired-support) · [Report an issue](https://github.com/hachi23/unicorn_overlord_pc/issues/new/choose)
 
 This community port runs your copy of Unicorn Overlord with a native Vulkan renderer. On Windows and Linux, the game's x86-64 code runs directly on your CPU. Android builds ARM64 code on your phone.
 
@@ -8,15 +8,23 @@ This community port runs your copy of Unicorn Overlord with a native Vulkan rend
 
 ## Download
 
-| Platform | v1.9.2 release files | First steps |
+| Platform | v1.9.3 release files | First steps |
 | --- | --- | --- |
-| Windows 10 (1903+) or 11 · x64 | [Windows ZIP](https://github.com/hachi23/unicorn_overlord_pc/releases/download/v1.9.2/Unicorn-Overlord-PC-windows.zip) | Extract the entire ZIP to a fresh folder. Keep the launcher and supporting files together. |
-| Linux x86-64 and Steam Deck · glibc 2.35+ | [Linux AppImage](https://github.com/hachi23/unicorn_overlord_pc/releases/download/v1.9.2/Unicorn-Overlord-x86_64.AppImage) | Allow execution in file properties and launch the AppImage. On Deck, start in Desktop Mode. |
-| Android 12+ · ARM64 Snapdragon Adreno | [**Experimental** pre31 APK](https://github.com/hachi23/unicorn_overlord_pc/releases/download/v1.9.2/UnicornOverlord-Experimental-pre31-arm64-Adreno.apk) | [Android setup](https://github.com/hachi23/unicorn_overlord_pc/releases/download/v1.9.2/ANDROID_EXPERIMENTAL.md) · [Modding guide](https://github.com/hachi23/unicorn_overlord_pc/releases/download/v1.9.2/MODDING_GUIDE.md) |
+| Windows 10 (1903+) or 11 · x64 | [Windows ZIP](https://github.com/hachi23/unicorn_overlord_pc/releases/download/v1.9.3/Unicorn-Overlord-PC-windows.zip) | Extract the entire ZIP to a fresh folder. Keep the launcher and supporting files together. |
+| Linux x86-64 and Steam Deck · glibc 2.35+ | [Linux AppImage](https://github.com/hachi23/unicorn_overlord_pc/releases/download/v1.9.3/Unicorn-Overlord-x86_64.AppImage) | Allow execution in file properties and launch the AppImage. On Deck, start in Desktop Mode. |
+| Android 12+ · ARM64 Snapdragon Adreno | [**Experimental** pre31 APK](https://github.com/hachi23/unicorn_overlord_pc/releases/download/v1.9.2/UnicornOverlord-Experimental-pre31-arm64-Adreno.apk) | [Android setup](https://github.com/hachi23/unicorn_overlord_pc/releases/download/v1.9.2/ANDROID_EXPERIMENTAL.md) · [Modding guide](https://github.com/hachi23/unicorn_overlord_pc/blob/v1.9.3/docs/MODDING_GUIDE.md) |
 
-[Verify downloads with SHA256SUMS](https://github.com/hachi23/unicorn_overlord_pc/releases/download/v1.9.2/SHA256SUMS) · [Desktop source with dependencies](https://github.com/hachi23/unicorn_overlord_pc/releases/download/v1.9.2/unicorn-source-ce50c01001f8.tar.gz) · [Android source](https://github.com/hachi23/unicorn_overlord_pc/tree/android-experimental-pre31)
+[Verify downloads with SHA256SUMS](https://github.com/hachi23/unicorn_overlord_pc/releases/download/v1.9.3/SHA256SUMS) · [Desktop source](https://github.com/hachi23/unicorn_overlord_pc/tree/v1.9.3) · [Android source](https://github.com/hachi23/unicorn_overlord_pc/tree/android-experimental-pre31)
 
 **Updating?** Back up your saves and settings first. On desktop, keep your existing `data` folder beside the new launcher or AppImage. On Android, pre30 can upgrade in place. If Android rejects the signature, keep the existing installation and saves intact.
+
+## What's new in v1.9.3
+
+- **Crash-safe saves and portable `.uosnap` exchange.** Save transactions, Switch imports, restores and game installations now stage atomically with per-user/per-target locks and automatic startup recovery. Export and import full save sets across PC and Steam Deck with `.uosnap` snapshots, conflict confirmation and verified safety backups.
+- **Self-healing updater, Safe Launch and shader cache.** Updates verify startup before cleanup and roll back on early failure. Safe Launch (`--safe-mode`) runs pure vanilla (mods, external patches, gameplay hooks and pipeline cache bypassed) without touching your saved settings.
+- **Renderer stability and optional SDR dithering.** Deduplicated background pipeline warm-up (`2048` resident handles), async pipeline cache writes, clean shutdown on exit/restart, GPU fence-stall flight recorder, optional `VW_RENDER_STATS=1` telemetry and opt-in triangular SDR dithering (`sdr_dither=1`).
+- **Controls, audio and diagnostics.** Opt-in **Toggle fast-forward (R2)**, per-controller-model profiles, stick curves and trigger thresholds, opt-in mono audio (preserving surround setups), unified build capability reporting and controller-accessible redacted diagnostics export.
+- **Mod Manager hardening.** Shareable `.uomods` profiles, conflict review across gameplay/XML/archive/JSON overlaps, translation JSON template export and hardened ZIP/CPK/FMS archive bounds.
 
 ## What's new since v1.8.0
 
@@ -46,7 +54,7 @@ Select your merged game folder or supported base and update packages, verify the
 
 If native Vulkan fails, please [report the problem](#report-a-problem). For a fallback, back up your data and install [v1.8.0](https://github.com/hachi23/unicorn_overlord_pc/releases/tag/v1.8.0) in a separate folder. Its standard [Windows ZIP](https://github.com/hachi23/unicorn_overlord_pc/releases/download/v1.8.0/Unicorn-Overlord-PC-windows.zip) and [Linux AppImage](https://github.com/hachi23/unicorn_overlord_pc/releases/download/v1.8.0/Unicorn-Overlord-x86_64.AppImage) include both renderers. Select shadPS4 in that version's renderer settings.
 
-Use the versioned downloads above. The older prerelease tagged `latest` predates v1.9.2. The separate Android pre31 release contains the same optimized APK.
+Use the versioned downloads above. The older prerelease tagged `latest` predates v1.9.3. The separate Android pre31 release contains the same optimized APK.
 
 ## Requirements
 
@@ -291,7 +299,7 @@ movement off. Works with v01.04 and the Hong Kong 1.05 package.
 
 ## Building
 
-Use the [v1.9.2 source tree](https://github.com/hachi23/unicorn_overlord_pc/tree/v1.9.2) to match the desktop downloads. The default branch can differ from the packaged release.
+Use the [v1.9.3 source tree](https://github.com/hachi23/unicorn_overlord_pc/tree/v1.9.3) to match the desktop downloads. The default branch can differ from the packaged release.
 
 <details>
 <summary><strong>Desktop build instructions, tests and runtime architecture</strong></summary>
@@ -300,7 +308,7 @@ Linux needs GCC or Clang, CMake, Ninja, Python 3, and the Vulkan, SDL3 and FFmpe
 packages. `shell.nix` lists them.
 
 ```bash
-git clone --branch v1.9.2 --recursive https://github.com/hachi23/unicorn_overlord_pc
+git clone --branch v1.9.3 --recursive https://github.com/hachi23/unicorn_overlord_pc
 cd unicorn_overlord_pc
 bash build.sh                                  # out/vwport and out/gpu/libvwgpu.so
 VW_GAME_DIR=/path/to/CUSA36381 bash run.sh     # builds, prepares the game and starts it

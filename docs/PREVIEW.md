@@ -1,6 +1,6 @@
-# Desktop development preview
+# Desktop v1.9.3 guide
 
-The 2.0 development preview follows v1.9.2. Close the game before editing any saves. Keep a separate copy of the entire user folder when moving between versions.
+v1.9.3 follows v1.9.2 with quality-of-life, save/install safety, renderer stability and diagnostic improvements. Close the game before editing any saves. Keep a separate copy of the entire user folder when moving between versions.
 
 ## Installation and save recovery
 

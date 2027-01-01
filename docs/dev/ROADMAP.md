@@ -1,6 +1,6 @@
 # Native port development
 
-Desktop development starts from v1.9.2. Android pre32 builds on experimental pre31. Relative to their shared ancestor fb110cc, the released branches changed 111 and 174 paths respectively. Review shared save conversion, mod tools, Vulkan presentation and settings changes individually. Keep Android lifecycle, ARM64 compilation and desktop packaging separate.
+Desktop v1.9.3 integrates the post-v1.9.2 quality-of-life, safety and renderer stability work into `main`. Android pre32 builds on experimental pre31. Relative to their shared ancestor fb110cc, the released branches changed 111 and 174 paths respectively. Review shared save conversion, mod tools, Vulkan presentation and settings changes individually. Keep Android lifecycle, ARM64 compilation and desktop packaging separate.
 
 ## 2.0 release evidence
 
